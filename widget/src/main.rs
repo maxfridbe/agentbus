@@ -2697,20 +2697,34 @@ impl App {
         // the views and the spaces share what the actions leave: all at the largest size that fits them (the views'
         // labels are long since the panel's address became one)
         let room = ax - x - GUT * 2.0;
-        let (size, pad) = [(17.0, 26.0), (15.0, 18.0), (13.0, 12.0)]
+        let (size, pad) = [(17.0, 26.0), (15.0, 18.0), (13.0, 12.0), (12.0, 8.0), (11.0, 6.0)]
             .into_iter()
             .find(|&(sz, pd)| {
                 font(cr, face, sz, false);
-                views.iter().map(|(l, _, _)| text_w(cr, l) + pd + 8.0 + GUT).sum::<f64>() + labels.iter().map(|(_, l)| text_w(cr, l) + pd + GUT).sum::<f64>() <= room
+                views.iter().map(|(l, _, _)| text_w(cr, l) + pd + 8.0 + 16.0 + GUT).sum::<f64>() + labels.iter().map(|(_, l)| text_w(cr, l) + pd + GUT).sum::<f64>() <= room
             })
-            .unwrap_or((13.0, 12.0));
+            .unwrap_or((11.0, 6.0));
         font(cr, face, size, false);
         for (label, live, color) in &views {
-            let bw = text_w(cr, label) + pad + 8.0;
+            let bw = text_w(cr, label) + pad + 8.0 + 16.0;
             if x + bw + GUT > ax {
                 break;
             }
-            self.segment(cr, x, 0.0, bw, nh, *color, label, size, Hit::View(*live));
+            // the panel's own inbox wears the panel's accent, whatever it is; ALL PANELS keeps its green. The one
+            // shown has a double black line down each side (the user, 2026-12-07)
+            let c = if *live { *color } else { chrome };
+            self.segment(cr, x, 0.0, bw, nh, c, "", size, Hit::View(*live));
+            font(cr, LCARS_FONT, size, false);
+            set(cr, BLACK);
+            cr.move_to(x + bw - 20.0 - text_w(cr, label), nh - 9.0);
+            let _ = show_m(cr, label);
+            if self.live == *live {
+                for off in [2.0, 7.0] {
+                    cr.rectangle(x + off, 0.0, 2.5, nh);
+                    cr.rectangle(x + bw - off - 2.5, 0.0, 2.5, nh);
+                }
+                let _ = cr.fill();
+            }
             x += bw + GUT;
         }
         for (work, label) in &labels {
