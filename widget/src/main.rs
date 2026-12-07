@@ -208,6 +208,7 @@ fn demo(app: &mut App) {
         ],
         error: String::new(),
     };
+    app.rail_w = 245.0;
     app.me = "panel.laptop".into();
     app.user_name = "Captain".into();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
@@ -2697,16 +2698,16 @@ impl App {
         // the views and the spaces share what the actions leave: all at the largest size that fits them (the views'
         // labels are long since the panel's address became one)
         let room = ax - x - GUT * 2.0;
-        let (size, pad) = [(17.0, 26.0), (15.0, 18.0), (13.0, 12.0), (12.0, 8.0), (11.0, 6.0)]
+        let (size, pad) = [(17.0, 26.0), (15.0, 18.0), (13.0, 8.0), (12.0, 4.0), (11.0, 0.0)]
             .into_iter()
             .find(|&(sz, pd)| {
                 font(cr, face, sz, false);
-                views.iter().map(|(l, _, _)| text_w(cr, l) + pd + 8.0 + 16.0 + GUT).sum::<f64>() + labels.iter().map(|(_, l)| text_w(cr, l) + pd + GUT).sum::<f64>() <= room
+                views.iter().map(|(l, _, _)| text_w(cr, l) + pd + 28.0 + GUT).sum::<f64>() + labels.iter().map(|(_, l)| text_w(cr, l) + pd + 28.0 + GUT).sum::<f64>() <= room
             })
-            .unwrap_or((11.0, 6.0));
+            .unwrap_or((11.0, 0.0));
         font(cr, face, size, false);
         for (label, live, color) in &views {
-            let bw = text_w(cr, label) + pad + 8.0 + 16.0;
+            let bw = text_w(cr, label) + pad + 28.0;
             if x + bw + GUT > ax {
                 break;
             }
@@ -2716,7 +2717,7 @@ impl App {
             self.segment(cr, x, 0.0, bw, nh, c, "", size, Hit::View(*live));
             font(cr, LCARS_FONT, size, false);
             set(cr, BLACK);
-            cr.move_to(x + bw - 20.0 - text_w(cr, label), nh - 9.0);
+            cr.move_to(x + (bw - text_w(cr, label)) / 2.0, nh - 9.0);
             let _ = show_m(cr, label);
             if self.live == *live {
                 for off in [2.0, 7.0] {
@@ -2728,14 +2729,26 @@ impl App {
             x += bw + GUT;
         }
         for (work, label) in &labels {
-            let bw = text_w(cr, label) + pad;
+            let bw = text_w(cr, label) + pad + 28.0;
             if x + bw + GUT > ax {
                 break;
             }
-            let lit = is_work() == *work || (self.hidden_unread > 0 && blink);
-            let color = if lit { space_color(*work) } else { IDLE_C };
-            // (WORK mode: the shown button and the blinking one are filled red, the rest outlined)
-            self.segment(cr, x, 0.0, bw, nh, color, label, size, Hit::Space(*work));
+            // as the views: the space shown has a double black line down each side; PERSONAL shown wears the panel's
+            // accent, WORK shown its red; the hidden one is dim, blinking its colour with a count (the user, 2026-12-07)
+            let shown = is_work() == *work;
+            let color = if shown && !*work { chrome } else if shown || (self.hidden_unread > 0 && blink) { space_color(*work) } else { IDLE_C };
+            self.segment(cr, x, 0.0, bw, nh, color, "", size, Hit::Space(*work));
+            font(cr, LCARS_FONT, size, false);
+            set(cr, BLACK);
+            cr.move_to(x + (bw - text_w(cr, label)) / 2.0, nh - 9.0);
+            let _ = show_m(cr, label);
+            if shown {
+                for off in [2.0, 7.0] {
+                    cr.rectangle(x + off, 0.0, 2.5, nh);
+                    cr.rectangle(x + bw - off - 2.5, 0.0, 2.5, nh);
+                }
+                let _ = cr.fill();
+            }
             x += bw + GUT;
         }
         // the run between the views and the actions (a gutter after the views): the active view's colour
