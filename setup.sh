@@ -76,9 +76,19 @@ case "${1:-}" in
     done
     ;;
   widget)
-    (cd "$REPO/widget" && cargo build --release)
+    # a release download has the panel built (bin/agents-widget); a checkout builds it (Rust)
+    bin="$REPO/bin/agents-widget"
+    if [ ! -x "$bin" ]; then
+      (cd "$REPO/widget" && cargo build --release)
+      bin="$REPO/widget/target/release/agents-widget"
+    fi
     mkdir -p "$HOME/.local/bin"
-    install -m 755 "$REPO/widget/target/release/agents-widget" "$HOME/.local/bin/agents-widget"
+    install -m 755 "$bin" "$HOME/.local/bin/agents-widget"
+    # the LCARS face (Antonio, SIL Open Font License) that comes with a release download
+    if [ -d "$REPO/fonts" ]; then
+      mkdir -p "$HOME/.local/share/fonts"
+      cp -p "$REPO"/fonts/*.ttf "$HOME/.local/share/fonts/" 2>/dev/null && { fc-cache -f "$HOME/.local/share/fonts" >/dev/null 2>&1 || true; }
+    fi
     cfg="$HOME/.config/niri/config.kdl"
     if [ -f "$cfg" ] && ! grep -q 'agents-widget' "$cfg"; then
       if grep -qE '^\s*Mod\+Z[ {]' "$cfg"; then
@@ -129,7 +139,7 @@ PY
     ;;
   widget-push)
     host="${2:?./setup.sh widget-push SSH-HOST}"
-    bin="$HOME/.local/bin/agents-widget"; [ -x "$bin" ] || bin="$REPO/widget/target/release/agents-widget"
+    bin="$HOME/.local/bin/agents-widget"; [ -x "$bin" ] || bin="$REPO/bin/agents-widget"; [ -x "$bin" ] || bin="$REPO/widget/target/release/agents-widget"
     [ -x "$bin" ] || { echo "no agents-widget build: ./setup.sh widget first" >&2; exit 1; }
     tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
     mkdir -p "$tmp/.local/bin" "$tmp/.local/share/applications" "$tmp/.local/share/icons/hicolor/scalable/apps" "$tmp/.local/share/fonts" "$tmp/.config/systemd/user" "$tmp/.config/agents-widget"

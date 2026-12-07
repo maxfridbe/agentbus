@@ -1,0 +1,66 @@
+# Builds the downloads and publishes them on a GitHub release.
+#   a tag v* (git tag v0.1.0 && git push origin v0.1.0): a release named after the tag, with the downloads
+#   by hand (Actions > release > Run workflow): the same build, kept as the run's artifacts (no release)
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    # the oldest supported Ubuntu: the binary then runs on any newer glibc
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Libraries the panel links against
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libcairo2-dev libwayland-dev libxkbcommon-dev weston
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: widget
+      - name: Build the panel
+        working-directory: widget
+        run: cargo build --release --locked
+      - name: Check it runs (a snapshot of a made-up bus, under a headless compositor)
+        run: |
+          export XDG_RUNTIME_DIR=$(mktemp -d)
+          weston --backend=headless-backend.so --socket=wayland-ci --idle-time=0 &
+          for i in $(seq 1 50); do [ -S "$XDG_RUNTIME_DIR/wayland-ci" ] && break; sleep 0.2; done
+          WAYLAND_DISPLAY=wayland-ci widget/target/release/agents-widget --snapshot /tmp/check.png --demo
+          test -s /tmp/check.png
+      - name: Package
+        run: |
+          d=dist/agentbus-linux-x86_64
+          mkdir -p "$d/bin" "$d/bus" "$d/widget" "$d/fonts"
+          cp widget/target/release/agents-widget "$d/bin/"
+          cp -r bus/bin bus/README.md bus/AGENT-INSTRUCTIONS.md bus/agent-wrappers.sh bus/nodes.example "$d/bus/"
+          cp widget/agents-widget.desktop widget/agents-widget.service widget/agents-widget.svg "$d/widget/"
+          cp setup.sh README.md "$d/"
+          cp packaging/INSTALL-linux.md "$d/INSTALL.md"
+          curl -fsSL -o "$d/fonts/Antonio.ttf" "https://github.com/google/fonts/raw/main/ofl/antonio/Antonio%5Bwght%5D.ttf"
+          curl -fsSL -o "$d/fonts/OFL.txt" "https://github.com/google/fonts/raw/main/ofl/antonio/OFL.txt"
+          chmod +x "$d/setup.sh" "$d"/bus/bin/*.sh "$d/bin/agents-widget"
+          tar -C dist -czf dist/agentbus-linux-x86_64.tar.gz agentbus-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agentbus-linux-x86_64
+          path: dist/agentbus-linux-x86_64.tar.gz
+
+  publish:
+    needs: [linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
