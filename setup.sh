@@ -16,6 +16,9 @@
 #   ./setup.sh client SSH-HOST      another machine on the bus with no broker of its own (a small one: a tablet): the
 #                                   scripts, this machine's secrets and nodes, ~/Scripts and the agents' hooks; its
 #                                   scripts use the first node that answers. The cluster is not changed.
+#   ./setup.sh work-only SSH-HOST   another machine on the WORK side alone: a login that reaches only the work vhost
+#                                   and work's own signing key (made here on first use and given to every node), never
+#                                   the personal secrets; its agents register on work.
 #   ./setup.sh widget-push SSH-HOST this machine's agents-widget build onto another machine, with this machine's
 #                                   panel settings and the LCARS fonts, its desktop entry and icon, and its service.
 set -euo pipefail
@@ -57,6 +60,7 @@ case "${1:-}" in
     cp -p "$REPO"/bus/bin/* "$tmp/rabbitmq/bin/"
     cp -p "$REPO/bus/README.md" "$REPO/bus/AGENT-INSTRUCTIONS.md" "$REPO/bus/agent-wrappers.sh" "$tmp/rabbitmq/"
     for s in "${SECRETS[@]}" nodes; do cp -p "$D/$s" "$tmp/rabbitmq/"; done
+    [ -f "$D/signing.work.key" ] && cp -p "$D/signing.work.key" "$tmp/rabbitmq/"
     chmod 700 "$tmp/rabbitmq"
     tar -C "$tmp" -cpf - rabbitmq | ssh "$host" 'mkdir -p ~/.config && cd ~/.config && tar -xpf - && chmod 700 rabbitmq'
     ssh "$host" "\$HOME/.config/rabbitmq/bin/install.sh '$node'"
@@ -68,7 +72,7 @@ case "${1:-}" in
     grep -v '^\s*#' "$D/nodes" | awk 'NF==2 {print $1}' | while read -r n; do
       case "$n" in "$me" | "$me"-1) continue ;; esac
       if tar -C "$REPO/bus" -cpf - bin README.md AGENT-INSTRUCTIONS.md agent-wrappers.sh |
-        ssh -o ConnectTimeout=8 -o BatchMode=yes "$n" 'mkdir -p ~/.config/rabbitmq && cd ~/.config/rabbitmq && tar -xpf - && chmod +x bin/*.sh && bin/hooks_install.sh >/dev/null 2>&1; true' </dev/null; then
+        ssh -o ConnectTimeout=8 -o BatchMode=yes "$n" 'mkdir -p ~/.config/rabbitmq && cd ~/.config/rabbitmq && tar -xpf - && chmod +x bin/*.sh && { bin/hooks_install.sh >/dev/null 2>&1 || true; }'; then
         echo "updated $n"
       else
         echo "could not reach $n by ssh" >&2
@@ -133,9 +137,41 @@ PY
     cp -p "$REPO"/bus/bin/* "$tmp/rabbitmq/bin/"
     cp -p "$REPO/bus/README.md" "$REPO/bus/AGENT-INSTRUCTIONS.md" "$REPO/bus/agent-wrappers.sh" "$tmp/rabbitmq/"
     for s in "${SECRETS[@]}" nodes; do cp -p "$D/$s" "$tmp/rabbitmq/"; done
+    [ -f "$D/signing.work.key" ] && cp -p "$D/signing.work.key" "$tmp/rabbitmq/"
     chmod 700 "$tmp/rabbitmq"
     tar -C "$tmp" -cpf - rabbitmq | ssh "$host" 'mkdir -p ~/.config && cd ~/.config && tar -xpf - && chmod 700 rabbitmq && chmod +x rabbitmq/bin/*.sh'
     ssh "$host" 'mkdir -p ~/Scripts && for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh; do ln -sfn ~/.config/rabbitmq/bin/$s ~/Scripts/$s; done; ~/.config/rabbitmq/bin/hooks_install.sh >/dev/null 2>&1 || true; . ~/.config/rabbitmq/bin/rmq_lib.sh && echo "the bus answers at $(rmq_base)"'
+    ;;
+  work-only)
+    host="${2:?./setup.sh work-only SSH-HOST}"
+    sync_scripts
+    umask 077
+    [ -f "$D/signing.work.key" ] || openssl rand -hex 32 | tr -d '\n' > "$D/signing.work.key"
+    [ -f "$D/credentials.work" ] || printf 'RMQ_USER=agents-work\nRMQ_PASS=%s\n' "$(openssl rand -hex 24)" > "$D/credentials.work"
+    # the login: the management API, and permission in the work vhost only
+    ( . "$D/bin/rmq_lib.sh"
+      pass="$(sed -n 's/^RMQ_PASS=//p' "$D/credentials.work")"
+      rmq_api PUT /users/agents-work "$(jq -nc --arg p "$pass" '{password: $p, tags: "management"}')" >/dev/null
+      rmq_api PUT /permissions/work/agents-work '{"configure": ".*", "write": ".*", "read": ".*"}' >/dev/null )
+    echo "login agents-work: the work vhost only"
+    # work is signed with its own key from now on: every node needs it
+    me="$(cat "$D/host-label" 2>/dev/null || hostname -s 2>/dev/null || hostname)"
+    for n in $(grep -v '^\s*#' "$D/nodes" | awk 'NF==2 {print $1}'); do
+      case "$n" in "$me" | "$me"-1) continue ;; esac
+      if ssh -o BatchMode=yes -o ConnectTimeout=8 "$n" 'umask 077; cat > ~/.config/rabbitmq/signing.work.key' < "$D/signing.work.key"; then echo "work key: $n"; else echo "work key NOT copied to $n: run this again when it is reachable" >&2; fi
+    done
+    # that machine: the scripts, the work login and key, the nodes - and nothing personal
+    tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+    mkdir -p "$tmp/rabbitmq/bin"
+    cp -p "$REPO"/bus/bin/* "$tmp/rabbitmq/bin/"
+    cp -p "$REPO/bus/README.md" "$REPO/bus/AGENT-INSTRUCTIONS.md" "$REPO/bus/agent-wrappers.sh" "$tmp/rabbitmq/"
+    cp -p "$D/credentials.work" "$tmp/rabbitmq/credentials"
+    cp -p "$D/signing.work.key" "$D/nodes" "$tmp/rabbitmq/"
+    echo work > "$tmp/rabbitmq/space-only"
+    chmod 700 "$tmp/rabbitmq"
+    tar -C "$tmp" -cpf - rabbitmq | ssh "$host" 'mkdir -p ~/.config && cd ~/.config && tar -xpf - && chmod 700 rabbitmq && chmod 600 rabbitmq/credentials rabbitmq/signing.work.key && chmod +x rabbitmq/bin/*.sh && rm -f rabbitmq/signing.key rabbitmq/erlang.cookie'
+    # (~/.claude made if it is not there yet, so the hooks are in place when Claude Code first runs)
+    ssh "$host" 'mkdir -p ~/Scripts ~/.claude && for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh; do ln -sfn ~/.config/rabbitmq/bin/$s ~/Scripts/$s; done; ~/.config/rabbitmq/bin/hooks_install.sh && . ~/.config/rabbitmq/bin/rmq_lib.sh && echo "$RMQ_SPACE space; the bus answers at $(rmq_base)"'
     ;;
   widget-push)
     host="${2:?./setup.sh widget-push SSH-HOST}"

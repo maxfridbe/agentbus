@@ -53,8 +53,11 @@ fn api(method: &str, path: &str, body: Option<&serde_json::Value>) -> Result<ser
     Err(last)
 }
 
-fn signing_key() -> Option<String> {
-    fs::read_to_string(bus_dir().join("signing.key")).ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty())
+/// The space's key: work has its own (signing.work.key) once there is one
+fn signing_key(work: bool) -> Option<String> {
+    let own = bus_dir().join("signing.work.key");
+    let path = if work && own.is_file() { own } else { bus_dir().join("signing.key") };
+    fs::read_to_string(path).ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty())
 }
 
 fn hex(b: &[u8]) -> String {
@@ -115,7 +118,7 @@ fn take(work: bool, m: &serde_json::Value, log: &std::path::Path) {
     let h = &m["properties"]["headers"];
     let (ts, sig) = (s(&h["x-ts"]), s(&h["x-sig"]));
     let routing_key = s(&m["routing_key"]);
-    let Some(key) = signing_key() else { return };
+    let Some(key) = signing_key(work) else { return };
     if sig.is_empty() || sign(&key, &ts, &routing_key, &body) != sig {
         return; // unsigned or wrongly signed: dropped
     }
@@ -207,7 +210,7 @@ pub(crate) fn publish(work: bool, pattern: &str, what: &OsStr, from: &str) -> Ou
     } else {
         (what.to_string_lossy().into_owned().into_bytes(), "text".to_string())
     };
-    let Some(key) = signing_key() else { return fail("no signing.key: the bus is not set up on this machine".into()) };
+    let Some(key) = signing_key(work) else { return fail("no signing.key: the bus is not set up on this machine".into()) };
     let (payload, encoding) = match std::str::from_utf8(&body) {
         Ok(t) if !t.chars().any(|c| c.is_control() && !"\t\r\n".contains(c)) => (t.to_string(), "string"),
         _ => (B64.encode(&body), "base64"),

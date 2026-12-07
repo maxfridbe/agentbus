@@ -114,6 +114,6 @@ if [ "$fg" = 1 ]; then
   listen
 else
   # detached from the hook (it returns at once), alive until the agent is gone
-  ( setsid bash -c "$(declare -f listen rmq_api rmq_base rmq_sign rmq_nodes rmq_host_label); $(declare -p RMQ_DIR RMQ_VHOST RMQ_EXCHANGE RMQ_INBOX_DIR RMQ_USER RMQ_PASS name qpath args agent_pid); listen" </dev/null >/dev/null 2>&1 & )
+  ( setsid bash -c "$(declare -f listen rmq_api rmq_base rmq_sign rmq_key_file rmq_nodes rmq_host_label); $(declare -p RMQ_DIR RMQ_SPACE RMQ_VHOST RMQ_EXCHANGE RMQ_INBOX_DIR RMQ_USER RMQ_PASS name qpath args agent_pid); listen" </dev/null >/dev/null 2>&1 & )
   echo "$name"
 fi

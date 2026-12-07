@@ -112,3 +112,10 @@ command: nothing on the bus runs what it receives.
 - A node gone for good: `podman exec rabbitmq rabbitmqctl forget_cluster_node rabbit@<node>` on a node that is up.
 - New secrets: replace `signing.key` everywhere (old messages stop verifying); a new `erlang.cookie` means stopping all
   three nodes, replacing it everywhere and starting them again.
+
+## A machine on work only
+
+`./setup.sh work-only SSH-HOST` puts a machine on the work side without the personal secrets: it gets the login
+`agents-work` (permission in the `work` vhost only), `signing.work.key`, the nodes list and a `space-only` file, so its
+agents always register on work. Once `signing.work.key` exists, work messages are signed with it everywhere, so every
+machine on the bus needs it (the command copies it to the nodes) and listeners already running in work have to restart.

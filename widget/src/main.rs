@@ -105,6 +105,11 @@ static WORK: AtomicBool = AtomicBool::new(false);
 /// set when the space changed: the bus readers read again at once
 static SPACE_CHANGED: AtomicBool = AtomicBool::new(false);
 
+/// A work-only machine (setup.sh work-only): it has no personal login or key, so no personal side
+fn work_only() -> bool {
+    bus_dir().join("space-only").is_file()
+}
+
 fn is_work() -> bool {
     WORK.load(Ordering::Relaxed)
 }
@@ -225,7 +230,12 @@ fn snapshot(work: bool) -> Snapshot {
     let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}")));
     let mut last = String::from("no nodes listed");
     for (_, ip) in nodes() {
-        let nodes = match get_json(&ip, "/nodes?columns=name,running", &auth) {
+        let listed = if work_only() {
+            get_json(&ip, "/overview?columns=node", &auth).map(|v| serde_json::json!([{"name": v["node"], "running": true}]))
+        } else {
+            get_json(&ip, "/nodes?columns=name,running", &auth)
+        };
+        let nodes = match listed {
             Ok(v) => v,
             Err(e) => {
                 last = format!("{ip}: {e}");
@@ -256,6 +266,9 @@ fn snapshot(work: bool) -> Snapshot {
 /// The bus's health as markdown (tables of the nodes and the queues), from the management API - what the menu shows.
 fn health(work: bool) -> String {
     use base64::Engine as _;
+    if work_only() {
+        return "*The cluster's health needs the full login: this machine is on work only.*".into();
+    }
     let Some((user, pass)) = credentials() else { return "*The bus is not set up on this machine.*".into() };
     let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}")));
     let gb = |b: f64| if b >= 1e9 { format!("{:.1} GB", b / 1e9) } else if b >= 1e6 { format!("{:.0} MB", b / 1e6) } else { format!("{:.0} KB", b / 1e3) };
@@ -975,7 +988,7 @@ fn save_rail(w: f64) {
 /// The space as last chosen ("personal" at first).
 fn load_space() -> bool {
     let v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    v["space"] == "work"
+    v["space"] == "work" || work_only()
 }
 
 fn save_settings(theme: Theme, zoom: f64, pinned: bool) {
@@ -1633,7 +1646,7 @@ impl App {
 
     /// Show the other space: everything the panel shows and does is that space's from now on.
     fn set_space(&mut self, work: bool) {
-        if work == is_work() {
+        if work == is_work() || (!work && work_only()) {
             return;
         }
         WORK.store(work, Ordering::Relaxed);
@@ -2812,7 +2825,7 @@ impl App {
         let blink = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) / 500) % 2 == 0;
         let mut spx = sw + ri + 4.0;
         font(cr, face, 15.0, false);
-        for work in [false, true] {
+        for work in [false, true].into_iter().filter(|w| *w || !work_only()) {
             let l = if work { "WORK" } else { "PERSONAL" };
             let label = if is_work() != work && self.hidden_unread > 0 { format!("{l} {}", self.hidden_unread) } else { l.to_string() };
             let bw = text_w(cr, &label) + 40.0;

@@ -13,6 +13,8 @@ RMQ_BASE_INBOX="${RMQ_BASE_INBOX:-$HOME/.cache/agent-inbox}"
 # it or an ancestor process (space-<pid>), else a .agent-space file ("work") in its folder or a parent, else personal.
 rmq_space_init() {
   local s="${RMQ_SPACE:-}" p d
+  # a work-only machine (setup.sh work-only: it has only the work login and key): work, whatever is asked
+  if [ -f "$RMQ_DIR/space-only" ]; then s=work; fi
   if [ -z "$s" ]; then
     p=$$
     while [ "${p:-1}" -gt 1 ]; do
@@ -83,11 +85,16 @@ rmq_api() {
   fi
 }
 
-# The signature of a message: HMAC-SHA256 (the shared signing.key) over "ts\nrouting_key\nsha256(body)".
+# The space's signing key: work has its own (signing.work.key) once there is one; else the shared signing.key.
+rmq_key_file() {
+  if [ "${RMQ_SPACE:-}" = work ] && [ -f "$RMQ_DIR/signing.work.key" ]; then echo "$RMQ_DIR/signing.work.key"; else echo "$RMQ_DIR/signing.key"; fi
+}
+
+# The signature of a message: HMAC-SHA256 (the space's signing key) over "ts\nrouting_key\nsha256(body)".
 rmq_sign() {
   local ts="$1" key="$2" body_file="$3" digest
   digest="$(sha256sum "$body_file" | cut -d' ' -f1)"
-  printf '%s\n%s\n%s' "$ts" "$key" "$digest" | openssl dgst -sha256 -hmac "$(cat "$RMQ_DIR/signing.key")" -r | cut -d' ' -f1
+  printf '%s\n%s\n%s' "$ts" "$key" "$digest" | openssl dgst -sha256 -hmac "$(cat "$(rmq_key_file)")" -r | cut -d' ' -f1
 }
 
 # An AMQP topic pattern (* one word, # any words) as an anchored extended regex.

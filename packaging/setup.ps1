@@ -35,10 +35,19 @@ Write-Host "Panel installed in $app"
 
 # 2. the bus's files
 $beside = Join-Path $here 'config'
-if (Test-Path (Join-Path $beside 'credentials')) {
+if (Test-Path (Join-Path $beside 'space-only')) {
+    # work only: the work login and key; whatever personal secrets an earlier setup left here are removed
+    $files = 'credentials', 'signing.work.key', 'nodes', 'space-only'
+    foreach ($f in $files) { Copy-Item (Join-Path $beside $f) $bus -Force }
+    Remove-Item (Join-Path $bus 'signing.key') -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $env:USERPROFILE '.cache\agent-inbox\*.jsonl') -Force -ErrorAction SilentlyContinue
+    Write-Host "Bus files copied from $beside (work only)"
+}
+elseif (Test-Path (Join-Path $beside 'credentials')) {
     foreach ($f in $files) { Copy-Item (Join-Path $beside $f) $bus -Force }
     Write-Host "Bus files copied from $beside"
 }
+if (Test-Path (Join-Path $bus 'space-only')) { $files = 'credentials', 'signing.work.key', 'nodes'; $Space = 'work' }
 $missing = $files | Where-Object { -not (Test-Path (Join-Path $bus $_)) }
 if ($From -or $missing) {
     if (-not $From) { $From = Read-Host "ssh login of a machine already on the bus (user@host)" }

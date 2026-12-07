@@ -332,7 +332,11 @@ def main():
     args = [a for a in args if a != "--tap"]
     name, pid = args[0], int(args[1])
     os.makedirs(INBOX, exist_ok=True)
-    key = open(os.path.join(D, "signing.key")).read().strip().encode()
+    # work has its own key once there is one (rmq_lib.sh rmq_key_file)
+    keyfile = os.path.join(D, "signing.work.key")
+    if VHOST != "work" or not os.path.exists(keyfile):
+        keyfile = os.path.join(D, "signing.key")
+    key = open(keyfile).read().strip().encode()
     log = os.path.join(INBOX, name + ".jsonl")
     ready = os.path.join(INBOX, "ready-" + name)
     pidfile = os.path.join(INBOX, "listener-" + name + ".pid")
