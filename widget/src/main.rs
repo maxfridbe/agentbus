@@ -2704,24 +2704,13 @@ impl App {
             placed.push((ax, bw, *label, hit.clone()));
             ax -= GUT;
         }
-        // the spaces: the one shown is lit in its colour, the other dim (blinking its colour with a count when
-        // messages came in it); drawn once the actions are placed, to fit what is left (smaller when it is tight)
-        let blink = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) / 500) % 2 == 0;
-        let labels: Vec<(bool, String)> = [false, true]
-            .iter()
-            .map(|&work| {
-                let l = if work { "WORK" } else { "PERSONAL" };
-                (work, if is_work() != work && self.hidden_unread > 0 { format!("{l} {}", self.hidden_unread) } else { l.to_string() })
-            })
-            .collect();
-        // the views and the spaces share what the actions leave: all at the largest size that fits them (the views'
-        // labels are long since the panel's address became one)
+        // the views share what the actions leave: the largest size that fits them (the spaces are on the south arm)
         let room = ax - x - GUT * 2.0;
         let (size, pad) = [(17.0, 26.0), (15.0, 18.0), (13.0, 8.0), (12.0, 4.0), (11.0, 0.0)]
             .into_iter()
             .find(|&(sz, pd)| {
                 font(cr, face, sz, false);
-                views.iter().map(|(l, _, _)| text_w(cr, l) + pd + 28.0 + GUT).sum::<f64>() + labels.iter().map(|(_, l)| text_w(cr, l) + pd + 28.0 + GUT).sum::<f64>() <= room
+                views.iter().map(|(l, _, _)| text_w(cr, l) + pd + 28.0 + GUT).sum::<f64>() <= room
             })
             .unwrap_or((11.0, 0.0));
         font(cr, face, size, false);
@@ -2739,29 +2728,6 @@ impl App {
             cr.move_to(x + (bw - text_w(cr, label)) / 2.0, nh - 9.0);
             let _ = show_m(cr, label);
             if self.live == *live {
-                for off in [2.0, 7.0] {
-                    cr.rectangle(x + off, 0.0, 2.5, nh);
-                    cr.rectangle(x + bw - off - 2.5, 0.0, 2.5, nh);
-                }
-                let _ = cr.fill();
-            }
-            x += bw + GUT;
-        }
-        for (work, label) in &labels {
-            let bw = text_w(cr, label) + pad + 28.0;
-            if x + bw + GUT > ax {
-                break;
-            }
-            // as the views: the space shown has a double black line down each side; PERSONAL shown wears the panel's
-            // accent, WORK shown its red; the hidden one is dim, blinking its colour with a count (the user, 2026-12-07)
-            let shown = is_work() == *work;
-            let color = if shown && !*work { chrome } else if shown || (self.hidden_unread > 0 && blink) { space_color(*work) } else { IDLE_C };
-            self.segment(cr, x, 0.0, bw, nh, color, "", size, Hit::Space(*work));
-            font(cr, LCARS_FONT, size, false);
-            set(cr, BLACK);
-            cr.move_to(x + (bw - text_w(cr, label)) / 2.0, nh - 9.0);
-            let _ = show_m(cr, label);
-            if shown {
                 for off in [2.0, 7.0] {
                     cr.rectangle(x + off, 0.0, 2.5, nh);
                     cr.rectangle(x + bw - off - 2.5, 0.0, 2.5, nh);
@@ -2925,15 +2891,47 @@ impl App {
 
         prof("rail");
         // ---- the south arm: whom a message goes to, the nodes (status, not actions) ----
+        // the spaces at the west end of the south arm (they were on the north arm; the free text "TO … · … SPACE" was
+        // here: the user, 2026-12-07). The one shown has a double black line down each side - PERSONAL in the panel's
+        // accent, WORK in its red; the hidden one is dim, blinking its colour with a count
+        let blink = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) / 500) % 2 == 0;
+        let mut spx = sw + ri + 4.0;
         font(cr, face, 15.0, false);
-        let to = targets.get(self.selected).map(|t| if t == EVERYONE { "EVERYONE".to_string() } else { short_name(t).to_uppercase() }).unwrap_or_default();
-        let foot = if self.status.is_empty() { format!("TO {to}") } else { format!("TO {to}  ·  {}", self.status.to_uppercase()) };
+        for work in [false, true] {
+            let l = if work { "WORK" } else { "PERSONAL" };
+            let label = if is_work() != work && self.hidden_unread > 0 { format!("{l} {}", self.hidden_unread) } else { l.to_string() };
+            let bw = text_w(cr, &label) + 40.0;
+            let shown = is_work() == work;
+            let color = if shown && !work { chrome } else if shown || (self.hidden_unread > 0 && blink) { space_color(work) } else { IDLE_C };
+            set(cr, BLACK);
+            cr.rectangle(spx - GUT, h - sh, GUT, sh);
+            let _ = cr.fill();
+            self.segment(cr, spx, h - sh, bw, sh, color, "", 15.0, Hit::Space(work));
+            font(cr, face, 15.0, false);
+            set(cr, BLACK);
+            cr.move_to(spx + (bw - text_w(cr, &label)) / 2.0, h - 10.0);
+            let _ = show_m(cr, &label);
+            if shown {
+                for off in [2.0, 7.0] {
+                    cr.rectangle(spx + off, h - sh, 2.5, sh);
+                    cr.rectangle(spx + bw - off - 2.5, h - sh, 2.5, sh);
+                }
+                let _ = cr.fill();
+            }
+            spx += bw;
+            set(cr, BLACK);
+            cr.rectangle(spx, h - sh, GUT, sh);
+            let _ = cr.fill();
+            spx += GUT;
+        }
+        font(cr, face, 15.0, false);
+        let foot = self.status.to_uppercase();
         let mut nx = s_end;
         let mut node_segs = vec![];
         for (name, up) in self.snap.nodes.iter().rev() {
             let label = name.to_uppercase();
             let nw = text_w(cr, &label) + 24.0;
-            if nx - nw < sw + ri + 260.0 {
+            if nx - nw < spx + 120.0 {
                 break;
             }
             nx -= nw;
@@ -2958,8 +2956,8 @@ impl App {
             let _ = show_m(cr, &label);
         }
         set(cr, BLACK);
-        cr.move_to(sw + ri + 4.0, h - 10.0);
-        let _ = show_m(cr, &ellipsize(cr, &foot, nx - sw - ri - 20.0));
+        cr.move_to(spx + 8.0, h - 10.0);
+        let _ = show_m(cr, &ellipsize(cr, &foot, (nx - spx - 24.0).max(0.0)));
         if !self.snap.error.is_empty() {
             set(cr, RED);
             font(cr, body(), 12.0, false);
