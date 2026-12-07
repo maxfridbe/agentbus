@@ -376,6 +376,8 @@ enum Hit {
     ViewCopy,
     ViewExternal,
     ViewClose,
+    /// the message opened in full, into the line to type in (its file attached), to send on to someone else
+    ViewForward,
     /// pin the panel as a window the window manager places (or back to an overlay)
     Pin,
     /// the panel fills the screen (or back to its size)
@@ -1856,6 +1858,7 @@ impl App {
                 }
             }
             Some(Hit::ViewClose) => self.close_viewer(),
+            Some(Hit::ViewForward) => self.forward_view(),
             Some(Hit::Qa) => {
                 // the picture is of what was on screen when QA was pressed: the menu too, when it was open
                 self.menu_open = menu_was;
@@ -2341,6 +2344,20 @@ impl App {
         };
         self.menu_open = false;
         self.viewer = Some(Viewer { title, text, image, path: file, size: 15.0, scroll: 0.0, sel: None, dragging: false });
+        self.needs_redraw = true;
+    }
+
+    /// FORWARD: the open message into the line to type in, as a forward (its file attached), and the viewer closed -
+    /// pick who gets it in SEND TO, add a word if you like, and SEND
+    fn forward_view(&mut self) {
+        let Some(v) = self.viewer.take() else { return };
+        let from = v.title.split("  ·  ").next().unwrap_or(&v.title).to_string();
+        let body = if v.image.is_some() { String::new() } else if v.path.is_some() { String::new() } else { v.text.clone().unwrap_or_default() };
+        self.input = if body.is_empty() { format!("Forwarded from {from}") } else { format!("Forwarded from {from}:\n\n{body}") };
+        self.caret = self.input.len();
+        self.attach = v.path.clone();
+        self.live = false;
+        self.status = "forward: pick who gets it in SEND TO, then SEND".into();
         self.needs_redraw = true;
     }
 
@@ -3555,6 +3572,9 @@ impl App {
         let (mx, mw) = (fx + 28.0, fw - 56.0);
         // the controls, east to west: CLOSE, OPEN, COPY, A+, A-
         let mut controls: Vec<(String, Hit, (f64, f64, f64))> = vec![("CLOSE".into(), Hit::ViewClose, RED)];
+        if !lcars {
+            controls.push(("FORWARD".into(), Hit::ViewForward, GREEN));
+        }
         if v.path.is_some() {
             controls.push(("OPEN".into(), Hit::ViewExternal, LILAC));
         }
@@ -3578,6 +3598,21 @@ impl App {
             };
             // in the colour of what opened it: the conversation's
             (bx, by, bw, bh) = self.paint_section(cr, (fx, fy, fw, fh), self.chrome_now(), &title, &controls, &what);
+            // FORWARD on the south arm, at its east end before the cap (the section's geometry: paint_section_as)
+            {
+                let g = 7.0;
+                let (arm, cap) = (30.0, 30.0);
+                let (sx, sy, sww, shh) = (fx + g, fy + g, fw - 2.0 * g, fh - 2.0 * g);
+                let end = sx + sww - cap - GUT;
+                font(cr, LCARS_FONT, 16.0, false);
+                let w = text_w(cr, "FORWARD") + 30.0;
+                let (x, y) = (end - w, sy + shh - arm);
+                set(cr, BLACK);
+                cr.rectangle(x - GUT, y, GUT, arm);
+                cr.rectangle(end, y, GUT, arm);
+                let _ = cr.fill();
+                self.section_action(cr, x, y, w, arm, GREEN, "FORWARD", Hit::ViewForward);
+            }
         } else {
             font(cr, face, 16.0, false);
             let mut x = mx + mw;
