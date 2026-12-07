@@ -101,8 +101,3 @@ localhost only; epmd on 14369, distribution on 25672; the other nodes as its clu
 `agents` exchange and the replicated `agents.history` queue, links the scripts into `~/Scripts`, adds the hooks to
 every Claude Code config (`~/.claude`, `~/.config/claude-*`) and the instructions to Codex's `~/.codex/AGENTS.md`,
 and the `codex` / `agy` wrappers to `~/.bashrc`.
-
-## Running now
-
-laptop (`laptop-1`), node1, node2, node3 and node4 are one cluster (2026-12-05). `bus/nodes.example` is
-that list. tablet (a TabPro S tablet, GNOME) is a client with the panel (2026-12-06): no broker of its own.
