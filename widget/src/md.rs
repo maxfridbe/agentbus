@@ -154,9 +154,28 @@ fn set_font(cr: &Cr, st: &Style, kind: Kind) -> f64 {
             (st.head, FontSlant::Normal, w, st.size * k)
         }
     };
-    cr.select_font_face(face, slant, weight);
+    select(cr, face, slant, weight);
     cr.set_font_size(size);
     size
+}
+
+/// select_font_face; on Windows the LCARS face comes through GDI (win.rs: the font beside the program)
+pub fn select(cr: &Cr, face: &str, slant: FontSlant, weight: FontWeight) {
+    #[cfg(windows)]
+    if let Some(f) = crate::win::own_face(face, weight) {
+        cr.set_font_face(&f);
+        return;
+    }
+    cr.select_font_face(face, slant, weight);
+}
+
+/// The family, slant and weight of the context's face (a face that is not a toy one - Windows' LCARS - is asked
+/// nothing: asking would put it in error)
+fn described(own: &cairo::FontFace) -> (String, FontSlant, FontWeight) {
+    if own.type_() != cairo::FontType::FontTypeToy {
+        return ("(own)".into(), FontSlant::Normal, FontWeight::Normal);
+    }
+    (own.toy_get_family().unwrap_or_default(), own.toy_get_slant(), own.toy_get_weight())
 }
 
 fn width_of(cr: &Cr, st: &Style, kind: Kind, s: &str) -> f64 {
@@ -166,7 +185,10 @@ fn width_of(cr: &Cr, st: &Style, kind: Kind, s: &str) -> f64 {
 
 /// Faces tried, in order, for a character the span's own face lacks: Cairo's toy fonts do no fallback, so a ✅ in
 /// an agent's message was a box (bug-20261206-104543-a636)
+#[cfg(unix)]
 const FALLBACK: [&str; 5] = ["Noto Color Emoji", "Noto Sans Symbols 2", "Noto Sans Symbols", "Symbola", "DejaVu Sans"];
+#[cfg(windows)]
+const FALLBACK: [&str; 3] = ["Segoe UI Emoji", "Segoe UI Symbol", "Arial"];
 
 thread_local! {
     /// whether a face has a character, as asked once
@@ -175,7 +197,7 @@ thread_local! {
 
 /// Whether the context's current face draws `c` (not the missing-glyph box)
 fn has(cr: &Cr, c: char) -> bool {
-    let face = cr.font_face().toy_get_family().unwrap_or_default();
+    let face = described(&cr.font_face()).0;
     let key = (face, c);
     if let Some(v) = HAS.with(|h| h.borrow().get(&key).copied()) {
         return v;
@@ -192,8 +214,7 @@ fn runs(cr: &Cr, s: &str) -> Vec<(Option<&'static str>, String)> {
         return vec![(None, s.to_string())];
     }
     let own = cr.font_face();
-    let (slant, weight) = (own.toy_get_slant(), own.toy_get_weight());
-    let family = own.toy_get_family().unwrap_or_default();
+    let (_, slant, weight) = described(&own);
     for c in s.chars() {
         let face = if c.is_ascii() || has(cr, c) {
             None
@@ -202,7 +223,7 @@ fn runs(cr: &Cr, s: &str) -> Vec<(Option<&'static str>, String)> {
                 cr.select_font_face(f, slant, weight);
                 has(cr, c)
             });
-            cr.select_font_face(&family, slant, weight);
+            cr.set_font_face(&own);
             found
         };
         match out.last_mut() {
@@ -218,7 +239,8 @@ pub fn show_fb(cr: &Cr, s: &str) {
     let own = cr.font_face();
     for (face, t) in runs(cr, s) {
         if let Some(f) = face {
-            cr.select_font_face(f, own.toy_get_slant(), own.toy_get_weight());
+            let (_, slant, weight) = described(&own);
+            cr.select_font_face(f, slant, weight);
         }
         let _ = cr.show_text(&t);
         if face.is_some() {
@@ -233,7 +255,8 @@ pub fn width_fb(cr: &Cr, s: &str) -> f64 {
     let mut w = 0.0;
     for (face, t) in runs(cr, s) {
         if let Some(f) = face {
-            cr.select_font_face(f, own.toy_get_slant(), own.toy_get_weight());
+            let (_, slant, weight) = described(&own);
+            cr.select_font_face(f, slant, weight);
         }
         w += cr.text_extents(&t).map(|e| e.x_advance()).unwrap_or(0.0);
         if face.is_some() {

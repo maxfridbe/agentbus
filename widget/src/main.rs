@@ -4955,7 +4955,7 @@ fn prof(label: &str) {
 }
 
 fn font(cr: &Cr, face: &str, size: f64, bold: bool) {
-    cr.select_font_face(face, FontSlant::Normal, if bold { FontWeight::Bold } else { FontWeight::Normal });
+    md::select(cr, face, FontSlant::Normal, if bold { FontWeight::Bold } else { FontWeight::Normal });
     cr.set_font_size(size);
 }
 

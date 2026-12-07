@@ -368,6 +368,39 @@ fn load_fonts() {
     }
 }
 
+/// The LCARS face as a GDI font (GDI sees the font load_fonts added for this process; DirectWrite, which Cairo's toy
+/// fonts use here, does not). None for any other face.
+pub(crate) fn own_face(face: &str, weight: FontWeight) -> Option<cairo::FontFace> {
+    use windows_sys::Win32::Graphics::Gdi::{DEFAULT_CHARSET, LOGFONTW};
+    extern "C" {
+        fn cairo_win32_font_face_create_for_logfontw(logfont: *const LOGFONTW) -> *mut cairo::ffi::cairo_font_face_t;
+    }
+    thread_local! {
+        static MADE: std::cell::RefCell<[Option<cairo::FontFace>; 2]> = Default::default();
+    }
+    if face != LCARS_FONT {
+        return None;
+    }
+    let bold = weight == FontWeight::Bold;
+    MADE.with(|m| {
+        m.borrow_mut()[bold as usize]
+            .get_or_insert_with(|| {
+                // SAFETY: a zeroed LOGFONTW with a NUL-terminated name; the face returned is ours to release
+                unsafe {
+                    let mut lf: LOGFONTW = std::mem::zeroed();
+                    lf.lfWeight = if bold { 700 } else { 400 };
+                    lf.lfCharSet = DEFAULT_CHARSET;
+                    for (to, from) in lf.lfFaceName.iter_mut().zip(LCARS_FONT.encode_utf16()) {
+                        *to = from;
+                    }
+                    cairo::FontFace::from_raw_full(cairo_win32_font_face_create_for_logfontw(&lf))
+                }
+            })
+            .clone()
+            .into()
+    })
+}
+
 /// A 16-bit WAV at a volume, played and waited for
 pub(crate) fn play_file(path: &std::path::Path, volume: f64) {
     use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
