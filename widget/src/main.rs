@@ -2662,16 +2662,10 @@ impl App {
         // active one's colour
         // both views stay east of the title, in their places (LIVE moved west of it when on: "make right", 2026-12-06);
         // the run after them takes the active one's colour
-        let views: Vec<(&str, bool, (f64, f64, f64))> = vec![("TO ME", false, LILAC), ("LIVE", true, GREEN)];
-        font(cr, face, 17.0, false);
-        for (label, live, color) in views {
-            let bw = text_w(cr, label) + 34.0;
-            if x + bw + GUT > n_end {
-                break;
-            }
-            self.segment(cr, x, 0.0, bw, nh, color, label, 17.0, Hit::View(live));
-            x += bw + GUT;
-        }
+        // the panel's own inbox is named on its button (it was TO ME, the address sat at the end of the arm), and the
+        // traffic is ALL PANELS (was LIVE; the user, 2026-12-07)
+        let mine = self.mine_label();
+        let views: Vec<(&str, bool, (f64, f64, f64))> = vec![(mine.as_str(), false, LILAC), ("ALL PANELS", true, GREEN)];
         // the actions, at the east end of the north arm, before its cap
         let mut actions: Vec<(&str, Hit)> = vec![("QA", Hit::Qa), (if self.full { "EXIT FULL" } else { "FULL" }, Hit::Full)];
         if self.layer_shell.is_some() {
@@ -2681,6 +2675,7 @@ impl App {
         if self.update_ready {
             actions.insert(0, ("UPDATE", Hit::Update));
         }
+        font(cr, face, 17.0, false);
         let mut ax = n_end;
         let mut placed = vec![];
         for (label, hit) in actions.iter().rev() {
@@ -2699,15 +2694,25 @@ impl App {
                 (work, if is_work() != work && self.hidden_unread > 0 { format!("{l} {}", self.hidden_unread) } else { l.to_string() })
             })
             .collect();
+        // the views and the spaces share what the actions leave: all at the largest size that fits them (the views'
+        // labels are long since the panel's address became one)
         let room = ax - x - GUT * 2.0;
         let (size, pad) = [(17.0, 26.0), (15.0, 18.0), (13.0, 12.0)]
             .into_iter()
             .find(|&(sz, pd)| {
                 font(cr, face, sz, false);
-                labels.iter().map(|(_, l)| text_w(cr, l) + pd + GUT).sum::<f64>() <= room
+                views.iter().map(|(l, _, _)| text_w(cr, l) + pd + 8.0 + GUT).sum::<f64>() + labels.iter().map(|(_, l)| text_w(cr, l) + pd + GUT).sum::<f64>() <= room
             })
             .unwrap_or((13.0, 12.0));
         font(cr, face, size, false);
+        for (label, live, color) in &views {
+            let bw = text_w(cr, label) + pad + 8.0;
+            if x + bw + GUT > ax {
+                break;
+            }
+            self.segment(cr, x, 0.0, bw, nh, *color, label, size, Hit::View(*live));
+            x += bw + GUT;
+        }
         for (work, label) in &labels {
             let bw = text_w(cr, label) + pad;
             if x + bw + GUT > ax {
@@ -2725,16 +2730,13 @@ impl App {
             cr.rectangle(x, 0.0, ax - x, nh);
             set(cr, chrome);
         let _ = cr.fill(); // (the Hull's colour: it changes with the selection, as the rest of the Hull does)
-            // the panel's address, as structure; in full screen the battery before it (nothing else shows it then)
+            // in full screen the battery (nothing else shows it then); the panel's address is on its view button
             font(cr, face, 14.0, false);
             set(cr, BLACK);
-            // the longest that fits: the battery and the address, the battery alone, the address alone
             let mut lines = vec![];
             if let Some(b) = self.battery().filter(|_| self.full) {
-                lines.push(format!("{b}   ·   {}", self.me.to_uppercase()));
                 lines.push(b);
             }
-            lines.push(self.me.to_uppercase());
             let me = lines.into_iter().find(|l| text_w(cr, l) + 24.0 < ax - x).unwrap_or_default();
             if !me.is_empty() {
                 cr.move_to(ax - 12.0 - text_w(cr, &me), nh - 9.0);
@@ -2939,7 +2941,7 @@ impl App {
         // still takes the whole Fill
         let whole = (fx, fy, fw, fh);
         let (fx, fy, fw, fh) = if self.live {
-            let (cx, cy, cw, ch) = self.paint_section_north(cr, (fx, fy, fw, fh), GREEN, "LIVE", &[("TO ME".to_string(), Hit::View(false), LILAC)], "EVERY MESSAGE GOING BY ON THE BUS, WHILE THE PANEL IS OPEN");
+            let (cx, cy, cw, ch) = self.paint_section_north(cr, (fx, fy, fw, fh), GREEN, "ALL PANELS", &[(self.mine_label(), Hit::View(false), LILAC)], "EVERY MESSAGE GOING BY ON THE BUS, WHILE THE PANEL IS OPEN");
             (cx - 28.0, cy - 20.0, cw + 56.0, ch + 30.0)
         } else {
             (fx, fy, fw, fh)
@@ -2952,7 +2954,7 @@ impl App {
         let attach_h = if self.attach.is_some() { 64.0 } else { 0.0 };
         // the heading, as the menu's: who this conversation is with (or the traffic), in amber over a rule
         let who = if self.live {
-            "LIVE  ·  EVERY MESSAGE ON THE BUS".to_string()
+            "ALL PANELS  ·  EVERY MESSAGE ON THE BUS".to_string()
         } else if self.chat() == EVERYONE {
             "EVERYONE  ·  EVERY AGENT WITH AN INBOX".to_string()
         } else {
@@ -2999,7 +3001,7 @@ impl App {
             set(cr, DIM);
             cr.move_to(mx, floor + 24.0);
             let empty = if self.live {
-                "LIVE  ·  NOTHING HAS GONE BY SINCE THE PANEL OPENED".to_string()
+                "ALL PANELS  ·  NOTHING HAS GONE BY SINCE THE PANEL OPENED".to_string()
             } else if self.chat() == EVERYONE {
                 "NO BROADCASTS YET  ·  WHAT YOU SEND HERE GOES TO EVERY AGENT".to_string()
             } else {
@@ -4266,6 +4268,11 @@ impl App {
         if work { &self.me_work } else { &self.me_personal }
     }
 
+    /// The label of the view of this panel's own inbox: its address (PANEL.LAPTOP), or TO ME before it has one
+    fn mine_label(&self) -> String {
+        if self.me.is_empty() { "TO ME".into() } else { self.me.to_uppercase() }
+    }
+
     fn reload_messages(&mut self) {
         self.msgs = self.read_messages();
     }
@@ -4633,7 +4640,8 @@ impl App {
         let mw = w - mx - pad;
         // the tabs: the messages to me, the live traffic
         let mut tx = mx;
-        for (label, live) in [("TO ME", false), ("LIVE", true)] {
+        let mine = self.mine_label();
+        for (label, live) in [(mine.as_str(), false), ("ALL PANELS", true)] {
             font(cr, "Sans", 11.0, true);
             let tw = text_w(cr, label) + 18.0;
             rounded(cr, tx - 6.0, top - 13.0, tw, 18.0, 9.0);
