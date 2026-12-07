@@ -38,6 +38,10 @@ const H: u32 = 660;
 const EVERYONE: &str = "agent.#";
 /// yy.mmdd.## for a release (build.rs)
 const VERSION: &str = env!("PANEL_VERSION");
+/// A Hull button's label: this far from its south and east edges
+const LABEL_PAD: f64 = 9.0;
+/// The west rail in ALL PANELS: no targets, only the Hull's C
+const RAIL_SHUT: f64 = 40.0;
 
 /// The local calendar time of a Unix time
 fn local_tm(t: i64) -> libc::tm {
@@ -2542,7 +2546,8 @@ impl App {
         prof("start");
         let face = LCARS_FONT;
         let chrome = self.chrome_now();
-        let (sw, nh, sh, ro, ri) = (self.rail_w.min(w * 0.5).max(110.0), 46.0, 34.0, 52.0, 30.0);
+        // (ALL PANELS sends to nobody in particular: the rail shuts to the Hull's C, and opens again with the inbox)
+        let (sw, nh, sh, ro, ri) = (if self.live { RAIL_SHUT } else { self.rail_w.min(w * 0.5).max(110.0) }, 46.0, 34.0, 52.0, 30.0);
         self.fill_x.set(sw);
         // the navigation on the right: the geometry mirrored (the text in it upright); the Fill unmirrored below
         let mirror = mirrored();
@@ -2669,7 +2674,9 @@ impl App {
             self.segment(cr, x, 0.0, bw, nh, c, "", size, Hit::View(*live));
             font(cr, LCARS_FONT, size, false);
             set(cr, BLACK);
-            cr.move_to(x + (bw - text_w(cr, label)) / 2.0, nh - 9.0);
+            // (the shown one's label keeps its distance from the lines drawn inside its edge)
+            let inset = if self.live == *live { 9.5 } else { 0.0 };
+            cr.move_to(x + bw - inset - LABEL_PAD - text_w(cr, label), nh - LABEL_PAD);
             let _ = show_m(cr, label);
             if self.live == *live {
                 for off in [2.0, 7.0] {
@@ -2721,121 +2728,123 @@ impl App {
         prof("north");
         // ---- the west rail: the targets, as edge actions ----
         let targets = self.targets();
-        // the first button sits right under the rail's label (structure) - the label clear above it
-        let rail_top = nh + 26.0;
-        let rail_bottom = h - sh - ri - 10.0;
-        font(cr, face, 14.0, false);
-        set(cr, BLACK);
-        cr.move_to(sw - 10.0 - text_w(cr, "SEND TO"), nh + 18.0);
-        let _ = show_m(cr, "SEND TO");
-        let (bh, rows) = (52.0, ((rail_bottom - rail_top + GUT) / (52.0 + GUT)).floor().max(1.0) as usize);
-        // the selected one first, joined to the Hull right under SEND TO (no gutter: it is the Hull's colour); the rest
-        // in their order below it, each a gutter apart. A new selection moves them there (eased, ~0.35 s).
-        let sel = self.selected.min(targets.len().saturating_sub(1));
-        let (panels, others): (Vec<usize>, Vec<usize>) = (0..targets.len()).filter(|i| *i != sel).partition(|i| is_panel(&targets[*i]));
-        let mut order: Vec<usize> = vec![sel];
-        order.extend(others.into_iter().take(rows.saturating_sub(1 + panels.len())));
-        order.extend(panels);
-        order.truncate(rows);
-        let p = self.rail_t.get().map(|t| (t.elapsed().as_secs_f64() / 0.35).min(1.0)).unwrap_or(1.0);
-        let e = ease_out(p);
-        let from = self.rail_from.borrow().clone();
-        // the full text open (the viewer): a line item under the selected target, lit - the others move down for it
-        let sub_h = 40.0;
-        // its label: the opening words of what is shown (the target above already says who it is from)
-        let viewing = self
-            .viewer
-            .as_ref()
-            .map(|v| v.text.as_deref().and_then(|t| t.lines().map(|l| l.replace(['*', '#', '`', '_'], "").trim().to_string()).find(|l| !l.is_empty())).unwrap_or_else(|| v.title.clone()))
-            .filter(|_| !self.live);
-        let sub = if viewing.is_some() { sub_h + GUT } else { 0.0 };
-        let mut placed: Vec<(usize, f64)> = order
-            .iter()
-            .enumerate()
-            .map(|(slot, i)| {
-                let to = rail_top + 4.0 + slot as f64 * (bh + GUT) + if slot > 0 { sub } else { 0.0 };
-                let y = match from.get(i) {
-                    Some(f) if p < 1.0 => f + (to - f) * e,
-                    _ => to,
+        if !self.live {
+            // the first button sits right under the rail's label (structure) - the label clear above it
+            let rail_top = nh + 26.0;
+            let rail_bottom = h - sh - ri - 10.0;
+            font(cr, face, 14.0, false);
+            set(cr, BLACK);
+            cr.move_to(sw - 10.0 - text_w(cr, "SEND TO"), nh + 18.0);
+            let _ = show_m(cr, "SEND TO");
+            let (bh, rows) = (52.0, ((rail_bottom - rail_top + GUT) / (52.0 + GUT)).floor().max(1.0) as usize);
+            // the selected one first, joined to the Hull right under SEND TO (no gutter: it is the Hull's colour); the rest
+            // in their order below it, each a gutter apart. A new selection moves them there (eased, ~0.35 s).
+            let sel = self.selected.min(targets.len().saturating_sub(1));
+            let (panels, others): (Vec<usize>, Vec<usize>) = (0..targets.len()).filter(|i| *i != sel).partition(|i| is_panel(&targets[*i]));
+            let mut order: Vec<usize> = vec![sel];
+            order.extend(others.into_iter().take(rows.saturating_sub(1 + panels.len())));
+            order.extend(panels);
+            order.truncate(rows);
+            let p = self.rail_t.get().map(|t| (t.elapsed().as_secs_f64() / 0.35).min(1.0)).unwrap_or(1.0);
+            let e = ease_out(p);
+            let from = self.rail_from.borrow().clone();
+            // the full text open (the viewer): a line item under the selected target, lit - the others move down for it
+            let sub_h = 40.0;
+            // its label: the opening words of what is shown (the target above already says who it is from)
+            let viewing = self
+                .viewer
+                .as_ref()
+                .map(|v| v.text.as_deref().and_then(|t| t.lines().map(|l| l.replace(['*', '#', '`', '_'], "").trim().to_string()).find(|l| !l.is_empty())).unwrap_or_else(|| v.title.clone()))
+                .filter(|_| !self.live);
+            let sub = if viewing.is_some() { sub_h + GUT } else { 0.0 };
+            let mut placed: Vec<(usize, f64)> = order
+                .iter()
+                .enumerate()
+                .map(|(slot, i)| {
+                    let to = rail_top + 4.0 + slot as f64 * (bh + GUT) + if slot > 0 { sub } else { 0.0 };
+                    let y = match from.get(i) {
+                        Some(f) if p < 1.0 => f + (to - f) * e,
+                        _ => to,
+                    };
+                    (*i, y)
+                })
+                .collect();
+            *self.rail_pos.borrow_mut() = placed.iter().cloned().collect();
+            // the others first, the selected last (on top while they pass each other)
+            placed.sort_by_key(|(i, _)| *i == order[0]);
+            for (i, y) in placed {
+                let t = &targets[i];
+                // joined to the Hull only while it is who you send to (in LIVE nothing is: every button has its gutter)
+                let selected = i == order[0] && !self.live;
+                let color = if selected { chrome } else if self.offline(t) { RED } else { TARGET_COLORS[i % TARGET_COLORS.len()] };
+                if !selected {
+                    set(cr, BLACK);
+                    cr.rectangle(0.0, y - GUT, sw, GUT);
+                    let _ = cr.fill();
+                }
+                let (l1, l2) = if t == EVERYONE {
+                    ("EVERYONE".to_string(), "ALL INBOXES".to_string())
+                } else if is_panel(t) {
+                    (t.trim_start_matches("panel.").to_uppercase(), "PANEL".to_string())
+                } else {
+                    let p: Vec<&str> = t.split('.').collect();
+                    (p.get(3..).map(|r| r.join(".")).unwrap_or_default().to_uppercase(), format!("{} · {}", p.get(1).unwrap_or(&""), p.get(2).unwrap_or(&"")).to_uppercase())
                 };
-                (*i, y)
-            })
-            .collect();
-        *self.rail_pos.borrow_mut() = placed.iter().cloned().collect();
-        // the others first, the selected last (on top while they pass each other)
-        placed.sort_by_key(|(i, _)| *i == order[0]);
-        for (i, y) in placed {
-            let t = &targets[i];
-            // joined to the Hull only while it is who you send to (in LIVE nothing is: every button has its gutter)
-            let selected = i == order[0] && !self.live;
-            let color = if selected { chrome } else if self.offline(t) { RED } else { TARGET_COLORS[i % TARGET_COLORS.len()] };
-            if !selected {
-                set(cr, BLACK);
-                cr.rectangle(0.0, y - GUT, sw, GUT);
-                let _ = cr.fill();
-            }
-            let (l1, l2) = if t == EVERYONE {
-                ("EVERYONE".to_string(), "ALL INBOXES".to_string())
-            } else if is_panel(t) {
-                (t.trim_start_matches("panel.").to_uppercase(), "PANEL".to_string())
-            } else {
-                let p: Vec<&str> = t.split('.').collect();
-                (p.get(3..).map(|r| r.join(".")).unwrap_or_default().to_uppercase(), format!("{} · {}", p.get(1).unwrap_or(&""), p.get(2).unwrap_or(&"")).to_uppercase())
-            };
-            let l2 = if self.offline(t) { format!("OFFLINE · {l2}") } else { l2 };
-            // the selected one has no gutter above: the Hull's colour runs into it
-            cr.rectangle(0.0, y, sw, bh);
-            set(cr, color);
-            let _ = cr.fill();
-            self.flash(cr, 0.0, y, sw, bh);
-            self.hit(0.0, y, sw, bh, Hit::Target(i));
-            // unread: a black block with the count, at the segment's west end
-            let un = if selected && !self.live { 0 } else { self.unread(t, &targets) };
-            if un > 0 {
-                font(cr, face, 18.0, false);
-                let l = un.to_string();
-                let bw = text_w(cr, &l) + 18.0;
-                set(cr, BLACK);
-                cr.rectangle(0.0, y, bw, bh);
-                let _ = cr.fill();
+                let l2 = if self.offline(t) { format!("OFFLINE · {l2}") } else { l2 };
+                // the selected one has no gutter above: the Hull's colour runs into it
+                cr.rectangle(0.0, y, sw, bh);
                 set(cr, color);
-                cr.move_to((bw - text_w(cr, &l)) / 2.0, y + 32.0);
-                let _ = show_m(cr, &l);
+                let _ = cr.fill();
+                self.flash(cr, 0.0, y, sw, bh);
+                self.hit(0.0, y, sw, bh, Hit::Target(i));
+                // unread: a black block with the count, at the segment's west end
+                let un = if selected && !self.live { 0 } else { self.unread(t, &targets) };
+                if un > 0 {
+                    font(cr, face, 18.0, false);
+                    let l = un.to_string();
+                    let bw = text_w(cr, &l) + 18.0;
+                    set(cr, BLACK);
+                    cr.rectangle(0.0, y, bw, bh);
+                    let _ = cr.fill();
+                    set(cr, color);
+                    cr.move_to((bw - text_w(cr, &l)) / 2.0, y + 32.0);
+                    let _ = show_m(cr, &l);
+                }
+                set(cr, BLACK);
+                font(cr, face, 19.0, false);
+                let l1 = ellipsize(cr, &l1, sw - 20.0);
+                cr.move_to(sw - 10.0 - text_w(cr, &l1), y + 25.0);
+                let _ = show_m(cr, &l1);
+                font(cr, face, 12.0, false);
+                let l2 = ellipsize(cr, &l2, sw - 20.0);
+                cr.move_to(sw - 10.0 - text_w(cr, &l2), y + 43.0);
+                let _ = show_m(cr, &l2);
+                set(cr, BLACK);
+                cr.rectangle(0.0, y + bh, sw, GUT);
+                let _ = cr.fill();
             }
-            set(cr, BLACK);
-            font(cr, face, 19.0, false);
-            let l1 = ellipsize(cr, &l1, sw - 20.0);
-            cr.move_to(sw - 10.0 - text_w(cr, &l1), y + 25.0);
-            let _ = show_m(cr, &l1);
-            font(cr, face, 12.0, false);
-            let l2 = ellipsize(cr, &l2, sw - 20.0);
-            cr.move_to(sw - 10.0 - text_w(cr, &l2), y + 43.0);
-            let _ = show_m(cr, &l2);
-            set(cr, BLACK);
-            cr.rectangle(0.0, y + bh, sw, GUT);
+            if let (Some(title), Some(&sy)) = (viewing, self.rail_pos.borrow().get(&order[0])) {
+                // indented from the rail's edge, in the selected one's colour, lit: what the pane shows now
+                let (x0, y0) = (22.0, sy + bh + GUT);
+                set(cr, BLACK);
+                cr.rectangle(0.0, y0 - GUT, sw, sub_h + 2.0 * GUT);
+                let _ = cr.fill();
+                cr.rectangle(x0, y0, sw - x0, sub_h);
+                set(cr, TEXT);
+                let _ = cr.fill();
+                cr.rectangle(0.0, y0, x0 - GUT, sub_h);
+                set(cr, chrome);
             let _ = cr.fill();
-        }
-        if let (Some(title), Some(&sy)) = (viewing, self.rail_pos.borrow().get(&order[0])) {
-            // indented from the rail's edge, in the selected one's colour, lit: what the pane shows now
-            let (x0, y0) = (22.0, sy + bh + GUT);
-            set(cr, BLACK);
-            cr.rectangle(0.0, y0 - GUT, sw, sub_h + 2.0 * GUT);
-            let _ = cr.fill();
-            cr.rectangle(x0, y0, sw - x0, sub_h);
-            set(cr, TEXT);
-            let _ = cr.fill();
-            cr.rectangle(0.0, y0, x0 - GUT, sub_h);
-            set(cr, chrome);
-        let _ = cr.fill();
-            self.hit(0.0, y0, sw, sub_h, Hit::ViewShown);
-            set(cr, BLACK);
-            font(cr, face, 15.0, false);
-            let t = ellipsize(cr, &title.to_uppercase(), sw - x0 - 20.0);
-            cr.move_to(sw - 10.0 - text_w(cr, &t), y0 + 26.0);
-            let _ = show_m(cr, &t);
-        }
-        let _ = rows;
+                self.hit(0.0, y0, sw, sub_h, Hit::ViewShown);
+                set(cr, BLACK);
+                font(cr, face, 15.0, false);
+                let t = ellipsize(cr, &title.to_uppercase(), sw - x0 - 20.0);
+                cr.move_to(sw - 10.0 - text_w(cr, &t), y0 + 26.0);
+                let _ = show_m(cr, &t);
+            }
+            let _ = rows;
 
+        }
         prof("rail");
         // ---- the south arm: whom a message goes to, the nodes (status, not actions) ----
         // the spaces at the west end of the south arm (they were on the north arm; the free text "TO … · … SPACE" was
@@ -4087,7 +4096,8 @@ impl App {
         self.flash(cr, x, y, w, h);
         font(cr, LCARS_FONT, size, false);
         set(cr, BLACK);
-        cr.move_to(x + w - 12.0 - text_w(cr, label), y + h - 9.0);
+        // as far from the east edge as the baseline is from the south one
+        cr.move_to(x + w - LABEL_PAD - text_w(cr, label), y + h - LABEL_PAD);
         let _ = show_m(cr, label);
         self.hit(x, y, w, h, hit);
     }
@@ -5198,7 +5208,7 @@ impl App {
         // labels - the full text's line item did not close)
         let edge = self.rail_edge();
         let outward = if mirrored() { edge - dx } else { dx - edge };
-        if self.theme == Theme::Lcars && !self.interrupted() && (-6.0..=18.0).contains(&outward) && dy > 76.0 && dy < h - 64.0 {
+        if self.theme == Theme::Lcars && !self.live && !self.interrupted() && (-6.0..=18.0).contains(&outward) && dy > 76.0 && dy < h - 64.0 {
             self.dragging_rail = true;
             self.finger = Some((id, pos, pos, Finger::Rail));
             self.needs_redraw = true;
@@ -5352,7 +5362,7 @@ impl App {
 
         let (dx, dy) = (pos.0 / self.zoom, pos.1 / self.zoom);
         // the drag handle: the gap between the west rail and the messages (LCARS, nothing interrupting)
-        if self.theme == Theme::Lcars && !self.interrupted() {
+        if self.theme == Theme::Lcars && !self.live && !self.interrupted() {
             let h = self.height as f64 / self.zoom;
             let near = (dx - self.rail_edge()).abs() <= 9.0 && dy > 76.0 && dy < h - 64.0;
             match kind {
