@@ -732,6 +732,15 @@ fn save_sounds(on: bool) {
     let _ = fs::write(settings_file(), v.to_string());
 }
 
+/// A file handed to its default application (xdg-open; on Windows, the shell's association)
+fn open_external(p: &std::path::Path) {
+    #[cfg(unix)]
+    let mut c = Command::new("xdg-open");
+    #[cfg(windows)]
+    let mut c = Command::new("explorer.exe");
+    let _ = c.arg(p).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+}
+
 fn play(s: Snd) {
     if !SOUNDS_ON.load(Ordering::Relaxed) {
         return;
@@ -1837,6 +1846,10 @@ impl App {
                 play(snd);
             }
         }
+        // a message open in full closes when another of the panel's panes is picked (bug: it stayed over them)
+        if matches!(hit, Some(Hit::Target(_) | Hit::Space(_) | Hit::View(_) | Hit::Qa | Hit::Menu | Hit::PageUp | Hit::ToNewest)) {
+            self.close_viewer();
+        }
         match hit {
             Some(Hit::Target(i)) => self.select(i),
             Some(Hit::OpenCard(title, body, file)) => self.open_viewer(title, body, file),
@@ -1854,7 +1867,7 @@ impl App {
             Some(Hit::ViewCopy) => self.copy_view(),
             Some(Hit::ViewExternal) => {
                 if let Some(p) = self.viewer.as_ref().and_then(|v| v.path.clone()) {
-                    let _ = Command::new("xdg-open").arg(p).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+                    open_external(&p);
                 }
             }
             Some(Hit::ViewClose) => self.close_viewer(),
@@ -2333,7 +2346,18 @@ impl App {
             None
         } else if let Some(f) = &file {
             // a text file (markdown, code, a log): shown as markdown; up to 2 MB
-            fs::metadata(f).ok().filter(|m| m.len() < 2_000_000).and_then(|_| fs::read(f).ok()).and_then(|b| String::from_utf8(b).ok()).or(Some(body))
+            match fs::metadata(f).ok().filter(|m| m.len() < 2_000_000).and_then(|_| fs::read(f).ok()).and_then(|b| String::from_utf8(b).ok()) {
+                Some(t) => Some(t),
+                // anything the panel cannot show (a sound, a PDF, an archive): its default application opens it
+                None if f.is_file() => {
+                    open_external(f);
+                    let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    self.status = format!("opened {} in its default application", name.splitn(3, '-').last().unwrap_or(&name));
+                    self.needs_redraw = true;
+                    return;
+                }
+                None => Some(body),
+            }
         } else {
             Some(body)
         };
