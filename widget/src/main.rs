@@ -205,6 +205,7 @@ fn demo(app: &mut App) {
     let e = |ago: i64, from: &str, to: &str, body: &str| Entry { ts: now - ago, from: from.into(), to: to.into(), body: body.into(), file: None, work: false };
     let q = "agent.claude.node1.qwen4-port";
     app.msgs = vec![
+        e(86400, "agent.claude.node2.docs-writer", "panel.laptop", "The guide is written. Signing off."),
         e(3600, "panel.laptop", q, "How is the port going?"),
         e(3400, q, "panel.laptop", "**Status**: the GPU kernels build; 41 of 44 tests pass. The 3 failing ones are the rotary embedding at long context - on it."),
         e(2200, q, "panel.laptop", "Found it: the angle was computed in `f16` and lost precision past 32k tokens.\n\n```rust\nlet theta = (pos as f32) * inv_freq[i]; // was f16\n```\n\nAll 44 pass now."),
@@ -1930,7 +1931,7 @@ impl App {
     fn open_qa(&mut self) {
         // to the agent being talked to; from "everyone", the first agent (a report goes to one agent)
         let chat = self.chat();
-        let target = if chat != EVERYONE { chat } else { self.targets().into_iter().find(|t| t != EVERYONE).unwrap_or(chat) };
+        let target = if chat != EVERYONE && !self.offline(&chat) { chat } else { self.targets().into_iter().find(|t| t != EVERYONE && !self.offline(t)).unwrap_or(chat) };
         let mut files = vec![];
         if let Some(p) = self.panel_picture() {
             files.push(p);
@@ -2735,7 +2736,7 @@ impl App {
             let t = &targets[i];
             // joined to the Hull only while it is who you send to (in LIVE nothing is: every button has its gutter)
             let selected = i == order[0] && !self.live;
-            let color = if selected { chrome } else { TARGET_COLORS[i % TARGET_COLORS.len()] };
+            let color = if selected { chrome } else if self.offline(t) { RED } else { TARGET_COLORS[i % TARGET_COLORS.len()] };
             if !selected {
                 set(cr, BLACK);
                 cr.rectangle(0.0, y - GUT, sw, GUT);
@@ -2749,6 +2750,7 @@ impl App {
                 let p: Vec<&str> = t.split('.').collect();
                 (p.get(3..).map(|r| r.join(".")).unwrap_or_default().to_uppercase(), format!("{} · {}", p.get(1).unwrap_or(&""), p.get(2).unwrap_or(&"")).to_uppercase())
             };
+            let l2 = if self.offline(t) { format!("OFFLINE · {l2}") } else { l2 };
             // the selected one has no gutter above: the Hull's colour runs into it
             cr.rectangle(0.0, y, sw, bh);
             set(cr, color);
@@ -3842,7 +3844,7 @@ impl App {
         let _ = show_m(cr, "TO");
         let mut px = mx + 34.0;
         let mut py = fy + 68.0;
-        for (i, t) in self.targets().iter().enumerate().filter(|(_, t)| *t != EVERYONE) {
+        for (i, t) in self.targets().iter().enumerate().filter(|(_, t)| *t != EVERYONE && !self.offline(t)) {
             let label = t.split('.').skip(3).collect::<Vec<_>>().join(".");
             let host = t.split('.').nth(2).unwrap_or("");
             let label = format!("{} · {}", if label.is_empty() { t.clone() } else { label }, host);
@@ -4130,7 +4132,37 @@ impl App {
         t.extend(self.snap.agents.iter().filter(|a| a.name != self.me && a.name.starts_with("agent.")).map(|a| a.name.clone()));
         // then the other panels that are online (never this one)
         t.extend(self.snap.agents.iter().filter(|a| a.name != self.me && is_panel(&a.name)).map(|a| a.name.clone()));
+        // then whoever there is history with who is gone now: kept, in red, so the conversation can still be read
+        // (not before the bus was first read: everyone would look gone)
+        if self.snap != Snapshot::default() {
+            let gone: std::collections::BTreeSet<&String> = self
+                .msgs
+                .iter()
+                .map(|e| if e.from == self.me { &e.to } else { &e.from })
+                .filter(|n| **n != self.me && ((n.starts_with("agent.") && n.split('.').count() >= 4) || is_panel(n)) && !n.contains(['*', '#']) && !t.contains(n))
+                .collect();
+            let gone: Vec<String> = gone.into_iter().cloned().collect();
+            t.extend(gone);
+        }
         t
+    }
+
+    /// A target listed for its history only: not on the bus now
+    fn offline(&self, t: &str) -> bool {
+        t != EVERYONE && !self.snap.agents.iter().any(|a| a.name == t)
+    }
+
+    /// The colour a target lends the hull when selected
+    fn target_color(&self, i: usize) -> (f64, f64, f64) {
+        if self.targets().get(i).is_some_and(|t| self.offline(t)) { RED } else { TARGET_COLORS[i % TARGET_COLORS.len()] }
+    }
+
+    /// The list of targets changes under `change` (agents come and go): the one selected stays selected
+    fn keep_selection(&mut self, change: impl FnOnce(&mut Self)) {
+        let chat = self.chat();
+        change(self);
+        let targets = self.targets();
+        self.selected = targets.iter().position(|t| *t == chat).unwrap_or_else(|| self.selected.min(targets.len() - 1));
     }
 
     fn send(&mut self) {
@@ -4143,6 +4175,13 @@ impl App {
             self.status = if n.is_empty() { "your name is cleared (shown as you)".into() } else { format!("your name is {n}") };
             self.input.clear();
             self.caret = 0;
+            return;
+        }
+        // nobody there to get it: what is typed (and attached) stays
+        let to = self.chat();
+        if self.offline(&to) && (!text.is_empty() || self.attach.is_some()) {
+            play(Snd::Denied);
+            self.status = format!("not sent: {} is offline", short_name(&to));
             return;
         }
         let attach = self.attach.take();
@@ -4252,17 +4291,18 @@ impl App {
     }
 
     fn reload_messages(&mut self) {
-        self.msgs = self.read_messages();
+        let msgs = self.read_messages();
+        self.keep_selection(|a| a.msgs = msgs);
     }
 
-    /// The panel's inbox file, its last 30 messages.
+    /// The panel's inbox file, its last 500 messages.
     fn read_messages(&self) -> Vec<Entry> {
         if self.me.is_empty() {
             return vec![];
         }
         let path = inbox_dir(is_work()).join(format!("{}.jsonl", self.me));
         let text = fs::read_to_string(path).unwrap_or_default();
-        let mut v: Vec<Entry> = text.lines().rev().take(200).filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).map(|v| Entry::from_json(&v)).collect();
+        let mut v: Vec<Entry> = text.lines().rev().take(500).filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).map(|v| Entry::from_json(&v)).collect();
         v.reverse();
         v
     }
@@ -4431,7 +4471,7 @@ impl App {
         }
         // the active child lends its colour to the hull: ease to the selected target's
         // (LIVE lends its green: the whole Hull says the traffic view is on)
-        let want = if self.live { GREEN } else { TARGET_COLORS[self.selected % TARGET_COLORS.len()] };
+        let want = if self.live { GREEN } else { self.target_color(self.selected) };
         if want != self.chrome.1 {
             self.chrome = (self.chrome_now(), want, std::time::Instant::now());
         }
@@ -4572,7 +4612,7 @@ impl App {
                 ("everyone".to_string(), "every agent with an inbox".to_string())
             } else {
                 let a = self.snap.agents.iter().find(|a| &a.name == t);
-                (short_name(t), a.map(|a| format!("{} · {}{}", short_dir(&a.dir), a.node, if a.waiting > 0 { format!(" · {} waiting", a.waiting) } else { String::new() })).unwrap_or_default())
+                (short_name(t), a.map(|a| format!("{} · {}{}", short_dir(&a.dir), a.node, if a.waiting > 0 { format!(" · {} waiting", a.waiting) } else { String::new() })).unwrap_or_else(|| "offline".into()))
             };
             let un = if i == self.selected && !self.live { 0 } else { self.unread(t, &targets) };
             if un > 0 {
@@ -4587,11 +4627,12 @@ impl App {
                 let _ = show_m(cr, &l);
             }
             font(cr, "Sans", 14.0, i == self.selected);
-            cr.set_source_rgb(0.92, 0.94, 0.98);
+            let gone = self.offline(t);
+            if gone { cr.set_source_rgb(RED.0, RED.1, RED.2) } else { cr.set_source_rgb(0.92, 0.94, 0.98) }
             cr.move_to(pad, y + 16.0);
             let _ = show_m(cr, &ellipsize(cr, &title, split - pad - 12.0));
             font(cr, "Sans", 11.0, false);
-            cr.set_source_rgb(0.55, 0.59, 0.67);
+            if gone { cr.set_source_rgb(RED.0, RED.1, RED.2) } else { cr.set_source_rgb(0.55, 0.59, 0.67) }
             cr.move_to(pad, y + 31.0);
             let _ = show_m(cr, &ellipsize(cr, &sub, split - pad - 12.0));
         }
@@ -5966,7 +6007,7 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
         app.height = h;
         app.scale = 2;
         app.focused = true;
-        let c = if app.live { GREEN } else { TARGET_COLORS[app.selected % TARGET_COLORS.len()] };
+        let c = if app.live { GREEN } else { app.target_color(app.selected) };
         app.chrome = (c, c, std::time::Instant::now() - Duration::from_secs(5));
         let t0 = std::time::Instant::now();
         let mut pic = app.panel_picture();
@@ -6008,11 +6049,7 @@ impl App {
             if s == self.snap {
                 return; // nothing changed: nothing to draw
             }
-            let n = 1 + s.agents.len();
-            self.snap = s;
-            if self.selected >= n {
-                self.selected = n - 1;
-            }
+            self.keep_selection(|a| a.snap = s);
         }
         Msg::Sent(s) => {
             if s.starts_with("not sent") {
