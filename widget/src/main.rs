@@ -205,6 +205,7 @@ fn demo(app: &mut App) {
             a("agent.codex.node2.render-farm", "~/src/blender-jobs", "node2", 1),
             a("agent.agy.node3.website", "~/src/site", "node3", 0),
             a("agent.claude.node4.backup-audit", "~/ops", "node4", 0),
+            a("panel.tablet", "~", "node3", 0),
         ],
         error: String::new(),
     };
@@ -249,7 +250,8 @@ fn snapshot(work: bool) -> Snapshot {
         }
         for q in queues.as_array().into_iter().flatten() {
             let name = s(q, "name");
-            if !name.starts_with("agent.") {
+            // agents, and the user's other panels (panel.<host>: they can be messaged too)
+            if !(name.starts_with("agent.") || is_panel(&name)) {
                 continue;
             }
             let dir = q.get("arguments").map(|a| s(a, "agent-dir")).unwrap_or_default();
@@ -2845,6 +2847,8 @@ impl App {
             }
             let (l1, l2) = if t == EVERYONE {
                 ("EVERYONE".to_string(), "ALL INBOXES".to_string())
+            } else if is_panel(t) {
+                (t.trim_start_matches("panel.").to_uppercase(), "PANEL".to_string())
             } else {
                 let p: Vec<&str> = t.split('.').collect();
                 (p.get(3..).map(|r| r.join(".")).unwrap_or_default().to_uppercase(), format!("{} · {}", p.get(1).unwrap_or(&""), p.get(2).unwrap_or(&"")).to_uppercase())
@@ -4178,6 +4182,8 @@ impl App {
     fn targets(&self) -> Vec<String> {
         let mut t = vec![EVERYONE.to_string()];
         t.extend(self.snap.agents.iter().filter(|a| a.name != self.me && a.name.starts_with("agent.")).map(|a| a.name.clone()));
+        // then the other panels that are online (never this one)
+        t.extend(self.snap.agents.iter().filter(|a| a.name != self.me && is_panel(&a.name)).map(|a| a.name.clone()));
         t
     }
 
@@ -5039,13 +5045,25 @@ fn tail_fit(cr: &Cr, s: &str, max: f64) -> String {
     chars.into_iter().collect()
 }
 
+/// A panel's inbox: panel.<host>, two words
+fn is_panel(n: &str) -> bool {
+    n.strip_prefix("panel.").is_some_and(|h| !h.is_empty() && !h.contains('.'))
+}
+
+/// This machine's label, read once
+fn my_host() -> &'static str {
+    static H: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    H.get_or_init(host_label)
+}
+
 /// An inbox as people read it: agent.claude.node1.qwen4-port -> "qwen4-port · claude on node1"; panel.laptop ->
 /// "you (panel on laptop)".
 fn short_name(n: &str) -> String {
     let p: Vec<&str> = n.split('.').collect();
     match p.as_slice() {
         ["agent", kind, host, rest @ ..] if !rest.is_empty() => format!("{} · {kind} on {host}", rest.join(".")),
-        ["panel", host] => format!("you (panel on {host})"),
+        ["panel", host] if *host == my_host() => format!("you (panel on {host})"),
+        ["panel", host] => format!("panel on {host}"),
         ["host", host, user] => format!("{user} on {host}"),
         _ => n.to_string(),
     }
