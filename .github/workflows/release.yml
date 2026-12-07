@@ -11,6 +11,10 @@ on:
 permissions:
   contents: write
 
+env:
+  # the version the panel shows (widget/build.rs): the tag's name on a release
+  AGENTS_WIDGET_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+
 jobs:
   linux:
     # the oldest supported Ubuntu: the binary then runs on any newer glibc
@@ -109,6 +113,18 @@ jobs:
           $s = [IO.File]::ReadAllBytes("$env:USERPROFILE\.config\agents-widget\settings.json")
           if ($s[0] -ne 123 -or ([Text.Encoding]::UTF8.GetString($s) | ConvertFrom-Json).space -ne 'work') { throw "settings.json wrong" }
           if ((Get-Content "$env:USERPROFILE\.config\rabbitmq\host-label") -ne 'cipc') { throw "host-label wrong" }
+      - name: Check UPDATE (the packaged program updates a copy of itself to the latest release)
+        shell: pwsh
+        run: |
+          $t = "$env:RUNNER_TEMP\update-check"
+          Expand-Archive dist\agentbus-panel-windows-x86_64.zip $t
+          $d = "$t\agentbus-panel-windows-x86_64"
+          Set-Content "$d\VERSION" "00.0000.00"
+          $p = Start-Process "$d\agents-widget.exe" -ArgumentList "--update","--from","00.0000.00" -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "update exited $($p.ExitCode)" }
+          $v = (Get-Content "$d\VERSION").Trim()
+          if ($v -eq "00.0000.00") { throw "nothing was updated" }
+          "updated a copy to $v"
       - uses: actions/upload-artifact@v4
         with:
           name: agentbus-panel-windows-x86_64

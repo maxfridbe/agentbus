@@ -28,12 +28,16 @@ mod win;
 #[cfg(windows)]
 mod winbus;
 #[cfg(windows)]
+mod winupdate;
+#[cfg(windows)]
 use win::{plat_main, wake, KeyEvent, Plat, Sender};
 use xkeysym::Keysym;
 
 const W: u32 = 1040;
 const H: u32 = 660;
 const EVERYONE: &str = "agent.#";
+/// yy.mmdd.## for a release (build.rs)
+const VERSION: &str = env!("PANEL_VERSION");
 
 /// The local calendar time of a Unix time
 fn local_tm(t: i64) -> libc::tm {
@@ -704,7 +708,12 @@ enum Snd {
 static SOUNDS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 static SFX_VOL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
-const SFX_VOLS: [u32; 4] = [25, 50, 75, 100];
+
+/// The volume a step down or up from now
+fn sfx_step(up: bool) -> u32 {
+    let now = SFX_VOL.load(Ordering::Relaxed);
+    if up { (now + 10).min(100) } else { now.saturating_sub(10) }
+}
 
 /// the --volume argument for pw-play (0.0-1.0)
 fn sfx_volume_arg() -> String {
@@ -1027,8 +1036,12 @@ enum Msg {
     /// a message went by on the bus (the live tap)
     Traffic(Entry),
     /// a new build of the panel was installed
-    #[cfg_attr(windows, allow(dead_code))]
     Updated,
+    /// the update is in place: start again into it
+    #[cfg(windows)]
+    Restart,
+    #[cfg(windows)]
+    Failed(String),
     /// the bus's health, read for the menu
     Health(String),
 }
@@ -1154,6 +1167,7 @@ struct App {
     /// a reply's pop-up hides itself then, unless the key opened it meanwhile
     hide_at: Option<std::time::Instant>,
     /// running as the service: Esc hides, it never exits by itself
+    #[cfg_attr(windows, allow(dead_code))]
     daemon: bool,
     /// the newest reply is highlighted until then
     fresh_until: Option<std::time::Instant>,
@@ -1880,6 +1894,9 @@ impl App {
                 self.status = if self.pinned { "pinned as a window".into() } else { "an overlay again".into() };
             }
             Some(Hit::Unattach) => self.attach = None,
+            #[cfg(windows)]
+            Some(Hit::Update) => win::update(self),
+            #[cfg(unix)]
             Some(Hit::Update) => {
                 // the service is restarted by systemd (into the new binary); on its own, the widget runs itself anew
                 if self.daemon {
@@ -3281,11 +3298,19 @@ impl App {
         let scale_now = format!("{}%", (self.zoom * 100.0).round());
         let rows: Vec<(&str, Vec<(String, Hit, bool)>)> = vec![
             ("THEME", vec![("LCARS".into(), Hit::SetTheme(Theme::Lcars), self.theme == Theme::Lcars), ("DARK".into(), Hit::SetTheme(Theme::Dark), self.theme == Theme::Dark)]),
+            (
+                "SOUNDS",
+                vec![
+                    ("ON".into(), Hit::Sounds(true), SOUNDS_ON.load(Ordering::Relaxed)),
+                    ("OFF".into(), Hit::Sounds(false), !SOUNDS_ON.load(Ordering::Relaxed)),
+                    ("VOLUME  -".into(), Hit::SfxVol(sfx_step(false)), false),
+                    (format!("{}%", SFX_VOL.load(Ordering::Relaxed)), Hit::SfxVol(SFX_VOL.load(Ordering::Relaxed)), false),
+                    ("VOLUME  +".into(), Hit::SfxVol(sfx_step(true)), false),
+                ],
+            ),
             ("SCALE", ZOOMS.iter().map(|z| (format!("{}%", (z * 100.0).round()), Hit::SetZoom(*z), (self.zoom - z).abs() < 0.01)).collect()),
             ("WINDOW", vec![(if self.pinned { "UNPIN: BACK TO AN OVERLAY".into() } else { "PIN AS A WINDOW".into() }, Hit::Pin, false), (if self.full { "EXIT FULL SCREEN".into() } else { "FULL SCREEN (F11)".into() }, Hit::Full, self.full)]),
             ("NAV", vec![("ON THE LEFT".into(), Hit::Mirror(false), !mirrored()), ("ON THE RIGHT".into(), Hit::Mirror(true), mirrored())]),
-            ("SOUNDS", vec![("ON".into(), Hit::Sounds(true), SOUNDS_ON.load(Ordering::Relaxed)), ("OFF".into(), Hit::Sounds(false), !SOUNDS_ON.load(Ordering::Relaxed))]),
-            ("SFX VOL", SFX_VOLS.iter().map(|p| (format!("{p}%"), Hit::SfxVol(*p), SFX_VOL.load(Ordering::Relaxed) == *p)).collect()),
             ("PANEL", vec![("CLOSE".into(), Hit::Close, false), ("RESTART PANEL".into(), Hit::Update, false)]),
             ("NAME", vec![(if self.user_name.is_empty() { "NOT SET: TYPE /NAME <NAME> AND ENTER".into() } else { format!("{}  ·  /NAME <NAME> CHANGES IT", self.user_name.to_uppercase()) }, Hit::Input, false)]),
         ];
@@ -3296,6 +3321,11 @@ impl App {
         self.hit_clip.set(Some((fx, fy + 70.0, fw, fh - 70.0)));
         let y0 = fy + 100.0 - self.menu_scroll;
         let mut y = y0;
+        font(cr, face, 16.0, false);
+        set(cr, DIM);
+        let version = format!("VERSION {}", VERSION.to_uppercase());
+        cr.move_to(mx + mw - text_w(cr, &version), y + 24.0);
+        let _ = show_m(cr, &version);
         for (label, items) in rows {
             font(cr, face, 18.0, false);
             set(cr, DIM);
@@ -4106,10 +4136,11 @@ impl App {
         .chain(ZOOMS.iter().map(|z| (format!("SCALE {}%", (z * 100.0).round()), Hit::SetZoom(*z), (self.zoom - z).abs() < 0.01)))
         .chain(std::iter::once((if self.pinned { "UNPIN: AN OVERLAY".to_string() } else { "PIN AS A WINDOW".to_string() }, Hit::Pin, self.pinned)))
         .chain(std::iter::once((if self.full { "EXIT FULL SCREEN".to_string() } else { "FULL SCREEN (F11)".to_string() }, Hit::Full, self.full)))
+        .chain([("VOLUME  -".to_string(), Hit::SfxVol(sfx_step(false)), false), (format!("VOLUME  + ({}%)", SFX_VOL.load(Ordering::Relaxed)), Hit::SfxVol(sfx_step(true)), false)])
         .chain(std::iter::once(("CLOSE PANEL".to_string(), Hit::Close, false)))
         .collect();
         let (x, y0) = (w - 18.0 - mw, 58.0);
-        let mh = items.len() as f64 * row + 16.0;
+        let mh = items.len() as f64 * row + 38.0;
         rounded(cr, x, y0, mw, mh, if lcars { 14.0 } else { 10.0 });
         cr.set_source_rgba(0.0, 0.0, 0.0, 0.97);
         let _ = cr.fill_preserve();
@@ -4137,6 +4168,10 @@ impl App {
             cr.move_to(x + 22.0, y + row - 12.0);
             let _ = show_m(cr, &label);
         }
+        font(cr, face, 12.0, false);
+        set(cr, DIM);
+        cr.move_to(x + 22.0, y0 + mh - 12.0);
+        let _ = show_m(cr, &format!("Version {VERSION}"));
     }
 
     /// The targets: everyone, then each agent but this widget itself.
@@ -5590,9 +5625,9 @@ fn follow_releases() {
 
 /// A new build installed over this program (its file replaced or rewritten): told once - woken by inotify.
 fn watch_binary(tx: Sender<Msg>) {
-    // (Windows will not replace a running program: nothing to watch)
+    // (Windows: nothing replaces the program by itself - the releases are asked instead)
     #[cfg(windows)]
-    let _ = tx;
+    win::watch_releases(tx);
     #[cfg(unix)]
     watch_binary_inotify(tx);
 }
@@ -5747,6 +5782,10 @@ fn main() -> anyhow::Result<()> {
             }
         }
         return Ok(());
+    }
+    #[cfg(windows)]
+    if std::env::args().any(|a| a == "--update") {
+        return win::update_now();
     }
     let daemon = std::env::args().any(|a| a == "--daemon");
     // --snapshot: draw and leave - no signal to the service, no pid file, no registration on the bus
@@ -6098,12 +6137,19 @@ impl App {
                 return;
             }
         }
+        #[cfg(windows)]
+        Msg::Restart => win::restart(self),
+        #[cfg(windows)]
+        Msg::Failed(why) => {
+            play(Snd::Denied);
+            self.status = why;
+        }
         Msg::Updated => {
             if !self.update_ready {
                 play(Snd::Alert);
             }
             self.update_ready = true;
-            self.status = "a new build is installed: UPDATE restarts into it".into();
+            self.status = if cfg!(windows) { "a newer version is out: UPDATE downloads it".into() } else { "a new build is installed: UPDATE restarts into it".into() };
         }
         Msg::Bugs(t, v) => {
             if let Some(q) = self.qa.as_mut().filter(|q| q.target == t) {

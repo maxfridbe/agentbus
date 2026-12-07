@@ -28,6 +28,7 @@ New-Item -ItemType Directory -Force $app, $bus | Out-Null
 if ((Resolve-Path $here).Path -ne (Resolve-Path $app).Path) {
     Get-Process agents-widget -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$app\*" } | Stop-Process -Force
     Copy-Item (Join-Path $here '*.exe'), (Join-Path $here '*.dll') $app -Force
+    if (Test-Path (Join-Path $here 'VERSION')) { Copy-Item (Join-Path $here 'VERSION') $app -Force }
     foreach ($d in 'fonts', 'licenses') { if (Test-Path (Join-Path $here $d)) { Copy-Item (Join-Path $here $d) $app -Recurse -Force } }
 }
 Get-ChildItem $app -Recurse -File | Unblock-File

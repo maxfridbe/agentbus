@@ -311,6 +311,7 @@ impl ApplicationHandler<()> for Shell {
 }
 
 pub(crate) fn plat_main(daemon: bool, snapshot_only: bool) -> anyhow::Result<()> {
+    program();
     load_fonts();
     let (tx, rx) = mpsc::channel::<Msg>();
     if snapshot_only {
@@ -324,6 +325,75 @@ pub(crate) fn plat_main(daemon: bool, snapshot_only: bool) -> anyhow::Result<()>
     event_loop.run_app(&mut shell)?;
     shell.app.at_exit(false);
     winbus::unregister();
+    if RELAUNCH.load(Ordering::SeqCst) {
+        release_instance();
+        let _ = Command::new(program()).spawn();
+    }
+    Ok(())
+}
+
+// ---- updates and restarting ------------------------------------------------------------------------------------------
+
+static RELAUNCH: AtomicBool = AtomicBool::new(false);
+static UPDATING: AtomicBool = AtomicBool::new(false);
+
+/// This program's path (taken once, at start: an update renames the file that runs)
+fn program() -> PathBuf {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| std::env::current_exe().unwrap_or_else(|_| "agents-widget.exe".into())).clone()
+}
+
+fn folder() -> PathBuf {
+    program().parent().map(|d| d.to_path_buf()).unwrap_or_default()
+}
+
+/// Asked when the panel starts and every three hours: a newer release shows UPDATE
+pub(crate) fn watch_releases(tx: Sender<Msg>) {
+    winupdate::tidy(&folder());
+    std::thread::spawn(move || loop {
+        if matches!(winupdate::check(VERSION), Ok(Some(_))) && tx.send(Msg::Updated).is_err() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3 * 3600));
+    });
+}
+
+pub(crate) fn restart(app: &mut App) {
+    RELAUNCH.store(true, Ordering::SeqCst);
+    app.exit = true;
+}
+
+/// UPDATE (a newer release is out: fetch it and start into it); RESTART PANEL otherwise
+pub(crate) fn update(app: &mut App) {
+    if !app.update_ready {
+        return restart(app);
+    }
+    if UPDATING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    app.status = "downloading the new version...".into();
+    app.needs_redraw = true;
+    let tx = app.tx.clone();
+    std::thread::spawn(move || {
+        let done = winupdate::check(VERSION).and_then(|r| r.ok_or_else(|| "no newer version".to_string())).and_then(|r| winupdate::apply(&r, &folder()));
+        UPDATING.store(false, Ordering::SeqCst);
+        let _ = tx.send(match done {
+            Ok(()) => Msg::Restart,
+            Err(e) => Msg::Failed(format!("the update failed: {e}")),
+        });
+    });
+}
+
+/// agents-widget.exe --update [--from VERSION]: the same without the window
+pub(crate) fn update_now() -> anyhow::Result<()> {
+    let from = std::env::args().position(|a| a == "--from").and_then(|j| std::env::args().nth(j + 1)).unwrap_or_else(|| VERSION.into());
+    match winupdate::check(&from).map_err(anyhow::Error::msg)? {
+        Some(r) => {
+            winupdate::apply(&r, &folder()).map_err(anyhow::Error::msg)?;
+            println!("updated to {}", r.version);
+        }
+        None => println!("nothing newer than {from}"),
+    }
     Ok(())
 }
 
@@ -332,6 +402,17 @@ pub(crate) fn plat_main(daemon: bool, snapshot_only: bool) -> anyhow::Result<()>
 fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+static MUTEX: std::sync::atomic::AtomicPtr<std::ffi::c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Let the next panel in (before starting it)
+fn release_instance() {
+    let m = MUTEX.swap(std::ptr::null_mut(), Ordering::SeqCst);
+    if !m.is_null() {
+        // SAFETY: the handle claim_instance made, closed once
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(m) };
+    }
 }
 
 /// One panel a session: false when one runs already (it is brought to the front)
@@ -343,6 +424,7 @@ pub(crate) fn claim_instance() -> bool {
     unsafe {
         let name = wide("Local\\agents-widget");
         let mutex = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        MUTEX.store(mutex, Ordering::SeqCst);
         if !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
             let title = wide("Agent bus");
             let w = FindWindowW(std::ptr::null(), title.as_ptr());
