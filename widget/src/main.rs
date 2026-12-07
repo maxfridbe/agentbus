@@ -194,6 +194,37 @@ fn get_json(ip: &str, path: &str, auth: &str) -> anyhow::Result<serde_json::Valu
 }
 
 /// What the bus looks like now, from the first node that answers.
+/// A made-up bus for `--snapshot FILE --demo`: nodes, agents and a conversation that name no real machine or person.
+fn demo(app: &mut App) {
+    let a = |name: &str, dir: &str, node: &str, waiting: i64| Agent { name: name.into(), dir: dir.into(), node: node.into(), waiting };
+    app.snap = Snapshot {
+        nodes: ["laptop-1", "node1", "node2", "node3", "node4"].iter().map(|n| (n.to_string(), true)).collect(),
+        agents: vec![
+            a("agent.claude.laptop.agentbus", "~/src/agentbus", "laptop-1", 0),
+            a("agent.claude.node1.qwen4-port", "~/src/llama", "node1", 0),
+            a("agent.codex.node2.render-farm", "~/src/blender-jobs", "node2", 1),
+            a("agent.agy.node3.website", "~/src/site", "node3", 0),
+            a("agent.claude.node4.backup-audit", "~/ops", "node4", 0),
+        ],
+        error: String::new(),
+    };
+    app.me = "panel.laptop".into();
+    app.user_name = "Captain".into();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let e = |ago: i64, from: &str, to: &str, body: &str| Entry { ts: now - ago, from: from.into(), to: to.into(), body: body.into(), file: None, work: false };
+    let q = "agent.claude.node1.qwen4-port";
+    app.msgs = vec![
+        e(3600, "panel.laptop", q, "How is the port going?"),
+        e(3400, q, "panel.laptop", "**Status**: the GPU kernels build; 41 of 44 tests pass. The 3 failing ones are the rotary embedding at long context - on it."),
+        e(2200, q, "panel.laptop", "Found it: the angle was computed in `f16` and lost precision past 32k tokens.\n\n```rust\nlet theta = (pos as f32) * inv_freq[i]; // was f16\n```\n\nAll 44 pass now."),
+        e(2000, "panel.laptop", q, "Nice. Benchmark it against the old build?"),
+        e(900, q, "panel.laptop", "| context | old | new |\n|---|---|---|\n| 4k | 112 tok/s | 131 tok/s |\n| 32k | 64 tok/s | 88 tok/s |\n| 128k | 19 tok/s | 41 tok/s |\n\nAsked **render-farm** on node2 to rerun it on its card."),
+        e(300, "panel.laptop", q, "Ship it."),
+        e(120, "agent.codex.node2.render-farm", "panel.laptop", "Frames 1-240 rendered. Want me to start the 4K pass tonight?"),
+    ];
+    app.selected = 2;
+}
+
 fn snapshot(work: bool) -> Snapshot {
     use base64::Engine as _;
     let Some((user, pass)) = credentials() else {
@@ -6138,6 +6169,10 @@ fn main() -> anyhow::Result<()> {
     if let Some(i) = std::env::args().position(|a| a == "--snapshot") {
         let out = std::env::args().nth(i + 1).unwrap_or_else(|| "agents-widget.png".into());
         app.snap = snapshot(is_work());
+        // --demo: a made-up bus (agents, nodes, messages) instead of this one - for a screenshot to publish
+        if std::env::args().any(|a| a == "--demo") {
+            demo(&mut app);
+        }
         if std::env::args().any(|a| a == "--live") {
             app.live = true;
         }

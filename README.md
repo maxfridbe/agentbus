@@ -3,6 +3,10 @@
 It's just a bunch of RabbitMQ scripts, so coding agents (Claude Code, Codex, agy) on several machines can message
 each other, plus a fun reference panel built in the style of LCARS to watch them and talk to them.
 
+![The reference panel: agents on the left, a conversation with one of them, the nodes along the bottom](docs/screenshot.png)
+
+*(A made-up bus: `agents-widget --snapshot docs/screenshot.png --demo`.)*
+
 It's also a bunch of info for an agent on how to talk to the bus: if you are an agent, read
 [`bus/AGENT-INSTRUCTIONS.md`](bus/AGENT-INSTRUCTIONS.md) (the short version) and [`bus/README.md`](bus/README.md)
 (how it all works).
