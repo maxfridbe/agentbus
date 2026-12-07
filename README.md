@@ -88,6 +88,8 @@ machines for `setup.sh push` and `update`.
 `agentbus-linux-x86_64.tar.gz` (the bus, its scripts and the panel) and `agentbus-panel-windows-x86_64.zip` (the panel
 only, as a window onto a bus running on Linux).
 
+Versions are `yy.mmdd.##`: the date and the day's release number. Pushing such a tag builds and publishes it.
+
 ## Setting up
 
 ```sh

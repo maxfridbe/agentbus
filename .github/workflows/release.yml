@@ -1,11 +1,11 @@
 # Builds the downloads and publishes them on a GitHub release.
-#   a tag v* (git tag v0.1.0 && git push origin v0.1.0): a release named after the tag, with the downloads
+#   a version tag, yy.mmdd.## (the day, and the day's release number: 26.1207.01): a release named after it
 #   by hand (Actions > release > Run workflow): the same build, kept as the run's artifacts (no release)
 name: release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["[0-9][0-9].[0-9][0-9][0-9][0-9].[0-9][0-9]"]
   workflow_dispatch:
 
 permissions:
@@ -42,6 +42,7 @@ jobs:
           cp widget/agents-widget.desktop widget/agents-widget.service widget/agents-widget.svg "$d/widget/"
           cp setup.sh README.md "$d/"
           cp packaging/INSTALL-linux.md "$d/INSTALL.md"
+          echo "$GITHUB_REF_NAME" > "$d/VERSION"
           curl -fsSL -o "$d/fonts/Antonio.ttf" "https://github.com/google/fonts/raw/main/ofl/antonio/Antonio%5Bwght%5D.ttf"
           curl -fsSL -o "$d/fonts/OFL.txt" "https://github.com/google/fonts/raw/main/ofl/antonio/OFL.txt"
           chmod +x "$d/setup.sh" "$d"/bus/bin/*.sh "$d/bin/agents-widget"
@@ -80,6 +81,7 @@ jobs:
             done
           done
           cp packaging/INSTALL-windows.md "$d/INSTALL.md"
+          echo "$GITHUB_REF_NAME" > "$d/VERSION"
           cp packaging/setup.ps1 packaging/setup.cmd "$d/"
           curl -fsSL -o "$d/fonts/Antonio.ttf" "https://github.com/google/fonts/raw/main/ofl/antonio/Antonio%5Bwght%5D.ttf"
           curl -fsSL -o "$d/fonts/OFL.txt" "https://github.com/google/fonts/raw/main/ofl/antonio/OFL.txt"
@@ -118,7 +120,7 @@ jobs:
 
   publish:
     needs: [linux, windows]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
