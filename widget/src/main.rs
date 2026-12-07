@@ -2663,9 +2663,9 @@ impl App {
             if x + bw + GUT > ax {
                 break;
             }
-            // the panel's own inbox wears the panel's accent, whatever it is; ALL PANELS keeps its green. The one
-            // shown has a double black line down each side (the user, 2026-12-07)
-            let c = if *live { *color } else { chrome };
+            // the one shown wears its colour (the panel's own inbox the panel's accent, ALL PANELS its green) and a
+            // double black line down each side; the other is gray, as the space not shown is (the user, 2026-12-07)
+            let c = if self.live != *live { IDLE_C } else if *live { *color } else { chrome };
             self.segment(cr, x, 0.0, bw, nh, c, "", size, Hit::View(*live));
             font(cr, LCARS_FONT, size, false);
             set(cr, BLACK);
@@ -2732,8 +2732,10 @@ impl App {
         // the selected one first, joined to the Hull right under SEND TO (no gutter: it is the Hull's colour); the rest
         // in their order below it, each a gutter apart. A new selection moves them there (eased, ~0.35 s).
         let sel = self.selected.min(targets.len().saturating_sub(1));
+        let (panels, others): (Vec<usize>, Vec<usize>) = (0..targets.len()).filter(|i| *i != sel).partition(|i| is_panel(&targets[*i]));
         let mut order: Vec<usize> = vec![sel];
-        order.extend((0..targets.len()).filter(|i| *i != sel));
+        order.extend(others.into_iter().take(rows.saturating_sub(1 + panels.len())));
+        order.extend(panels);
         order.truncate(rows);
         let p = self.rail_t.get().map(|t| (t.elapsed().as_secs_f64() / 0.35).min(1.0)).unwrap_or(1.0);
         let e = ease_out(p);
@@ -4174,23 +4176,24 @@ impl App {
         let _ = show_m(cr, &format!("Version {VERSION}"));
     }
 
-    /// The targets: everyone, then each agent but this widget itself.
+    /// The targets: everyone, then the agents, then the other panels at the bottom (never this one). Among each, those
+    /// on the bus now first, then whoever there is history with who is gone: kept, in red, so the conversation can
+    /// still be read (not before the bus was first read: everyone would look gone).
     fn targets(&self) -> Vec<String> {
-        let mut t = vec![EVERYONE.to_string()];
-        t.extend(self.snap.agents.iter().filter(|a| a.name != self.me && a.name.starts_with("agent.")).map(|a| a.name.clone()));
-        // then the other panels that are online (never this one)
-        t.extend(self.snap.agents.iter().filter(|a| a.name != self.me && is_panel(&a.name)).map(|a| a.name.clone()));
-        // then whoever there is history with who is gone now: kept, in red, so the conversation can still be read
-        // (not before the bus was first read: everyone would look gone)
-        if self.snap != Snapshot::default() {
-            let gone: std::collections::BTreeSet<&String> = self
-                .msgs
+        let online = |panel: bool| self.snap.agents.iter().map(|a| &a.name).filter(move |n| **n != self.me && if panel { is_panel(n) } else { n.starts_with("agent.") });
+        let gone: std::collections::BTreeSet<&String> = if self.snap == Snapshot::default() {
+            Default::default()
+        } else {
+            self.msgs
                 .iter()
                 .map(|e| if e.from == self.me { &e.to } else { &e.from })
-                .filter(|n| **n != self.me && ((n.starts_with("agent.") && n.split('.').count() >= 4) || is_panel(n)) && !n.contains(['*', '#']) && !t.contains(n))
-                .collect();
-            let gone: Vec<String> = gone.into_iter().cloned().collect();
-            t.extend(gone);
+                .filter(|n| **n != self.me && ((n.starts_with("agent.") && n.split('.').count() >= 4) || is_panel(n)) && !n.contains(['*', '#']) && !self.snap.agents.iter().any(|a| a.name == **n))
+                .collect()
+        };
+        let mut t = vec![EVERYONE.to_string()];
+        for panel in [false, true] {
+            t.extend(online(panel).cloned());
+            t.extend(gone.iter().filter(|n| is_panel(n) == panel).map(|n| n.to_string()));
         }
         t
     }
