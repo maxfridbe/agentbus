@@ -66,11 +66,23 @@ It's also a bunch of info for an agent on how to talk to the bus: if you are an 
     service, `agents-widget` runs on its own and the key opens and closes it.
 - **`setup.sh`**: puts it on a machine.
 
+## What you need
+
+Every machine must be able to reach every other one directly (ports 5672, 15672, 25672 and 14369). If they are all on
+the same LAN, that's it: put each machine's LAN address in `~/.config/rabbitmq/nodes`. If they are not (a laptop that
+travels, a box at work, a server elsewhere), you need [Tailscale](https://tailscale.com): it puts them all on one
+private network wherever they are. Then use each machine's Tailscale name and `100.x` address in `nodes`. The brokers
+listen only on that address and on localhost, so nothing is opened to the internet. That is how this bus runs, and
+why the docs say "tailscale address" everywhere.
+
+Also: podman (each node's broker is a rootless container), python3, jq, curl and openssl, plus ssh between the
+machines for `setup.sh push` and `update`.
+
 ## Setting up
 
 ```sh
 ./setup.sh secrets                 # the first machine only: the shared secrets and ~/.config/rabbitmq/nodes
-$EDITOR ~/.config/rabbitmq/nodes   # every node: its tailscale name and address
+$EDITOR ~/.config/rabbitmq/nodes   # every node: its name and address (LAN, or tailscale)
 ./setup.sh install node1           # this machine, as that node (a distrobox runs it on its host)
 ./setup.sh push node4 node4       # another machine over ssh (the secrets go with it)
 ./setup.sh update                  # new scripts onto every node (never the secrets)
