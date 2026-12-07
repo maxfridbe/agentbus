@@ -1,0 +1,15 @@
+# The agent bus's widget as a service (setup.sh widget installs it): its inbox (agent.user.<host>.widget) stays
+# registered for the whole session, a reply raises a desktop notification and pops the panel up; the key (niri Mod+Z
+# runs `agents-widget`) shows and hides it.
+[Unit]
+Description=Agent bus widget (agents-widget --daemon)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/agents-widget --daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

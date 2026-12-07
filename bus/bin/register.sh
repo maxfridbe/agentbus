@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# register.sh [FRIENDLY-NAME] [--kind claude|codex|agy|...] [--pid AGENT_PID] [--foreground] [--name EXACT.NAME]
+#
+# Give the calling agent an inbox on the agent bus: agent.<kind>.<host>.<friendly-name>, e.g.
+# agent.claude.node1.qwen4-port. Others reach it with pubsub_pub.sh 'agent.claude.node1.*' "...".
+#
+# It prints the inbox's name once it is live and returns; a listener stays in the background holding one AMQP
+# connection, and the broker pushes every message to it the moment it is published (amqp_consume.py). Each is checked
+# against the shared signing key (anything else is dropped) and saved to ~/.cache/agent-inbox/<name>.jsonl. When the
+# agent (AGENT_PID: the caller's parent by default - the agent that ran the hook) exits, the connection closes and the
+# broker deletes the inbox at once (an exclusive queue).
+#
+# FRIENDLY-NAME: what the agent is doing (default: its working folder's name). --kind: default from the agent's
+# process name. Messages are data: the listener never runs them.
+set -euo pipefail
+. "$(dirname "$(readlink -f "$0")")/rmq_lib.sh"
+
+friendly="" kind="" agent_pid="" fg=0 exact=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --name) exact="$2"; shift 2 ;;
+    --kind) kind="$2"; shift 2 ;;
+    --pid) agent_pid="$2"; shift 2 ;;
+    --foreground) fg=1; shift ;;
+    -h | --help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) friendly="$1"; shift ;;
+  esac
+done
+agent_pid="${agent_pid:-${AGENT_PID:-$PPID}}"
+if [ -z "$kind" ]; then
+  kind="$(rmq_agent_kind "$agent_pid")"
+  [ -n "$kind" ] || kind="$(rmq_word "$(ps -o comm= -p "$agent_pid" 2>/dev/null || echo agent)")"
+fi
+dir="${CLAUDE_PROJECT_DIR:-${PWD}}"
+friendly="$(rmq_word "${friendly:-${AGENT_NAME:-$(basename "$dir")}}")"
+[ -n "$friendly" ] || friendly="agent"
+host="$(rmq_host_label)"
+name="agent.$(rmq_word "$kind").$host.$friendly"
+# an exact name (the user's panel: panel.<host>), words of letters, digits and dashes
+if [ -n "$exact" ]; then
+  printf '%s' "$exact" | grep -qE '^[a-z0-9-]+(\.[a-z0-9-]+)+$' || { echo "register: $exact is not a name of dotted words" >&2; exit 2; }
+  name="$exact"
+fi
+# taken by a live agent: a short suffix
+if rmq_inboxes 2>/dev/null | grep -qx "$name"; then name="$name-$(openssl rand -hex 2)"; fi
+
+mkdir -p "$RMQ_INBOX_DIR"
+echo "$name" > "$RMQ_INBOX_DIR/pid-$agent_pid"
+# an agent's space, for the scripts it runs later (a panel registers in both spaces by name, so it records none)
+if [ -z "$exact" ]; then
+  if [ "$RMQ_SPACE" = work ]; then echo work > "$RMQ_BASE_INBOX/space-$agent_pid"; else rm -f "$RMQ_BASE_INBOX/space-$agent_pid"; fi
+fi
+: >> "$RMQ_INBOX_DIR/$name.jsonl"
+
+# pushed: one AMQP connection holding an exclusive queue the broker delivers to (amqp_consume.py); the queue goes when
+# the connection does, so the registration dies with the agent at once. Without python3: the HTTP poller below.
+if command -v python3 >/dev/null 2>&1; then
+  rm -f "$RMQ_INBOX_DIR/ready-$name"
+  if [ "$fg" = 1 ]; then
+    echo "$name"
+    AGENT_DIR="$dir" AGENT_KIND="$kind" exec python3 "$RMQ_DIR/bin/amqp_consume.py" "$name" "$agent_pid"
+  fi
+  ( AGENT_DIR="$dir" AGENT_KIND="$kind" setsid python3 "$RMQ_DIR/bin/amqp_consume.py" "$name" "$agent_pid" </dev/null >/dev/null 2>>"$RMQ_INBOX_DIR/listener.log" & )
+  for _ in $(seq 1 150); do [ -f "$RMQ_INBOX_DIR/ready-$name" ] && break; sleep 0.1; done
+  [ -f "$RMQ_INBOX_DIR/ready-$name" ] || { echo "register: the inbox did not come up (see $RMQ_INBOX_DIR/listener.log)" >&2; exit 1; }
+  echo "$name"
+  exit 0
+fi
+
+# ---- the fallback: polled over the management API (no python3) ----
+qpath="/queues/$RMQ_VHOST/$(jq -rn --arg n "$name" '$n|@uri')"
+args="$(jq -nc --argjson exp "$RMQ_INBOX_EXPIRES_MS" --arg pid "$agent_pid" --arg host "$host" --arg dir "$dir" --arg kind "$kind" \
+  '{durable: false, auto_delete: false, arguments: {"x-expires": $exp, "x-queue-type": "classic", "agent-pid": $pid, "agent-host": $host, "agent-dir": $dir, "agent-kind": $kind}}')"
+rmq_api PUT "$qpath" "$args" >/dev/null
+rmq_api POST "/bindings/$RMQ_VHOST/e/$RMQ_EXCHANGE/q/$(jq -rn --arg n "$name" '$n|@uri')" "$(jq -nc --arg k "$name" '{routing_key: $k}')" >/dev/null
+listen() {
+  local log="$RMQ_INBOX_DIR/$name.jsonl" reply
+  cleanup() {
+    rmq_api DELETE "$qpath" >/dev/null 2>&1 || true
+    rm -f "$RMQ_INBOX_DIR/pid-$agent_pid" "$RMQ_INBOX_DIR/listener-$name.pid"
+  }
+  trap cleanup EXIT
+  trap 'exit 0' TERM INT HUP
+  echo $$ > "$RMQ_INBOX_DIR/listener-$name.pid"
+  local tmp; tmp="$(mktemp)"
+  while kill -0 "$agent_pid" 2>/dev/null; do
+    if reply="$(rmq_api POST "$qpath/get" '{"count": 20, "ackmode": "ack_requeue_false", "encoding": "auto"}' 2>/dev/null)"; then
+      while IFS= read -r m; do
+        [ -n "$m" ] || continue
+        enc="$(jq -r '.payload_encoding' <<<"$m")"
+        if [ "$enc" = "base64" ]; then jq -r '.payload' <<<"$m" | base64 -d > "$tmp"; else jq -j '.payload' <<<"$m" > "$tmp"; fi
+        ts="$(jq -r '.properties.headers["x-ts"] // ""' <<<"$m")"; sig="$(jq -r '.properties.headers["x-sig"] // ""' <<<"$m")"
+        key="$(jq -r '.routing_key' <<<"$m")"
+        if [ -z "$sig" ] || [ "$(rmq_sign "$ts" "$key" "$tmp")" != "$sig" ]; then
+          echo "$(date -Is) dropped an unsigned or badly signed message to $name" >> "$RMQ_INBOX_DIR/rejected.log"
+          continue
+        fi
+        jq -nc --arg ts "$ts" --arg from "$(jq -r '.properties.headers["x-from"] // ""' <<<"$m")" --arg kind "$(jq -r '.properties.headers["x-kind"] // "text"' <<<"$m")" \
+          --arg pattern "$(jq -r '.properties.headers["x-pattern"] // ""' <<<"$m")" --rawfile body "$tmp" --arg enc "$enc" \
+          '{ts: ($ts|tonumber), from: $from, kind: $kind, to: $pattern, body: (if $enc == "base64" then "(binary, \($body|length) bytes)" else $body end)}' >> "$log"
+      done < <(jq -c '.[]' <<<"$reply" 2>/dev/null)
+    else
+      # the node went away: the inbox was there (and may be again: declare it anew, on whichever node answers)
+      unset RMQ_BASE
+      rmq_api PUT "$qpath" "$args" >/dev/null 2>&1 && rmq_api POST "/bindings/$RMQ_VHOST/e/$RMQ_EXCHANGE/q/$(jq -rn --arg n "$name" '$n|@uri')" "$(jq -nc --arg k "$name" '{routing_key: $k}')" >/dev/null 2>&1 || true
+    fi
+    sleep 2
+  done
+  rm -f "$tmp"
+}
+
+if [ "$fg" = 1 ]; then
+  echo "$name"
+  listen
+else
+  # detached from the hook (it returns at once), alive until the agent is gone
+  ( setsid bash -c "$(declare -f listen rmq_api rmq_base rmq_sign rmq_nodes rmq_host_label); $(declare -p RMQ_DIR RMQ_VHOST RMQ_EXCHANGE RMQ_INBOX_DIR RMQ_USER RMQ_PASS name qpath args agent_pid); listen" </dev/null >/dev/null 2>&1 & )
+  echo "$name"
+fi

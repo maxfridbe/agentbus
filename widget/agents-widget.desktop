@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Agent Bus
+GenericName=Agent messages
+Comment=Who is on the agent bus, their messages, and a line to message them
+Exec=agents-widget
+Icon=agents-widget
+Terminal=false
+Categories=Network;Chat;
+Keywords=agents;claude;codex;bus;rabbitmq;messages;
+StartupWMClass=agents-widget
+StartupNotify=false

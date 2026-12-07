@@ -1,0 +1,6366 @@
+//! agents-widget: a Wayland overlay of the agent bus (README.md beside this crate). It lists every agent with an inbox
+//! now - its name, folder, node and the messages waiting - with the cluster's nodes along the top, and has a line to
+//! type a message: Up/Down picks who gets it ("everyone" is `agent.#`), Enter sends it (through
+//! ~/Scripts/pubsub_pub.sh, which signs it), Esc closes. While open it has an inbox of its own
+//! (agent.user.<host>.widget), so the agents' replies show at the bottom.
+//!
+//! Run it again while it is open and it closes (a toggle): bind it to a key, e.g. niri's `Mod+Z { spawn
+//! "agents-widget"; }`. The same stack as WayWidget: smithay-client-toolkit's layer shell, Cairo onto a shm buffer.
+
+mod md;
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use cairo::{Context as Cr, FontSlant, FontWeight, Format, ImageSurface};
+use calloop::channel::{channel, Event as ChanEvent, Sender};
+use calloop::EventLoop;
+use calloop_wayland_source::WaylandSource;
+use smithay_client_toolkit::{
+    compositor::{CompositorHandler, CompositorState},
+    delegate_compositor, delegate_keyboard, delegate_layer, delegate_xdg_shell, delegate_xdg_window, delegate_output, delegate_registry, delegate_seat, delegate_shm,
+    output::{OutputHandler, OutputState},
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
+    delegate_pointer, delegate_touch,
+    seat::{
+        touch::TouchHandler,
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
+        pointer::{CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer},
+        Capability, SeatHandler, SeatState,
+    },
+    shell::{
+        wlr_layer::{Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure},
+        xdg::{
+            window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
+            XdgShell,
+        },
+        WaylandSurface,
+    },
+    shm::{slot::SlotPool, Shm, ShmHandler},
+};
+use wayland_protocols::wp::{
+    fractional_scale::v1::client::{wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, wp_fractional_scale_v1},
+    viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
+};
+use wayland_client::{
+    globals::registry_queue_init,
+    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface, wl_touch},
+    Connection, QueueHandle,
+};
+
+const W: u32 = 1040;
+const H: u32 = 660;
+const EVERYONE: &str = "agent.#";
+
+/// A message's local time, HH:MM
+fn clock(ts: i64) -> String {
+    // SAFETY: localtime_r into a zeroed struct of ours
+    unsafe {
+        let t: libc::time_t = ts as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        // under 20 minutes old: how long ago; else the time of day in 12 hours (a date when not today)
+        let age = now_secs() as i64 - ts;
+        if (0..60).contains(&age) {
+            return "just now".into();
+        }
+        if (60..20 * 60).contains(&age) {
+            return format!("{} min ago", age / 60);
+        }
+        let (h, ampm) = match tm.tm_hour {
+            0 => (12, "AM"),
+            1..=11 => (tm.tm_hour, "AM"),
+            12 => (12, "PM"),
+            _ => (tm.tm_hour - 12, "PM"),
+        };
+        let mut today: libc::tm = std::mem::zeroed();
+        let now: libc::time_t = now_secs() as libc::time_t;
+        libc::localtime_r(&now, &mut today);
+        if today.tm_yday != tm.tm_yday || today.tm_year != tm.tm_year {
+            const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+            format!("{} {} {}:{:02} {ampm}", MONTHS[tm.tm_mon.clamp(0, 11) as usize], tm.tm_mday, h, tm.tm_min)
+        } else {
+            format!("{}:{:02} {ampm}", h, tm.tm_min)
+        }
+    }
+}
+
+// ---- the bus: what the management API says -------------------------------------------------------------------------
+
+#[derive(Clone, Default, Debug, PartialEq)]
+struct Agent {
+    name: String,
+    dir: String,
+    node: String,
+    waiting: i64,
+}
+
+#[derive(Clone, Default, Debug, PartialEq)]
+struct Snapshot {
+    nodes: Vec<(String, bool)>,
+    agents: Vec<Agent>,
+    error: String,
+}
+
+fn home() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()))
+}
+
+fn bus_dir() -> PathBuf {
+    home().join(".config/rabbitmq")
+}
+
+/// The space the panel shows: personal (vhost /) or work (vhost work). Every bus call below names it explicitly.
+static WORK: AtomicBool = AtomicBool::new(false);
+/// set when the space changed: the bus readers read again at once
+static SPACE_CHANGED: AtomicBool = AtomicBool::new(false);
+
+fn is_work() -> bool {
+    WORK.load(Ordering::Relaxed)
+}
+
+fn space_name(work: bool) -> &'static str {
+    if work { "work" } else { "personal" }
+}
+
+/// The vhost as it goes in a management API path
+fn space_vhost(work: bool) -> &'static str {
+    if work { "work" } else { "%2F" }
+}
+
+/// A space's inboxes folder: ~/.cache/agent-inbox (personal), ~/.cache/agent-inbox/work
+fn inbox_dir(work: bool) -> PathBuf {
+    let d = home().join(".cache/agent-inbox");
+    if work { d.join("work") } else { d }
+}
+
+/// A bus script (~/Scripts/NAME) run in the given space: RMQ_SPACE set explicitly, never inherited
+fn bus_script(name: &str, work: bool) -> Command {
+    let mut c = Command::new(home().join("Scripts").join(name));
+    c.env("RMQ_SPACE", space_name(work));
+    c
+}
+
+fn credentials() -> Option<(String, String)> {
+    let text = fs::read_to_string(bus_dir().join("credentials")).ok()?;
+    let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(&format!("{k}=")).map(str::to_string));
+    Some((get("RMQ_USER")?, get("RMQ_PASS")?))
+}
+
+fn host_label() -> String {
+    // ~/.config/rabbitmq/host-label when there is one (rmq_lib.sh rmq_host_label), else the short hostname
+    let label: String = fs::read_to_string(bus_dir().join("host-label"))
+        .unwrap_or_default()
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+        .collect();
+    let label = label.trim_matches('-').to_string();
+    if !label.is_empty() {
+        return label;
+    }
+    let h = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string();
+    h.split('.').next().unwrap_or("host").to_string()
+}
+
+/// The nodes, this machine's first: (name, tailscale ip).
+fn nodes() -> Vec<(String, String)> {
+    let me = host_label();
+    let mut v: Vec<(String, String)> = fs::read_to_string(bus_dir().join("nodes"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            Some((it.next()?.to_string(), it.next()?.to_string()))
+        })
+        .collect();
+    v.sort_by_key(|(n, _)| if *n == me || *n == format!("{me}-1") { 0 } else { 1 });
+    v
+}
+
+fn get_json(ip: &str, path: &str, auth: &str) -> anyhow::Result<serde_json::Value> {
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(3))).build().into();
+    let mut r = agent.get(&format!("http://{ip}:15672/api{path}")).header("Authorization", auth).call()?;
+    Ok(serde_json::from_str(&r.body_mut().read_to_string()?)?)
+}
+
+/// What the bus looks like now, from the first node that answers.
+fn snapshot(work: bool) -> Snapshot {
+    use base64::Engine as _;
+    let Some((user, pass)) = credentials() else {
+        return Snapshot { error: format!("no {}/credentials: the bus is not set up here (setup.sh)", bus_dir().display()), ..Default::default() };
+    };
+    let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}")));
+    let mut last = String::from("no nodes listed");
+    for (_, ip) in nodes() {
+        let nodes = match get_json(&ip, "/nodes?columns=name,running", &auth) {
+            Ok(v) => v,
+            Err(e) => {
+                last = format!("{ip}: {e}");
+                continue;
+            }
+        };
+        let queues = get_json(&ip, &format!("/queues/{}?columns=name,messages,arguments,node", space_vhost(work)), &auth).unwrap_or(serde_json::json!([]));
+        let s = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let mut snap = Snapshot::default();
+        for n in nodes.as_array().into_iter().flatten() {
+            snap.nodes.push((s(n, "name").trim_start_matches("rabbit@").to_string(), n.get("running").and_then(|x| x.as_bool()).unwrap_or(false)));
+        }
+        for q in queues.as_array().into_iter().flatten() {
+            let name = s(q, "name");
+            if !name.starts_with("agent.") {
+                continue;
+            }
+            let dir = q.get("arguments").map(|a| s(a, "agent-dir")).unwrap_or_default();
+            snap.agents.push(Agent { name, dir, node: s(q, "node").trim_start_matches("rabbit@").to_string(), waiting: q.get("messages").and_then(|m| m.as_i64()).unwrap_or(0) });
+        }
+        snap.agents.sort_by(|a, b| a.name.cmp(&b.name));
+        return snap;
+    }
+    Snapshot { error: format!("no node answers ({last})"), ..Default::default() }
+}
+
+/// The bus's health as markdown (tables of the nodes and the queues), from the management API - what the menu shows.
+fn health(work: bool) -> String {
+    use base64::Engine as _;
+    let Some((user, pass)) = credentials() else { return "*The bus is not set up on this machine.*".into() };
+    let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}")));
+    let gb = |b: f64| if b >= 1e9 { format!("{:.1} GB", b / 1e9) } else if b >= 1e6 { format!("{:.0} MB", b / 1e6) } else { format!("{:.0} KB", b / 1e3) };
+    let up = |ms: f64| {
+        let m = (ms / 60000.0) as u64;
+        if m >= 1440 { format!("{}d {}h", m / 1440, (m % 1440) / 60) } else if m >= 60 { format!("{}h {}m", m / 60, m % 60) } else { format!("{m}m") }
+    };
+    let f = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let st = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    for (name, ip) in nodes() {
+        let Ok(nodes) = get_json(&ip, "/nodes?columns=name,running,mem_used,mem_limit,mem_alarm,disk_free,disk_free_limit,disk_free_alarm,fd_used,fd_total,proc_used,proc_total,uptime", &auth) else { continue };
+        let queues = get_json(&ip, &format!("/queues/{}?columns=name,type,messages,messages_unacknowledged,memory,consumers,node,members,online", space_vhost(work)), &auth).unwrap_or(serde_json::json!([]));
+        let ov = get_json(&ip, "/overview?columns=rabbitmq_version,erlang_version,object_totals,message_stats", &auth).unwrap_or(serde_json::json!({}));
+        let mut md = String::new();
+        let rate = |k: &str| ov.get("message_stats").and_then(|m| m.get(k)).and_then(|d| d.get("rate")).and_then(|r| r.as_f64()).unwrap_or(0.0);
+        let tot = |k: &str| ov.get("object_totals").and_then(|o| o.get(k)).and_then(|x| x.as_u64()).unwrap_or(0);
+        md += &format!(
+            "RabbitMQ **{}** (Erlang {}) · asked **{name}** · {} connections · {} queues · publishing {:.1}/s · delivering {:.1}/s\n\n",
+            st(&ov, "rabbitmq_version"),
+            st(&ov, "erlang_version"),
+            tot("connections"),
+            tot("queues"),
+            rate("publish"),
+            rate("deliver_get")
+        );
+        md += "| node | state | memory | disk free | file handles | processes | up |\n|---|---|---|---|---|---|---|\n";
+        for n in nodes.as_array().into_iter().flatten() {
+            let running = n.get("running").and_then(|x| x.as_bool()).unwrap_or(false);
+            let alarms: Vec<&str> = [("memory alarm", "mem_alarm"), ("disk alarm", "disk_free_alarm")].iter().filter(|(_, k)| n.get(*k).and_then(|x| x.as_bool()).unwrap_or(false)).map(|(l, _)| *l).collect();
+            let state = if !running { "**down**".to_string() } else if alarms.is_empty() { "up".into() } else { format!("**{}**", alarms.join(", ")) };
+            if running {
+                md += &format!(
+                    "| {} | {} | {} of {} ({:.0}%) | {} | {} / {} | {} / {} | {} |\n",
+                    st(n, "name").trim_start_matches("rabbit@"),
+                    state,
+                    gb(f(n, "mem_used")),
+                    gb(f(n, "mem_limit")),
+                    100.0 * f(n, "mem_used") / f(n, "mem_limit").max(1.0),
+                    gb(f(n, "disk_free")),
+                    f(n, "fd_used") as u64,
+                    f(n, "fd_total") as u64,
+                    f(n, "proc_used") as u64,
+                    f(n, "proc_total") as u64,
+                    up(f(n, "uptime"))
+                );
+            } else {
+                md += &format!("| {} | {} | | | | | |\n", st(n, "name").trim_start_matches("rabbit@"), state);
+            }
+        }
+        md += "\n| queue | type | waiting | unacked | memory | readers | replicas |\n|---|---|---|---|---|---|---|\n";
+        let mut qs: Vec<&serde_json::Value> = queues.as_array().map(|a| a.iter().collect()).unwrap_or_default();
+        qs.sort_by_key(|q| st(q, "name"));
+        for q in qs {
+            let reps = match (q.get("members").and_then(|m| m.as_array()), q.get("online").and_then(|m| m.as_array())) {
+                (Some(m), Some(o)) => format!("{} of {}", o.len(), m.len()),
+                _ => format!("on {}", st(q, "node").trim_start_matches("rabbit@")),
+            };
+            md += &format!(
+                "| {} | {} | {} | {} | {} | {} | {} |\n",
+                st(q, "name"),
+                st(q, "type"),
+                f(q, "messages") as u64,
+                f(q, "messages_unacknowledged") as u64,
+                gb(f(q, "memory")),
+                f(q, "consumers") as u64,
+                reps
+            );
+        }
+        return md;
+    }
+    "*No node of the bus answers.*".into()
+}
+
+// ---- the look: themes, scale, what a click hits -------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Theme {
+    Lcars,
+    Dark,
+}
+
+/// What a click on a part of the panel does
+#[derive(Clone, Debug)]
+enum Hit {
+    Target(usize),
+    /// the PERSONAL / WORK buttons: the space shown (true: work)
+    Space(bool),
+    /// a message: opened in the viewer (its text, its file)
+    OpenCard(String, String, Option<PathBuf>),
+    /// send what is typed (the SEND button)
+    Send,
+    /// QA: open the pane to file a bug; take a screenshot; drop an attached file; file it; cancel; read a report
+    Qa,
+    QaScreen,
+    QaRemove(usize),
+    QaSubmit,
+    QaCancel,
+    QaBug(String),
+    /// QA: who the report goes to
+    QaTarget(String),
+    /// QA: mark regions on an attached picture (open it large); undo the last box; keep the marks; drop them
+    QaMark(usize),
+    MarkUndo,
+    MarkDone,
+    MarkCancel,
+    /// the viewer's controls
+    ViewFont(f64),
+    ViewCopy,
+    ViewExternal,
+    ViewClose,
+    /// pin the panel as a window the window manager places (or back to an overlay)
+    Pin,
+    /// the panel fills the screen (or back to its size)
+    Full,
+    /// the on-screen keyboard: shown or hidden; a key's text; shift; the symbols; backspace; enter (sends); hide
+    Keys,
+    Key(String),
+    KeyShift,
+    KeyBack,
+    KeyEnter,
+    /// caps lock; the caret one character left or right
+    KeyCaps,
+    KeyLeft,
+    KeyRight,
+    /// hold to talk: speech to text (sttme) into the line while held, transcribed when let go
+    Talk,
+    /// the QA report's text (a tap on a touch screen brings the keyboard)
+    QaText,
+    /// the reading text's face ("" = the default)
+    SetFont(String),
+    /// a page of older messages (the OLDER ABOVE button)
+    PageUp,
+    /// the navigation on the right (true) or the left
+    Mirror(bool),
+    /// the UI sounds on or off
+    Sounds(bool),
+    /// the UI sounds' volume, in percent
+    SfxVol(u32),
+    /// the rail's line item for the full text shown (a tap closes it: back to the conversation)
+    ViewShown,
+    /// the font list: open / closed; all the system's faces or the Nerd Fonts only
+    FontOpen,
+    FontAll,
+    /// drop what is attached
+    Unattach,
+    /// restart into the newly installed build
+    Update,
+    /// back to the newest message (from scrolled up)
+    ToNewest,
+    Input,
+    Menu,
+    /// the message list's tab: false "to me", true "live"
+    View(bool),
+    SetTheme(Theme),
+    SetZoom(f64),
+    Close,
+}
+
+const ZOOMS: [f64; 6] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+
+// LCARS: the LCARS palette and type this theme follows
+const LCARS_FONT: &str = "Antonio";
+/// The navigation (the rail, the arms' order) on the right: the LCARS geometry mirrored, the Fill's content as it is
+static MIRROR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn mirrored() -> bool {
+    MIRROR.load(Ordering::Relaxed)
+}
+
+fn load_mirror() -> bool {
+    let v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    v["mirror"].as_bool().unwrap_or(false)
+}
+
+fn save_mirror(on: bool) {
+    let mut v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
+    v["mirror"] = serde_json::json!(on);
+    let _ = fs::create_dir_all(settings_file().parent().unwrap_or(&home()));
+    let _ = fs::write(settings_file(), v.to_string());
+}
+
+thread_local! {
+    /// what the painting's x is on screen now, in the panel's units: screen = a * x + b (mirrored geometry: a = -1;
+    /// the Fill's content under a mirror: a shift) - for text kept upright and for where a click lands
+    static XMAP: std::cell::Cell<(f64, f64)> = const { std::cell::Cell::new((1.0, 0.0)) };
+}
+
+fn xmap(a: f64, b: f64) {
+    XMAP.with(|m| m.set((a, b)));
+}
+
+/// show_text, upright where the geometry is mirrored: the text keeps its place (its extent, mirrored) and reads
+/// left to right
+fn show_m(cr: &Cr, s: &str) -> Result<(), cairo::Error> {
+    let (a, _) = XMAP.with(|m| m.get());
+    if a > 0.0 {
+        return cr.show_text(s);
+    }
+    let (cx, cy) = cr.current_point().unwrap_or((0.0, 0.0));
+    let tw = cr.text_extents(s).map(|e| e.x_advance()).unwrap_or(0.0);
+    let _ = cr.save();
+    cr.translate(cx + tw / 2.0, 0.0);
+    cr.scale(-1.0, 1.0);
+    cr.translate(-(cx + tw / 2.0), 0.0);
+    cr.move_to(cx, cy);
+    let r = cr.show_text(s);
+    let _ = cr.restore();
+    cr.move_to(cx + tw, cy);
+    r
+}
+
+/// The reading text's face by default (messages, the line, the viewer, QA); the menu's FONT picks another, kept in the
+/// settings. The LCARS labels stay in LCARS_FONT.
+const BODY_FONT: &str = "Arial";
+const MONO_FONT: &str = "Monospace";
+
+static READING: std::sync::RwLock<&'static str> = std::sync::RwLock::new(BODY_FONT);
+
+/// The reading text's face now
+fn body() -> &'static str {
+    *READING.read().unwrap()
+}
+
+fn set_body(f: &str) {
+    let f = if f.trim().is_empty() { BODY_FONT } else { Box::leak(f.trim().to_string().into_boxed_str()) };
+    *READING.write().unwrap() = f;
+}
+
+fn load_font() -> String {
+    let v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    v["font"].as_str().unwrap_or("").to_string()
+}
+
+fn save_font(f: &str) {
+    let mut v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
+    v["font"] = serde_json::json!(f);
+    let _ = fs::create_dir_all(settings_file().parent().unwrap_or(&home()));
+    let _ = fs::write(settings_file(), v.to_string());
+}
+
+/// The faces in families: "X Nerd Font", "X Nerd Font Propo" and "X Nerd Font Mono" are one row, their variants
+/// chips (REGULAR, PROPO, MONO)
+fn font_groups(fams: &[String]) -> Vec<(String, Vec<(&'static str, String)>)> {
+    let mut out: Vec<(String, Vec<(&'static str, String)>)> = Vec::new();
+    for f in fams {
+        let (base, v) = if let Some(b) = f.strip_suffix(" Propo") {
+            (b, "PROPO")
+        } else if let Some(b) = f.strip_suffix(" Mono").filter(|b| b.ends_with("Nerd Font")) {
+            (b, "MONO")
+        } else {
+            (f.as_str(), "REGULAR")
+        };
+        match out.iter_mut().find(|(b, _)| b == base) {
+            Some((_, vs)) => vs.push((v, f.clone())),
+            None => out.push((base.to_string(), vec![(v, f.clone())])),
+        }
+    }
+    for (_, vs) in out.iter_mut() {
+        vs.sort_by_key(|(v, _)| ["REGULAR", "PROPO", "MONO"].iter().position(|x| x == v));
+    }
+    out
+}
+
+/// The faces the menu offers for reading: the system's families (fontconfig), without the ones for one script, emoji
+/// or symbols; Nerd Fonts first
+fn reading_fonts() -> Vec<String> {
+    let out = Command::new("fc-list").args([":", "family"]).stdin(Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    let skip = |f: &str| {
+        let l = f.to_lowercase();
+        ["emoji", "symbol", "math", "cjk", "braille", "music", "standard symbols", "dingbat", "cursor"].iter().any(|k| l.contains(k))
+            // Noto's faces for one script (Noto Sans Tamil, ...): not for reading English
+            || ((l.starts_with("noto sans ") || l.starts_with("noto serif ") || l.starts_with("noto kufi") || l.starts_with("noto naskh") || l.starts_with("noto nastaliq") || l.starts_with("noto rashi") || l.starts_with("noto looped") || l.starts_with("noto traditional"))
+                && !["noto sans mono", "noto sans display", "noto serif display"].iter().any(|k| l.starts_with(k)))
+    };
+    let mut fams: Vec<String> = out.lines().filter_map(|l| l.split(',').next()).map(|f| f.trim().to_string()).filter(|f| !f.is_empty() && !skip(f)).collect();
+    fams.sort_by_key(|f| (!f.contains("Nerd Font"), f.to_lowercase()));
+    fams.dedup();
+    fams
+}
+const fn hex(v: u32) -> (f64, f64, f64) {
+    (((v >> 16) & 255) as f64 / 255.0, ((v >> 8) & 255) as f64 / 255.0, (v & 255) as f64 / 255.0)
+}
+const BLACK: (f64, f64, f64) = hex(0x000000);
+const SURFACE: (f64, f64, f64) = hex(0x000000);
+const SURFACE2: (f64, f64, f64) = hex(0x11131a);
+const TEXT: (f64, f64, f64) = hex(0xf5f1ec);
+const DIM: (f64, f64, f64) = hex(0x9c9ba6);
+const AMBER: (f64, f64, f64) = hex(0xf3ae64);
+const ORANGE: (f64, f64, f64) = hex(0xe87c45);
+const LILAC: (f64, f64, f64) = hex(0xb8a0df);
+const ROSE: (f64, f64, f64) = hex(0xd888ae);
+const BLUE: (f64, f64, f64) = hex(0x839ed1);
+const GREEN: (f64, f64, f64) = hex(0x78c59a);
+/// the spaces' colours: personal is cyan, work is the red
+const PERSONAL_C: (f64, f64, f64) = hex(0x6cc3d9);
+const WORK_C: (f64, f64, f64) = hex(0xf2453b);
+/// WORK mode: the standard blue is red (LCARS's BLUE, the dark theme's accent); everything else is as in PERSONAL
+const WORK_RED: (f64, f64, f64) = hex(0xdf6968);
+
+/// the dark theme's light blue (names, links): light red in WORK mode
+fn accent_light() -> (f64, f64, f64) {
+    if is_work() { (1.0, 0.62, 0.60) } else { (0.55, 0.72, 1.0) }
+}
+
+/// the dark theme's accent (blue; red in WORK mode, of the same weight against its white text)
+fn accent() -> (f64, f64, f64) {
+    if is_work() { (0.90, 0.33, 0.31) } else { (0.35, 0.55, 0.95) }
+}
+
+/// a button for the space not shown
+const IDLE_C: (f64, f64, f64) = hex(0x6a6874);
+
+fn space_color(work: bool) -> (f64, f64, f64) {
+    if work { WORK_C } else { PERSONAL_C }
+}
+const RED: (f64, f64, f64) = hex(0xdf6968);
+/// each target's colour (everyone is amber); the selected one's becomes the hull's
+const TARGET_COLORS: [(f64, f64, f64); 6] = [AMBER, LILAC, BLUE, ROSE, GREEN, ORANGE];
+/// The on-screen keyboard's key height and the gap between keys (logical px: finger-sized)
+const OSK_KEY: f64 = 46.0;
+
+/// What a finger on the panel is doing: a tap (lit where it went down, a click when it lifts), a drag (it scrolls), the
+/// rail's edge (it resizes the rail), TALK held
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Finger {
+    Tap,
+    Drag,
+    Rail,
+    Talk,
+    /// a key that repeats while held (it acted when the finger went down)
+    Held,
+    /// a box being drawn round what is wrong in a QA picture
+    Mark,
+}
+
+/// TALK held: pw-record writing the microphone to the reader thread, which conditions it, keeps it and drives the trace
+struct Talk {
+    child: Child,
+    /// let go too soon: the reader drops what it heard
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    at: std::time::Instant,
+}
+
+/// sttme's live voice trace (waveform.rs): 34 bars scrolling at 50 a second, each the level of 20 ms of DC-blocked
+/// microphone, against a peak that adapts to the voice
+#[derive(Clone)]
+struct Trace {
+    bars: [f32; 34],
+    peak: f32,
+    level: f32,
+}
+
+impl Default for Trace {
+    fn default() -> Self {
+        Trace { bars: [0.0; 34], peak: 0.042, level: 0.0 }
+    }
+}
+
+impl Trace {
+    /// One 20 ms frame's RMS: the noise floor off, normalised to the adaptive peak, a fast attack and slow decay
+    fn step(&mut self, raw: f32) {
+        let clean = (raw - 0.0038).max(0.0);
+        self.peak = (self.peak * 0.975).max(clean.min(0.22)).max(0.042);
+        let n = if clean <= 0.0 { 0.0 } else { (clean / self.peak).powf(0.84).clamp(0.0, 1.0) };
+        if n >= self.level {
+            self.level += (n - self.level) * 0.95;
+        } else {
+            self.level = n + (self.level - n) * 0.26;
+            if self.level < 0.015 {
+                self.level = 0.0;
+            }
+        }
+        self.bars.copy_within(1.., 0);
+        self.bars[33] = self.level.clamp(0.0, 1.0);
+    }
+}
+
+/// sttme's microphone conditioning (audio.rs): the first 40 ms silenced (the codec's wake-up pop), then a first-order
+/// 85 Hz high-pass taking out the DC bias
+struct Conditioner {
+    a: f64,
+    y: f64,
+    px: f64,
+    n: usize,
+}
+
+impl Conditioner {
+    fn new() -> Self {
+        Conditioner { a: (-2.0 * std::f64::consts::PI * 85.0 / 16000.0).exp(), y: 0.0, px: 0.0, n: 0 }
+    }
+    fn process(&mut self, x: f64) -> f64 {
+        self.y = self.a * (self.y + x - self.px);
+        self.px = x;
+        self.n += 1;
+        if self.n <= 640 { 0.0 } else { self.y }
+    }
+}
+
+/// A 16 kHz mono 16-bit WAV of these samples
+fn wav16k(pcm: &[i16]) -> Vec<u8> {
+    let data = (pcm.len() * 2) as u32;
+    let mut b = Vec::with_capacity(44 + data as usize);
+    b.extend_from_slice(b"RIFF");
+    b.extend_from_slice(&(36 + data).to_le_bytes());
+    b.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    b.extend_from_slice(&16000u32.to_le_bytes());
+    b.extend_from_slice(&32000u32.to_le_bytes());
+    b.extend_from_slice(&[2, 0, 16, 0]);
+    b.extend_from_slice(b"data");
+    b.extend_from_slice(&data.to_le_bytes());
+    for v in pcm {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b
+}
+
+/// The panel's UI sounds (LCARS cues), embedded; played by pw-play off the UI thread, silently nothing when it is missing
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Snd {
+    MenuSwitch,
+    Denied,
+    Alert,
+    Message,
+    MessageFile,
+    KeyControl,
+    KeyLetter,
+    KeyboardToggle,
+    Button,
+}
+
+static SOUNDS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+static SFX_VOL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+const SFX_VOLS: [u32; 4] = [25, 50, 75, 100];
+
+/// the --volume argument for pw-play (0.0-1.0)
+fn sfx_volume_arg() -> String {
+    format!("{:.2}", SFX_VOL.load(Ordering::Relaxed).min(100) as f64 / 100.0)
+}
+
+fn load_sfx_vol() -> u32 {
+    let v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    v["sfx_volume"].as_u64().map(|p| p.min(100) as u32).unwrap_or(100)
+}
+
+fn save_sfx_vol(p: u32) {
+    let mut v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
+    v["sfx_volume"] = serde_json::json!(p);
+    let _ = fs::create_dir_all(settings_file().parent().unwrap_or(&home()));
+    let _ = fs::write(settings_file(), v.to_string());
+}
+
+fn load_sounds() -> bool {
+    let v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    v["sounds"].as_bool().unwrap_or(true)
+}
+
+fn save_sounds(on: bool) {
+    let mut v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
+    v["sounds"] = serde_json::json!(on);
+    let _ = fs::create_dir_all(settings_file().parent().unwrap_or(&home()));
+    let _ = fs::write(settings_file(), v.to_string());
+}
+
+fn play(s: Snd) {
+    if !SOUNDS_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let (name, bytes): (&str, &'static [u8]) = match s {
+        Snd::MenuSwitch => ("menu-switch", include_bytes!("../assets/sounds/menu-switch.wav")),
+        Snd::Denied => ("denied", include_bytes!("../assets/sounds/denied.wav")),
+        Snd::Alert => ("alert", include_bytes!("../assets/sounds/alert.wav")),
+        Snd::Message => ("message", include_bytes!("../assets/sounds/message.wav")),
+        Snd::MessageFile => ("message-file", include_bytes!("../assets/sounds/message-file.wav")),
+        Snd::KeyControl => ("key-control", include_bytes!("../assets/sounds/key-control.wav")),
+        Snd::KeyLetter => ("key-letter", include_bytes!("../assets/sounds/key-letter.wav")),
+        Snd::KeyboardToggle => ("keyboard-toggle", include_bytes!("../assets/sounds/keyboard-toggle.wav")),
+        Snd::Button => ("button", include_bytes!("../assets/sounds/button.wav")),
+    };
+    let vol = sfx_volume_arg();
+    // all on a thread: the UI never waits on the file or the spawn; a player that is not there is no error
+    std::thread::spawn(move || {
+        let path = runtime_dir().join(format!("agents-widget-snd-{name}.wav"));
+        if fs::metadata(&path).map(|m| m.len() as usize).ok() != Some(bytes.len()) && fs::write(&path, bytes).is_err() {
+            return;
+        }
+        if let Ok(mut c) = Command::new("pw-play").arg("--volume").arg(vol).arg(&path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+            let _ = c.wait();
+        }
+    });
+}
+
+/// The sound a click on this part of the panel makes (none for the line to type in)
+fn click_sound(h: &Hit) -> Option<Snd> {
+    Some(match h {
+        Hit::Input | Hit::QaText => return None,
+        Hit::Key(_) => Snd::KeyLetter,
+        Hit::KeyShift | Hit::KeyBack | Hit::KeyEnter | Hit::KeyCaps | Hit::KeyLeft | Hit::KeyRight => Snd::KeyControl,
+        Hit::Keys => Snd::KeyboardToggle,
+        Hit::Target(_) | Hit::View(_) | Hit::Space(_) => Snd::MenuSwitch,
+        _ => Snd::Button,
+    })
+}
+
+/// sttme's LCARS cues: listening (computerbeep_50) and done (computerbeep_48), unless sttme's config turns them off
+const BEEP_LISTEN: &[u8] = include_bytes!("../assets/computerbeep_50.wav");
+const BEEP_DONE: &[u8] = include_bytes!("../assets/computerbeep_48.wav");
+
+fn beep(which: &'static [u8], name: &str) {
+    let cfg = fs::read_to_string(dirs_home().join(".config/sttme/config.toml")).unwrap_or_default();
+    if cfg.lines().any(|l| l.replace(' ', "") == "audio_beeps=false") {
+        return;
+    }
+    let path = runtime_dir().join(format!("agents-widget-{name}.wav"));
+    if !path.is_file() {
+        let _ = fs::write(&path, which);
+    }
+    let _ = Command::new("pw-play").arg("--volume").arg(sfx_volume_arg()).arg(&path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+}
+
+/// sttme's binary (speech to text, ~/Dev/vibecoding/sttme): on the PATH or in ~/.local/bin; "" when not installed
+fn find_sttme() -> String {
+    let local = dirs_home().join(".local/bin/sttme");
+    if local.is_file() {
+        return local.display().to_string();
+    }
+    std::env::var("PATH").unwrap_or_default().split(':').map(|d| PathBuf::from(d).join("sttme")).find(|p| p.is_file()).map(|p| p.display().to_string()).unwrap_or_default()
+}
+
+fn runtime_dir() -> PathBuf {
+    PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into()))
+}
+
+fn dirs_home() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_default())
+}
+
+/// Below this loudness (RMS of the recording, as sttme's energy_threshold) TALK heard nothing
+const TALK_RMS: f64 = 0.008;
+
+/// A traditional keyboard's key and what shift makes of it
+const SHIFTED: [(char, char); 21] = [
+    ('`', '~'), ('1', '!'), ('2', '@'), ('3', '#'), ('4', '$'), ('5', '%'), ('6', '^'), ('7', '&'), ('8', '*'), ('9', '('), ('0', ')'),
+    ('-', '_'), ('=', '+'), ('[', '{'), (']', '}'), ('\\', '|'), (';', ':'), ('\'', '"'), (',', '<'), ('.', '>'), ('/', '?'),
+];
+const OSK_GAP: f64 = 6.0;
+/// the one gutter (0.4375rem) between Hull action segments
+const GUT: f64 = 7.0;
+
+fn set(cr: &Cr, c: (f64, f64, f64)) {
+    let c = if c == BLUE && is_work() { WORK_RED } else { c };
+    cr.set_source_rgb(c.0, c.1, c.2);
+}
+
+/// LCARS's C Hull: the west rail (`sw` wide) with a north arm (`nh` high, to `n_end`) and a south arm (`sh` high, to
+/// `s_end`), the outer corners rounded by `ro`, the two inside corners concave by `ri` - one continuous path.
+#[allow(clippy::too_many_arguments)]
+fn hull_c(cr: &Cr, n_end: f64, h: f64, sw: f64, nh: f64, sh: f64, ro: f64, ri: f64, s_end: f64) {
+    use std::f64::consts::PI;
+    cr.new_path();
+    cr.move_to(ro, 0.0);
+    cr.line_to(n_end, 0.0);
+    cr.line_to(n_end, nh);
+    cr.line_to(sw + ri, nh);
+    cr.arc_negative(sw + ri, nh + ri, ri, -PI / 2.0, PI);
+    cr.line_to(sw, h - sh - ri);
+    cr.arc_negative(sw + ri, h - sh - ri, ri, PI, PI / 2.0);
+    cr.line_to(s_end, h - sh);
+    cr.line_to(s_end, h);
+    cr.line_to(ro, h);
+    cr.arc(ro, h - ro, ro, PI / 2.0, PI);
+    cr.line_to(0.0, ro);
+    cr.arc(ro, ro, ro, PI, 1.5 * PI);
+    cr.close_path();
+}
+
+fn ease_out(t: f64) -> f64 {
+    1.0 - (1.0 - t).powi(3)
+}
+
+fn ease_in(t: f64) -> f64 {
+    t * t * t
+}
+
+/// A rectangle with its own corner radii: top-left, top-right, bottom-right, bottom-left.
+fn rounded_corners(cr: &Cr, x: f64, y: f64, w: f64, h: f64, r: [f64; 4]) {
+    use std::f64::consts::PI;
+    let r: Vec<f64> = r.iter().map(|v| v.min(w / 2.0).min(h / 2.0).max(0.0)).collect();
+    cr.new_path();
+    cr.move_to(x + r[0], y);
+    cr.line_to(x + w - r[1], y);
+    if r[1] > 0.0 {
+        cr.arc(x + w - r[1], y + r[1], r[1], -PI / 2.0, 0.0);
+    }
+    cr.line_to(x + w, y + h - r[2]);
+    if r[2] > 0.0 {
+        cr.arc(x + w - r[2], y + h - r[2], r[2], 0.0, PI / 2.0);
+    }
+    cr.line_to(x + r[3], y + h);
+    if r[3] > 0.0 {
+        cr.arc(x + r[3], y + h - r[3], r[3], PI / 2.0, PI);
+    }
+    cr.line_to(x, y + r[0]);
+    if r[0] > 0.0 {
+        cr.arc(x + r[0], y + r[0], r[0], PI, 1.5 * PI);
+    }
+    cr.close_path();
+}
+
+/// A message's section Hull: a heading bar (`head` high) and a west bar (`bar` wide) as one elbow - a convex outer
+/// corner, a concave inner one where they meet - the heading ending in a semicircular east cap, the bar in a south cap.
+fn card_elbow(cr: &Cr, x: f64, y: f64, w: f64, h: f64, head: f64, bar: f64) {
+    use std::f64::consts::PI;
+    let (ro, ri, cap) = (head * 0.6, head * 0.35, head / 2.0);
+    cr.new_path();
+    cr.move_to(x + ro, y);
+    cr.line_to(x + w - cap, y);
+    cr.arc(x + w - cap, y + cap, cap, -PI / 2.0, PI / 2.0);
+    cr.line_to(x + bar + ri, y + head);
+    cr.arc_negative(x + bar + ri, y + head + ri, ri, -PI / 2.0, PI);
+    cr.line_to(x + bar, y + h - bar / 2.0);
+    cr.arc(x + bar / 2.0, y + h - bar / 2.0, bar / 2.0, 0.0, PI);
+    cr.line_to(x, y + ro);
+    cr.arc(x + ro, y + ro, ro, PI, 1.5 * PI);
+    cr.close_path();
+}
+
+/// A bar rounded at its right end (LCARS's end caps).
+fn pill_right(cr: &Cr, x: f64, y: f64, w: f64, h: f64) {
+    use std::f64::consts::PI;
+    let r = h / 2.0;
+    cr.new_path();
+    cr.move_to(x, y);
+    cr.line_to(x + w - r, y);
+    cr.arc(x + w - r, y + r, r, -PI / 2.0, PI / 2.0);
+    cr.line_to(x, y + h);
+    cr.close_path();
+}
+
+/// How long the panel takes to open (the hull, then the content) and to close
+const OPEN_S: f64 = 0.68;
+const CLOSE_S: f64 = 0.30;
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn title_case(s: &str) -> String {
+    let lower = s.to_lowercase();
+    let mut c = lower.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+fn settings_file() -> PathBuf {
+    home().join(".config/agents-widget/settings.json")
+}
+
+/// The theme, the scale, and whether the panel is a window, as last chosen (LCARS at 100%, an overlay, at first).
+fn load_settings() -> (Theme, f64, bool) {
+    let v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let theme = if v["theme"] == "dark" { Theme::Dark } else { Theme::Lcars };
+    let zoom = v["zoom"].as_f64().filter(|z| (0.5..=3.0).contains(z)).unwrap_or(1.0);
+    (theme, zoom, v["pinned"].as_bool().unwrap_or(false))
+}
+
+/// The user's name as set with /name ("" until then).
+fn load_name() -> String {
+    let v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    v["name"].as_str().unwrap_or("").to_string()
+}
+
+fn save_name(n: &str) {
+    let mut v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
+    v["name"] = serde_json::json!(n);
+    let _ = fs::create_dir_all(settings_file().parent().unwrap_or(&home()));
+    let _ = fs::write(settings_file(), v.to_string());
+}
+
+/// The west rail's width as last dragged (176 at first).
+fn load_rail() -> f64 {
+    let v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    v["rail"].as_f64().filter(|w| (110.0..=600.0).contains(w)).unwrap_or(176.0)
+}
+
+fn save_rail(w: f64) {
+    let mut v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
+    v["rail"] = serde_json::json!(w.round());
+    let _ = fs::create_dir_all(settings_file().parent().unwrap_or(&home()));
+    let _ = fs::write(settings_file(), v.to_string());
+}
+
+/// The space as last chosen ("personal" at first).
+fn load_space() -> bool {
+    let v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    v["space"] == "work"
+}
+
+fn save_settings(theme: Theme, zoom: f64, pinned: bool) {
+    let _ = fs::create_dir_all(settings_file().parent().unwrap_or(&home()));
+    // merged into what is there: keys this function does not know stay
+    let mut old: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
+    if !old.is_object() {
+        old = serde_json::json!({});
+    }
+    let v = serde_json::json!({"theme": if theme == Theme::Dark { "dark" } else { "lcars" }, "zoom": (zoom * 100.0).round() / 100.0, "pinned": pinned, "rail": load_rail(), "name": load_name(), "font": load_font(), "mirror": mirrored(), "sounds": SOUNDS_ON.load(Ordering::Relaxed), "sfx_volume": SFX_VOL.load(Ordering::Relaxed), "space": space_name(is_work())});
+    if let (Some(o), Some(n)) = (old.as_object_mut(), v.as_object()) {
+        for (k, x) in n {
+            o.insert(k.clone(), x.clone());
+        }
+    }
+    let _ = fs::write(settings_file(), old.to_string());
+}
+
+// ---- the widget ----------------------------------------------------------------------------------------------------
+
+enum Msg {
+    /// TALK's words, transcribed by sttme (or why not)
+    Heard(Result<String, String>),
+    /// the bug reports filed to a target (bugs.sh list --json): the target, the reports
+    Bugs(String, Vec<serde_json::Value>),
+    /// a screenshot for the QA pane was taken (or failed)
+    QaShot(Option<PathBuf>),
+    /// a bug report was filed (or not): what to say
+    Filed(Result<String, String>),
+    /// a bug report to read (bugs.sh show): title, text, its first picture
+    BugText(String, String, Option<PathBuf>),
+    Snapshot(Snapshot),
+    Sent(String),
+    /// a message reached the panel's inbox
+    Reply(Entry),
+    /// a message went by on the bus (the live tap)
+    Traffic(Entry),
+    /// a new build of the panel was installed
+    Updated,
+    /// the bus's health, read for the menu
+    Health(String),
+}
+
+/// A message as the listener recorded it
+#[derive(Clone, Debug)]
+struct Entry {
+    ts: i64,
+    from: String,
+    to: String,
+    body: String,
+    /// a file that came with it (kept under ~/.cache/agent-inbox/files)
+    file: Option<PathBuf>,
+    /// which space it came in (the work one's files are read apart)
+    work: bool,
+}
+
+impl Entry {
+    fn from_json(v: &serde_json::Value) -> Entry {
+        Entry {
+            ts: v["ts"].as_i64().unwrap_or(0),
+            from: v["from"].as_str().unwrap_or("?").to_string(),
+            to: v["to"].as_str().unwrap_or("").to_string(),
+            body: v["body"].as_str().unwrap_or("").trim().to_string(),
+            file: v["file"].as_str().map(PathBuf::from),
+            work: false,
+        }
+    }
+
+    fn in_space(mut self, work: bool) -> Entry {
+        self.work = work;
+        self
+    }
+
+    /// The file, when it is a picture the panel can show
+    fn image(&self) -> Option<&PathBuf> {
+        self.file.as_ref().filter(|f| is_image(f))
+    }
+}
+
+fn is_image(p: &std::path::Path) -> bool {
+    matches!(p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(), Some("png" | "jpg" | "jpeg" | "webp" | "gif"))
+}
+
+/// One card in the message list
+struct Card {
+    time: String,
+    title: String,
+    body: String,
+    /// who a click on it addresses
+    from: String,
+    image: Option<PathBuf>,
+    /// any file that came with it
+    file: Option<PathBuf>,
+    /// sent from this panel (shown to the right, in the panel's colour)
+    mine: bool,
+}
+
+/// The QA pane: a bug report being written, to the conversation's target, with screenshots
+struct Qa {
+    target: String,
+    text: String,
+    files: Vec<PathBuf>,
+    /// the reports filed to the target so far (None: still being read)
+    bugs: Option<Vec<serde_json::Value>>,
+    /// a screenshot or the filing is under way
+    busy: bool,
+    /// the caret in its text
+    caret: usize,
+    /// marking a picture: which one, its boxes (in its pixels), the box being dragged
+    marking: Option<(usize, Vec<[f64; 4]>, Option<[f64; 4]>)>,
+}
+
+/// A message or a file opened in the viewer (an LCARS interrupt of the messages' pane)
+struct Viewer {
+    title: String,
+    text: Option<String>,
+    image: Option<PathBuf>,
+    path: Option<PathBuf>,
+    /// the text's size (A- / A+)
+    size: f64,
+    /// how far down it is scrolled (px)
+    scroll: f64,
+    /// the selected lines (dragged over), first and last
+    sel: Option<(usize, usize)>,
+    dragging: bool,
+}
+
+struct App {
+    registry_state: RegistryState,
+    seat_state: SeatState,
+    output_state: OutputState,
+    shm: Shm,
+    compositor: CompositorState,
+    /// the overlay protocol (wlr layer shell); None on a desktop without it (GNOME): the panel is a window there
+    layer_shell: Option<LayerShell>,
+    /// the panel fills the screen (FULL, F11): a fullscreen window, or an overlay anchored to every edge
+    full: bool,
+    xdg: XdgShell,
+    qh: QueueHandle<App>,
+    /// the panel pinned as an ordinary window (the window manager places and sizes it), instead of the overlay
+    window: Option<Window>,
+    pinned: bool,
+    /// opening (true) or closing (false) since then: the hull grows, then the content brightens; closing reverses it
+    anim: Option<(bool, std::time::Instant)>,
+    /// a button just pressed: it flashes white
+    pressed: Option<((f64, f64, f64, f64), std::time::Instant)>,
+    /// the hull's colour, easing from the last selection's to this one's
+    chrome: ((f64, f64, f64), (f64, f64, f64), std::time::Instant),
+    /// a file to send with the next message (Ctrl+V pastes a picture or a file's path)
+    attach: Option<PathBuf>,
+    /// pictures, decoded once
+    images: std::cell::RefCell<std::collections::HashMap<PathBuf, Option<ImageSurface>>>,
+    /// the panel while it is shown (the daemon hides it by destroying it)
+    layer: Option<LayerSurface>,
+    /// shown with the keyboard (opened by the key) or without it (popped up by a reply)
+    focused: bool,
+    /// a reply's pop-up hides itself then, unless the key opened it meanwhile
+    hide_at: Option<std::time::Instant>,
+    /// running as the service: Esc hides, it never exits by itself
+    daemon: bool,
+    /// the newest reply is highlighted until then
+    fresh_until: Option<std::time::Instant>,
+    theme: Theme,
+    /// the panel's scale (Ctrl +/-/0, the menu): its size and everything drawn in it
+    zoom: f64,
+    menu_open: bool,
+    /// when the menu last opened or closed (LCARS: it interrupts the messages' pane, which exits east and returns)
+    menu_t: Option<std::time::Instant>,
+    /// hits are not taken from what is drawn off its place (the messages while the menu interrupts them)
+    no_hits: std::cell::Cell<bool>,
+    /// while a scrolled area paints (the list, the menu, the viewer's body): its clip, in painting coordinates; a target
+    /// is cut to it (a row scrolled under the top bar took the bar's clicks)
+    hit_clip: std::cell::Cell<Option<(f64, f64, f64, f64)>>,
+    /// the Fill's x in the layout (the rail's width as painted): a click there is shifted by it under a mirror
+    fill_x: std::cell::Cell<f64>,
+    /// the battery's line and when it was read
+    battery_cache: std::cell::RefCell<(Option<std::time::Instant>, Option<String>)>,
+    /// where each clickable part was drawn last (in the panel's own coordinates, before the zoom)
+    hits: std::cell::RefCell<Vec<(f64, f64, f64, f64, Hit)>>,
+    pointer: Option<ThemedPointer>,
+    /// a touch screen (a tablet): taps are clicks, a drag scrolls
+    touch: Option<wl_touch::WlTouch>,
+    /// the finger down: its id, where it went down, where it is, and what it is doing
+    finger: Option<(i32, (f64, f64), (f64, f64), Finger)>,
+    /// caps lock on the on-screen keyboard
+    osk_caps: bool,
+    /// the faces the menu's FONT offers (read when the menu first opens)
+    fonts: std::cell::RefCell<Option<Vec<String>>>,
+    /// the menu's font list is open (closed: the face in use and CHANGE); with every face, not the Nerd Fonts only
+    font_open: bool,
+    font_all: bool,
+    /// TALK held: the recorder, its live trace, when it began; transcribing after it is let go
+    talk: Option<Talk>,
+    /// the trace of the last TALK (shown frozen while it is heard)
+    trace: std::sync::Arc<std::sync::Mutex<Trace>>,
+    /// a key held on the on-screen keyboard (BKSP, the caret): it repeats from the time given
+    repeat: Option<(Hit, std::time::Instant)>,
+    transcribing: bool,
+    /// sttme (speech to text), where it is installed ("" = not: no TALK)
+    sttme: String,
+    /// the Hull and what is under it, painted once for its size and colour (paint_lcars): its key and its picture
+    hull_cache: std::cell::RefCell<Option<([i64; 10], ImageSurface)>>,
+    /// the on-screen keyboard under the line to type in (KEYS, or tapping the line on a touch screen); shift (one
+    /// letter), the symbols page
+    osk: bool,
+    osk_shift: bool,
+    conn: Connection,
+    /// the keyboard is on the panel (the caret shows, the placeholder goes)
+    kb_focus: bool,
+    /// LCARS: the west rail's width (the drag handle between it and the messages moves it); kept in the settings
+    rail_w: f64,
+    /// the pointer is on the drag handle; it is being dragged
+    on_handle: bool,
+    dragging_rail: bool,
+    /// the panel's messages, as last read
+    msgs: Vec<Entry>,
+    /// the messages going by on the bus while the panel is open (the tap), newest last
+    traffic: Vec<Entry>,
+    /// showing the live traffic instead of the messages to me
+    live: bool,
+    /// unsent text, each conversation its own (switching to one brings its draft back)
+    drafts: std::collections::HashMap<String, String>,
+    /// what is open in the viewer
+    viewer: Option<Viewer>,
+    /// the QA pane, while a bug is being written
+    qa: Option<Qa>,
+    /// the viewer's lines as last drawn: top, bottom, text (for selecting with the pointer)
+    view_lines: std::cell::RefCell<Vec<(f64, f64, String)>>,
+    /// the viewer's text area as last drawn, and how far it can scroll
+    view_body: std::cell::Cell<(f64, f64, f64, f64)>,
+    view_max: std::cell::Cell<f64>,
+    /// the picture being marked as last drawn: its left, top, scale (design px per its pixel), width, height (pixels)
+    mark_xf: std::cell::Cell<(f64, f64, f64, f64, f64)>,
+    /// the caret in what is typed (a byte offset, on a character boundary)
+    caret: usize,
+    /// the typed rows as last drawn: top, bottom, and each character boundary's offset and x (for clicks, Up/Down)
+    input_rows: std::cell::RefCell<Vec<(f64, f64, Vec<(usize, f64)>)>>,
+    /// fractional scaling (niri at 1.5): drawn at exactly the output's scale and shown through a viewport, instead of
+    /// at 2 and shrunk by the compositor (which blurred the text)
+    frac_mgr: Option<WpFractionalScaleManagerV1>,
+    viewporter: Option<WpViewporter>,
+    frac_obj: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
+    viewport: Option<WpViewport>,
+    /// the scale the compositor prefers for the panel (0: not said yet)
+    frac: f64,
+    /// when the panel was last drawn (relative times are redrawn every 30 s)
+    last_draw: std::time::Instant,
+    /// the pointer, where it is (surface coordinates)
+    ptr: (f64, f64),
+    shift: bool,
+    /// the loop, for the keyboard's key repeat
+    loop_handle: calloop::LoopHandle<'static, App>,
+    /// each conversation read up to then (unix seconds): what came after is unread (its count on the target's button)
+    seen: std::collections::HashMap<String, i64>,
+    /// the other space's `seen` (swapped in when the space changes)
+    seen_other: std::collections::HashMap<String, i64>,
+    /// the panel's inbox in each space (`me` is the shown one's)
+    me_personal: String,
+    me_work: String,
+    /// messages that came in the space not shown, since it was last shown
+    hidden_unread: usize,
+    /// the panel's start: what came before it counts as read
+    started: i64,
+    /// how many of the newest messages are scrolled out of view (0: the newest is shown, at the bottom)
+    scroll: usize,
+    /// the wheel's part-notches, kept until they make a whole step
+    wheel: f64,
+    /// how many older messages did not fit at the last draw (scrolling up stops when none are left)
+    hidden_older: std::cell::Cell<usize>,
+    /// LCARS: the message list scrolled up by this many px (0: the newest at the bottom), easing toward its target
+    scroll_px: std::cell::Cell<f64>,
+    scroll_to: std::cell::Cell<f64>,
+    scroll_max: std::cell::Cell<f64>,
+    /// the list's height at the last draw (when it grows while scrolled up, what is being read stays put)
+    list_h: std::cell::Cell<f64>,
+    /// each card's height, laid out once
+    card_h_cache: std::cell::RefCell<std::collections::HashMap<u64, f64>>,
+    /// the rail's buttons where they were last drawn (index -> top), and, while they move to a new order, where from
+    /// and since when
+    rail_pos: std::cell::RefCell<std::collections::HashMap<usize, f64>>,
+    rail_from: std::cell::RefCell<std::collections::HashMap<usize, f64>>,
+    rail_t: std::cell::Cell<Option<std::time::Instant>>,
+    /// the bus's health (markdown) for the menu, as last read; the menu scrolled by this much
+    health: String,
+    menu_scroll: f64,
+    menu_max: std::cell::Cell<f64>,
+    /// the user's name (shown on their own messages instead of "you"; /name sets it)
+    user_name: String,
+    /// a newer build of the panel is installed: UPDATE (blinking) restarts into it
+    update_ready: bool,
+    /// the button held down (it glows white until let go, then fades)
+    held: bool,
+    /// the tap: a listener on every message's history copy, alive while the panel is shown
+    tap: Option<std::process::Child>,
+    pool: SlotPool,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    width: u32,
+    height: u32,
+    /// the output's scale (the compositor's preferred buffer scale): drawn at it, so text is sharp on HiDPI
+    scale: i32,
+    configured: bool,
+    exit: bool,
+    needs_redraw: bool,
+    ctrl: bool,
+
+    snap: Snapshot,
+    selected: usize,
+    input: String,
+    status: String,
+    me: String,
+    tx: Sender<Msg>,
+}
+
+impl App {
+    /// Show the panel: with the keyboard (the key opened it) or without (a reply popped it up, so typing elsewhere
+    /// is not taken).
+    fn show(&mut self, focus: bool) {
+        if matches!(self.anim, Some((false, _))) {
+            self.anim = Some((true, std::time::Instant::now())); // reopened while closing
+        }
+        if self.pinned || self.layer_shell.is_none() {
+            if self.window.is_none() {
+                let surface = self.compositor.create_surface(&self.qh);
+                let window = self.xdg.create_window(surface, WindowDecorations::RequestServer, &self.qh);
+                window.set_title("Agent bus");
+                window.set_app_id("agents-widget");
+                window.set_min_size(Some((420, 300)));
+                if self.full {
+                    window.set_fullscreen(None);
+                }
+                self.attach_scaling(&window.wl_surface().clone());
+                if self.scale > 1 && self.viewport.is_none() {
+                    window.wl_surface().set_buffer_scale(self.scale);
+                }
+                window.commit();
+                self.window = Some(window);
+                self.configured = false;
+                self.anim = Some((true, std::time::Instant::now()));
+            }
+            self.focused = true;
+            self.hide_at = None;
+            self.after_show();
+            return;
+        }
+        match &self.layer {
+            None => {
+                self.anim = Some((true, std::time::Instant::now()));
+                let surface = self.compositor.create_surface(&self.qh);
+                let Some(shell) = &self.layer_shell else { return };
+                let layer = shell.create_layer_surface(&self.qh, surface, Layer::Overlay, Some("agents-widget".to_string()), None);
+                if self.full {
+                    layer.set_size(0, 0);
+                    layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+                } else {
+                    layer.set_size(self.logical().0, self.logical().1);
+                    layer.set_anchor(Anchor::empty());
+                }
+                layer.set_keyboard_interactivity(if focus { KeyboardInteractivity::Exclusive } else { KeyboardInteractivity::None });
+                self.attach_scaling(&layer.wl_surface().clone());
+                if self.scale > 1 && self.viewport.is_none() {
+                    layer.wl_surface().set_buffer_scale(self.scale);
+                }
+                layer.commit();
+                self.layer = Some(layer);
+                self.configured = false;
+            }
+            Some(layer) if focus && !self.focused => {
+                layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+                layer.commit();
+            }
+            Some(_) => {}
+        }
+        if focus {
+            self.focused = true;
+            self.hide_at = None;
+        }
+        self.after_show();
+    }
+
+    /// Delete the character before the caret (Backspace, the on-screen keyboard's BKSP); with nothing typed, drop what
+    /// is attached
+    fn backspace(&mut self) {
+        if self.input.is_empty() && self.attach.is_some() {
+            self.attach = None;
+            return;
+        }
+        let c = self.caret.min(self.input.len());
+        if c > 0 {
+            let prev = self.prev_boundary(c);
+            self.input.replace_range(prev..c, "");
+            self.caret = prev;
+        }
+    }
+
+    /// The on-screen keyboard's height (0 when hidden): five rows of keys
+    fn osk_h(&self) -> f64 {
+        if self.osk { 5.0 * (OSK_KEY + OSK_GAP) + 10.0 } else { 0.0 }
+    }
+
+    /// What a key types now: shift (one key) gives its shifted character, caps lock a letter's capital
+    fn osk_char(&self, k: &str) -> String {
+        let Some(c) = k.chars().next().filter(|_| k.chars().count() == 1) else { return k.to_string() };
+        if c.is_ascii_alphabetic() {
+            return if self.osk_shift ^ self.osk_caps { c.to_ascii_uppercase().to_string() } else { c.to_string() };
+        }
+        if self.osk_shift {
+            if let Some((_, up)) = SHIFTED.iter().find(|(d, _)| *d == c) {
+                return up.to_string();
+            }
+        }
+        c.to_string()
+    }
+
+    /// The on-screen keyboard, LCARS and traditional: a typewriter's rows (BKSP at the end of the numbers, TAB and CAPS
+    /// and the two SHIFTs where a keyboard has them, SEND as its Enter), square keys in the panel's colours, the actions
+    /// in the strong ones; TALK, SPACE, LINE and the caret on the bottom row. Each lights while pressed.
+    fn paint_osk(&self, cr: &Cr, x: f64, y: f64, w: f64) {
+        // (the label, what it does, its width in keys, its colour); a one-character label types itself
+        type K = (&'static str, Option<Hit>, f64, (f64, f64, f64));
+        let ch = |c: &'static str, col| -> K { (c, None, 1.0, col) };
+        let row0: Vec<K> = ["`", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "="].iter().map(|c| ch(c, DIM)).chain([("BKSP", Some(Hit::KeyBack), 2.0, RED)]).collect();
+        let row1: Vec<K> = [("TAB", Some(Hit::Key("\t".into())), 1.5, AMBER)].into_iter().chain(["q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "[", "]"].iter().map(|c| ch(c, LILAC))).chain([("\\", None, 1.5, LILAC)]).collect();
+        let row2: Vec<K> = [("CAPS", Some(Hit::KeyCaps), 1.75, if self.osk_caps { TEXT } else { AMBER })].into_iter().chain(["a", "s", "d", "f", "g", "h", "j", "k", "l", ";", "'"].iter().map(|c| ch(c, BLUE))).chain([("ENTER", Some(Hit::KeyEnter), 2.25, ORANGE)]).collect();
+        let shift = if self.osk_shift { TEXT } else { AMBER };
+        let row3: Vec<K> = [("SHIFT", Some(Hit::KeyShift), 2.25, shift)].into_iter().chain(["z", "x", "c", "v", "b", "n", "m", ",", ".", "/"].iter().map(|c| ch(c, ROSE))).chain([("SHIFT", Some(Hit::KeyShift), 2.75, shift)]).collect();
+        let talk_col = if self.talk.is_some() { TEXT } else if self.transcribing { AMBER } else { GREEN };
+        let mut row4: Vec<K> = vec![("HIDE", Some(Hit::Keys), 2.0, DIM)];
+        if !self.sttme.is_empty() {
+            row4.push((if self.talk.is_some() { "LISTENING" } else if self.transcribing { "HEARING" } else { "TALK" }, Some(Hit::Talk), 2.5, talk_col));
+        }
+        let space_w = 15.0 - row4.iter().map(|k| k.2).sum::<f64>() - 2.0;
+        row4.push(("SPACE", Some(Hit::Key(" ".into())), space_w, LILAC));
+        row4.push(("<", Some(Hit::KeyLeft), 1.0, AMBER));
+        row4.push((">", Some(Hit::KeyRight), 1.0, AMBER));
+        let unit = (w - 14.0 * OSK_GAP) / 15.0;
+        let mut ky = y + 6.0;
+        for row in [row0, row1, row2, row3, row4] {
+            let n = row.len() as f64;
+            let units: f64 = row.iter().map(|k| k.2).sum();
+            // the row's keys share the width exactly (the gaps between them included)
+            let scale = (w - (n - 1.0) * OSK_GAP) / (units * unit);
+            let mut kx = x;
+            for (label, hit, ku, col) in row {
+                let kw = ku * unit * scale;
+                // the keys that type are square; the controls are rounded
+                if hit.is_some() {
+                    rounded(cr, kx, ky, kw, OSK_KEY, 16.0);
+                } else {
+                    cr.rectangle(kx, ky, kw, OSK_KEY);
+                }
+                set(cr, col);
+                let _ = cr.fill();
+                self.flash_r(cr, kx, ky, kw, OSK_KEY, if hit.is_some() { [16.0; 4] } else { [0.0; 4] });
+                let typed = hit.is_none();
+                let shown = if typed { self.osk_char(label) } else { label.to_string() };
+                set(cr, BLACK);
+                if typed {
+                    font(cr, LCARS_FONT, 24.0, false);
+                    cr.move_to(kx + (kw - text_w(cr, &shown)) / 2.0, ky + OSK_KEY / 2.0 + 9.0);
+                } else {
+                    // an action's name sits at the key's lower right, as on the panel's other buttons
+                    font(cr, LCARS_FONT, 17.0, false);
+                    cr.move_to(kx + kw - 8.0 - text_w(cr, &shown), ky + OSK_KEY - 8.0);
+                }
+                let _ = show_m(cr, &shown);
+                self.hit(kx, ky, kw, OSK_KEY, hit.unwrap_or_else(|| Hit::Key(label.to_string())));
+                kx += kw + OSK_GAP;
+            }
+            ky += OSK_KEY + OSK_GAP;
+        }
+    }
+
+    /// The part of the panel at a design point (the topmost)
+    fn hit_at(&self, dx: f64, dy: f64) -> Option<(f64, f64, f64, f64, Hit)> {
+        self.hits.borrow().iter().rev().find(|(hx, hy, hw, hh, _)| dx >= *hx && dx <= hx + hw && dy >= *hy && dy <= hy + hh).cloned()
+    }
+
+    /// Light a button while it is held (LCARS: white with a glow while pressed, fading once let go)
+    fn light(&mut self, r: Option<(f64, f64, f64, f64)>) {
+        match r {
+            Some(r) => {
+                self.pressed = Some((r, std::time::Instant::now()));
+                self.held = true;
+            }
+            None => {
+                self.held = false;
+                if let Some((r, _)) = self.pressed {
+                    self.pressed = Some((r, std::time::Instant::now()));
+                }
+            }
+        }
+        self.needs_redraw = true;
+    }
+
+    /// TALK pressed: record the microphone (16 kHz mono) until it is let go, sttme's trace live above TALK, its cue
+    fn start_talk(&mut self, r: (f64, f64, f64, f64)) {
+        if self.talk.is_some() || self.transcribing {
+            return;
+        }
+        if !self.focused {
+            self.show(true);
+        }
+        // --raw: plain samples (to a pipe pw-record otherwise writes an AU stream, big-endian: read as little-endian
+        // 16-bit, any voice came out as white noise - tablet, 2026-12-06)
+        let mut child = match Command::new("pw-record").args(["--raw", "--rate", "16000", "--channels", "1", "--format", "s16", "-"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                self.status = format!("no microphone recorder (pw-record): {e}");
+                return;
+            }
+        };
+        let Some(mut out) = child.stdout.take() else { return };
+        beep(BEEP_LISTEN, "listen");
+        *self.trace.lock().unwrap() = Trace::default();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (trace, stop, tx, sttme) = (self.trace.clone(), cancel.clone(), self.tx.clone(), self.sttme.clone());
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut cond = Conditioner::new();
+            let (mut pcm, mut sum) = (Vec::<i16>::new(), 0.0f64);
+            let mut buf = [0u8; 640];
+            let mut frame = 0usize;
+            // 20 ms frames (320 samples): conditioned, kept, and a bar of the trace each
+            loop {
+                if out.read_exact(&mut buf).is_err() {
+                    break;
+                }
+                let mut sq = 0.0;
+                for c in buf.chunks_exact(2) {
+                    let v = cond.process(i16::from_le_bytes([c[0], c[1]]) as f64 / 32768.0);
+                    sq += v * v;
+                    pcm.push((v.clamp(-1.0, 1.0) * 32767.0) as i16);
+                }
+                sum += sq;
+                trace.lock().unwrap().step((sq / 320.0).sqrt() as f32);
+                frame += 1;
+                if frame % 2 == 0 {
+                    wake();
+                }
+            }
+            if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let rms = (sum / pcm.len().max(1) as f64).sqrt();
+            // white noise (a microphone input that is not working: tablet's gave ~8000 zero crossings a second at 0.58
+            // RMS, 2026-12-06): said, not sent - Whisper makes words up from it as from silence
+            let crossings = pcm.windows(2).filter(|w| (w[0] >= 0) != (w[1] >= 0)).count() as f64 / (pcm.len().max(1) as f64 / 16000.0);
+            let r = if rms > 0.2 && crossings > 5000.0 {
+                Err("the microphone gives only noise (its input is not working): nothing was sent".to_string())
+            } else if rms < TALK_RMS {
+                // silence: Whisper makes words up for it ("Thank you."), so a quiet recording is not sent
+                Ok(String::new())
+            } else {
+                let path = runtime_dir().join("agents-widget-talk.wav");
+                let r = fs::write(&path, wav16k(&pcm)).map_err(|e| format!("the recording: {e}")).and_then(|_| {
+                    Command::new(&sttme)
+                        .arg("transcribe")
+                        .arg(&path)
+                        // sttme logs to stdout: quiet, so only the words come back
+                        .env("RUST_LOG", "error")
+                        .stdin(Stdio::null())
+                        .output()
+                        .map_err(|e| format!("sttme: {e}"))
+                        .and_then(|o| {
+                            if o.status.success() {
+                                let out = String::from_utf8_lossy(&o.stdout).to_string();
+                                Ok(out.lines().map(str::trim).filter(|l| !l.is_empty() && !l.contains(" INFO ") && !l.contains(" WARN ") && !l.starts_with('\u{1b}')).last().unwrap_or("").to_string())
+                            } else {
+                                Err(format!("sttme: {}", String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("failed")))
+                            }
+                        })
+                });
+                let _ = fs::remove_file(&path);
+                r
+            };
+            let _ = tx.send(Msg::Heard(r));
+            wake();
+        });
+        self.talk = Some(Talk { child, cancel, at: std::time::Instant::now() });
+        self.status = "listening: speak, then let go".into();
+        self.light(Some(r));
+    }
+
+    /// TALK let go: the recording ends and sttme transcribes it into the line (held under half a second: dropped)
+    fn stop_talk(&mut self) {
+        let Some(mut t) = self.talk.take() else { return };
+        self.light(None);
+        if t.at.elapsed() < Duration::from_millis(500) {
+            t.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.status = "hold TALK while you speak".into();
+        } else {
+            self.transcribing = true;
+            self.status = "hearing it…".into();
+        }
+        // SIGINT: pw-record ends its stream; the reader takes it from there
+        unsafe { libc::kill(t.child.id() as i32, libc::SIGINT) };
+        std::thread::spawn(move || {
+            let _ = t.child.wait();
+        });
+    }
+
+    /// sttme's HUD (waveform.rs) above TALK while it listens or hears: an obsidian capsule with an amber edge that
+    /// brightens with the voice, the pulsing beacon, the divider tick, 34 scrolling bars
+    fn paint_trace(&self, cr: &Cr, cx: f64, bottom: f64) {
+        if self.talk.is_none() && !self.transcribing {
+            return;
+        }
+        let tr = self.trace.lock().unwrap().clone();
+        let (w, h) = (320.0, 62.0);
+        let (x, y) = (cx - w / 2.0, bottom - h - 10.0);
+        let voice = tr.level as f64;
+        let t = self.talk.as_ref().map(|t| t.at.elapsed().as_secs_f64()).unwrap_or(0.0);
+        let pulse = 0.5 + 0.5 * (t * std::f64::consts::TAU * 1.2).sin();
+        rounded(cr, x, y, w, h, h / 2.0);
+        cr.set_source_rgba(16.0 / 255.0, 20.0 / 255.0, 30.0 / 255.0, 0.94);
+        let _ = cr.fill_preserve();
+        cr.set_source_rgba(1.0, (158.0 + 42.0 * voice) / 255.0, (58.0 + 50.0 * voice) / 255.0, 0.72 + 0.28 * voice);
+        cr.set_line_width(1.6);
+        let _ = cr.stroke();
+        // the beacon: listening, it pulses; hearing, it holds amber
+        let (bx, by) = (x + 30.0, y + h / 2.0);
+        let halo = 13.5 + 4.5 * voice;
+        let g = cairo::RadialGradient::new(bx, by, 0.0, bx, by, halo);
+        g.add_color_stop_rgba(0.0, 1.0, 112.0 / 255.0, 48.0 / 255.0, 0.30 + 0.35 * pulse);
+        g.add_color_stop_rgba(1.0, 1.0, 112.0 / 255.0, 48.0 / 255.0, 0.0);
+        let _ = cr.set_source(&g);
+        cr.arc(bx, by, halo, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
+        let dot = if self.talk.is_some() { 5.5 + 0.9 * pulse + 1.8 * voice } else { 5.5 };
+        cr.set_source_rgb(1.0, (104.0 + 58.0 * if self.talk.is_some() { pulse } else { 1.0 }) / 255.0, 50.0 / 255.0);
+        cr.arc(bx, by, dot, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
+        // the divider
+        cr.set_source_rgba(1.0, 168.0 / 255.0, 74.0 / 255.0, 0.6);
+        rounded(cr, x + 52.0 - 1.3, by - 13.0, 2.6, 26.0, 1.3);
+        let _ = cr.fill();
+        // the bars: the oldest taper away at the divider; amber to white with the level
+        for (i, lv) in tr.bars.iter().enumerate() {
+            let taper = if i < 2 { 0.4 + 0.3 * i as f64 } else { 1.0 };
+            let hh = (2.1 + *lv as f64 * 24.0) * taper;
+            let bxx = x + 65.0 + i as f64 * 7.0;
+            let k = *lv as f64;
+            cr.set_source_rgb(1.0, (160.0 + 80.0 * k) / 255.0, (70.0 + 160.0 * k) / 255.0);
+            rounded(cr, bxx - 2.1, by - hh, 4.2, hh * 2.0, 2.1);
+            let _ = cr.fill();
+        }
+    }
+
+    /// A held key's action again (BKSP, the caret)
+    fn key_action(&mut self, hit: &Hit) {
+        self.osk_edit(|app| match hit {
+            Hit::KeyBack => app.backspace(),
+            Hit::KeyLeft => app.caret = app.prev_boundary(app.caret.min(app.input.len())),
+            Hit::KeyRight => app.caret = app.next_boundary(app.caret.min(app.input.len())),
+            _ => {}
+        });
+        self.needs_redraw = true;
+    }
+
+    /// The keys that repeat while held
+    fn repeats(hit: &Hit) -> bool {
+        matches!(hit, Hit::KeyBack | Hit::KeyLeft | Hit::KeyRight)
+    }
+
+    /// An on-screen keyboard edit, on the QA report's text while the QA pane is open (its own text and caret), else on
+    /// the line
+    fn osk_edit(&mut self, f: impl FnOnce(&mut App)) {
+        let on_qa = self.qa.as_ref().is_some_and(|q| q.marking.is_none()) && self.viewer.is_none() && !self.menu_open;
+        if !on_qa {
+            f(self);
+            return;
+        }
+        let (q, qc) = self.qa.as_mut().map(|q| (std::mem::take(&mut q.text), q.caret)).unwrap_or_default();
+        let typed = std::mem::replace(&mut self.input, q);
+        let typed_caret = std::mem::replace(&mut self.caret, qc);
+        let attach = self.attach.take();
+        f(self);
+        let q = std::mem::replace(&mut self.input, typed);
+        let qc = std::mem::replace(&mut self.caret, typed_caret);
+        self.attach = attach;
+        if let Some(qa) = &mut self.qa {
+            qa.text = q;
+            qa.caret = qc;
+        }
+    }
+
+    /// Fill the screen, or back to the panel's size: a window asks the compositor for fullscreen; an overlay anchors
+    /// to every edge (size 0: the output's) and back to its own size, unanchored
+    fn toggle_full(&mut self) {
+        self.full = !self.full;
+        if let Some(w) = &self.window {
+            if self.full {
+                w.set_fullscreen(None);
+            } else {
+                w.unset_fullscreen();
+            }
+            w.commit();
+        } else if let Some(l) = &self.layer {
+            if self.full {
+                l.set_size(0, 0);
+                l.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+            } else {
+                l.set_anchor(Anchor::empty());
+                l.set_size(self.logical().0, self.logical().1);
+            }
+            l.commit();
+        }
+        self.status = if self.full { "full screen: F11 or EXIT FULL to leave".into() } else { "back to its size".into() };
+        self.needs_redraw = true;
+    }
+
+    fn after_show(&mut self) {
+        VISIBLE.store(true, Ordering::Relaxed);
+        if self.tap.is_none() {
+            self.start_tap();
+        }
+        self.needs_redraw = true;
+    }
+
+    /// The live tap for the space shown: history.# in that vhost, its lines to that space's folder
+    fn start_tap(&mut self) {
+        let work = is_work();
+        self.tap = Command::new("python3")
+            .arg(bus_dir().join("bin/amqp_consume.py"))
+            .arg(tap_name())
+            .arg(std::process::id().to_string())
+            .args(["--bind", "history.#", "--tap"])
+            .env("RMQ_SPACE", space_name(work))
+            .env("RMQ_VHOST", space_vhost(work))
+            .env("RMQ_INBOX_DIR", inbox_dir(work))
+            .env("RMQ_BASE_INBOX", inbox_dir(false))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok();
+    }
+
+    /// Show the other space: everything the panel shows and does is that space's from now on.
+    fn set_space(&mut self, work: bool) {
+        if work == is_work() {
+            return;
+        }
+        WORK.store(work, Ordering::Relaxed);
+        SPACE_CHANGED.store(true, Ordering::Relaxed);
+        save_settings(self.theme, self.zoom, self.pinned);
+        std::mem::swap(&mut self.seen, &mut self.seen_other);
+        self.me = if work { self.me_work.clone() } else { self.me_personal.clone() };
+        self.hidden_unread = 0;
+        self.snap = Snapshot::default();
+        self.selected = 0;
+        self.traffic.clear();
+        self.qa = None;
+        self.viewer = None;
+        self.health.clear();
+        self.scroll = 0;
+        self.scroll_to.set(0.0);
+        self.scroll_px.set(0.0);
+        self.list_h.set(0.0);
+        self.card_h_cache.borrow_mut().clear();
+        self.reload_messages();
+        if let Some(mut t) = self.tap.take() {
+            let _ = t.kill();
+            let _ = t.wait();
+            for w in [false, true] {
+                let _ = fs::write(inbox_dir(w).join(format!("{}.jsonl", tap_name())), b"");
+            }
+            self.start_tap();
+        }
+        self.status = format!("{} space", space_name(work));
+        self.needs_redraw = true;
+    }
+
+    /// Hide the panel (the service) or close the widget (run on its own).
+    fn hide(&mut self) {
+        if !self.daemon {
+            self.exit = true;
+            return;
+        }
+        // the overlay closes in reverse of its opening (the content dims, the hull draws in), then goes
+        if matches!(self.anim, Some((false, _))) {
+            return; // closing already
+        }
+        if self.layer.is_some() && self.theme == Theme::Lcars {
+            self.hide_at = None;
+            self.anim = Some((false, std::time::Instant::now()));
+            self.focused = false;
+            if let Some(l) = &self.layer {
+                l.set_keyboard_interactivity(KeyboardInteractivity::None);
+                l.commit();
+            }
+            self.needs_redraw = true;
+            return;
+        }
+        self.gone();
+    }
+
+    /// The panel off the screen, at once.
+    fn gone(&mut self) {
+        MENU_OPEN.store(false, Ordering::Relaxed);
+        if let Some(v) = self.viewport.take() {
+            v.destroy();
+        }
+        if let Some(f) = self.frac_obj.take() {
+            f.destroy();
+        }
+        self.anim = None;
+        self.window = None;
+        self.layer = None;
+        self.configured = false;
+        self.focused = false;
+        self.hide_at = None;
+        self.menu_open = false;
+        // (what is typed stays: it is the conversation's draft)
+        VISIBLE.store(false, Ordering::Relaxed);
+        if let Some(mut t) = self.tap.take() {
+            let _ = t.kill();
+            let _ = t.wait();
+        }
+        for w in [false, true] {
+            let _ = fs::remove_file(inbox_dir(w).join(format!("{}.jsonl", tap_name())));
+        }
+    }
+
+    /// The key: open the panel with the keyboard, or close it when it is open with the keyboard.
+    fn toggle(&mut self) {
+        if self.window.is_some() || (self.layer.is_some() && self.focused && !matches!(self.anim, Some((false, _)))) {
+            self.hide();
+        } else {
+            self.show(true);
+        }
+    }
+
+    /// The panel's size on screen at its zoom.
+    fn logical(&self) -> (u32, u32) {
+        ((W as f64 * self.zoom).round() as u32, (H as f64 * self.zoom).round() as u32)
+    }
+
+    fn set_zoom(&mut self, z: f64) {
+        let z = (z * 20.0).round() / 20.0;
+        self.zoom = z.clamp(0.5, 3.0);
+        let (w, h) = self.logical();
+        if let Some(layer) = &self.layer {
+            layer.set_size(w, h);
+            layer.commit();
+        }
+        // (a pinned window keeps the size the window manager gave it; what is in it scales)
+        save_settings(self.theme, self.zoom, self.pinned);
+        self.status = format!("scale {}%", (self.zoom * 100.0).round());
+        self.needs_redraw = true;
+    }
+
+    /// A click at (x, y) on the panel (surface coordinates).
+    fn click(&mut self, x: f64, y: f64) {
+        let (dx, dy) = (x / self.zoom, y / self.zoom);
+        let found = self.hits.borrow().iter().rev().find(|(hx, hy, hw, hh, _)| dx >= *hx && dx <= hx + hw && dy >= *hy && dy <= hy + hh).cloned();
+        if let Some((hx, hy, hw, hh, _)) = &found {
+            self.pressed = Some(((*hx, *hy, *hw, *hh), std::time::Instant::now()));
+            self.held = true;
+        }
+        let hit = found.map(|h| h.4);
+        // a panel a message popped up takes the keyboard once it is clicked
+        if !self.focused {
+            self.show(true);
+        }
+        let menu_was = self.menu_open;
+        let was = self.interrupted();
+        self.menu_open = false;
+        // one sound per click: the refused Pin is the denied cue alone
+        if let Some(snd) = hit.as_ref().and_then(click_sound) {
+            if !(matches!(hit, Some(Hit::Pin)) && self.layer_shell.is_none()) && !matches!(hit, Some(Hit::SfxVol(_))) {
+                play(snd);
+            }
+        }
+        match hit {
+            Some(Hit::Target(i)) => self.select(i),
+            Some(Hit::OpenCard(title, body, file)) => self.open_viewer(title, body, file),
+            // SEND puts the on-screen keyboard away too (the message is gone; KEYS brings it back)
+            Some(Hit::Send) => {
+                self.send();
+                self.osk = false;
+                self.osk_shift = false;
+            }
+            Some(Hit::ViewFont(d)) => {
+                if let Some(v) = &mut self.viewer {
+                    v.size = (v.size + d).clamp(9.0, 40.0);
+                }
+            }
+            Some(Hit::ViewCopy) => self.copy_view(),
+            Some(Hit::ViewExternal) => {
+                if let Some(p) = self.viewer.as_ref().and_then(|v| v.path.clone()) {
+                    let _ = Command::new("xdg-open").arg(p).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+                }
+            }
+            Some(Hit::ViewClose) => self.close_viewer(),
+            Some(Hit::Qa) => {
+                // the picture is of what was on screen when QA was pressed: the menu too, when it was open
+                self.menu_open = menu_was;
+                self.open_qa();
+            }
+            Some(Hit::QaScreen) => self.qa_screenshot(),
+            Some(Hit::QaRemove(i)) => {
+                if let Some(q) = &mut self.qa {
+                    if i < q.files.len() {
+                        q.files.remove(i);
+                    }
+                }
+            }
+            Some(Hit::QaSubmit) => self.qa_submit(),
+            Some(Hit::QaCancel) => self.qa = None,
+            Some(Hit::QaBug(id)) => self.qa_read(id),
+            Some(Hit::QaMark(i)) => {
+                if let Some(q) = &mut self.qa {
+                    if q.files.get(i).is_some_and(|f| is_image(f)) {
+                        q.marking = Some((i, vec![], None));
+                    }
+                }
+            }
+            Some(Hit::MarkUndo) => {
+                if let Some((_, boxes, _)) = self.qa.as_mut().and_then(|q| q.marking.as_mut()) {
+                    boxes.pop();
+                }
+            }
+            Some(Hit::MarkCancel) => {
+                if let Some(q) = &mut self.qa {
+                    q.marking = None;
+                }
+            }
+            Some(Hit::MarkDone) => self.mark_done(),
+            Some(Hit::QaTarget(t)) => {
+                if let Some(q) = &mut self.qa {
+                    if q.target != t {
+                        q.target = t.clone();
+                        q.bugs = None;
+                        self.qa_fetch(t);
+                    }
+                }
+            }
+            Some(Hit::Full) => self.toggle_full(),
+            // the line item: back to the conversation
+            Some(Hit::ViewShown) => self.close_viewer(),
+            Some(Hit::Mirror(on)) => {
+                MIRROR.store(on, Ordering::Relaxed);
+                save_mirror(on);
+                self.menu_open = true;
+                self.status = if on { "the navigation on the right".into() } else { "the navigation on the left".into() };
+            }
+            Some(Hit::Sounds(on)) => {
+                SOUNDS_ON.store(on, Ordering::Relaxed);
+                save_sounds(on);
+                self.menu_open = true;
+                self.status = if on { "sounds on".into() } else { "sounds off".into() };
+                if on {
+                    play(Snd::Button);
+                }
+            }
+            Some(Hit::SfxVol(p)) => {
+                SFX_VOL.store(p, Ordering::Relaxed);
+                save_sfx_vol(p);
+                self.menu_open = true;
+                self.status = format!("sound effects volume {p}%");
+                play(Snd::Button);
+            }
+            Some(Hit::PageUp) => {
+                let page = (self.height as f64 / self.zoom * 0.6).max(120.0);
+                self.scroll_px_by(page, true);
+            }
+            Some(Hit::FontOpen) => {
+                self.font_open = !self.font_open;
+                self.menu_open = true;
+            }
+            Some(Hit::FontAll) => {
+                self.font_all = !self.font_all;
+                self.menu_open = true;
+            }
+            Some(Hit::SetFont(f)) => {
+                self.menu_open = true;
+                set_body(&f);
+                save_font(&f);
+                // the messages are measured again in the new face
+                self.card_h_cache.borrow_mut().clear();
+                self.status = if f.is_empty() { format!("reading font: the default ({BODY_FONT})") } else { format!("reading font: {f}") };
+            }
+            Some(Hit::Keys) => {
+                self.osk = !self.osk;
+                self.osk_shift = false;
+            }
+            Some(Hit::Key(k)) => {
+                let t = self.osk_char(&k);
+                self.osk_edit(|a| a.insert(&t));
+                self.osk_shift = false;
+            }
+            Some(Hit::KeyCaps) => self.osk_caps = !self.osk_caps,
+            Some(h @ (Hit::KeyLeft | Hit::KeyRight)) => self.key_action(&h),
+            Some(Hit::QaText) => {}
+            Some(Hit::Talk) => {}
+            Some(Hit::KeyShift) => self.osk_shift = !self.osk_shift,
+            Some(Hit::KeyBack) => self.key_action(&Hit::KeyBack),
+            // Enter is only Enter: a new line (sending is the SEND button beside the line)
+            Some(Hit::KeyEnter) => self.osk_edit(|a| a.insert("\n")),
+            Some(Hit::Pin) if self.layer_shell.is_none() => {
+                play(Snd::Denied);
+                self.status = "this desktop has no overlays: the panel is a window here".into();
+            }
+            Some(Hit::Pin) => {
+                self.gone();
+                self.pinned = !self.pinned;
+                save_settings(self.theme, self.zoom, self.pinned);
+                self.show(true);
+                self.status = if self.pinned { "pinned as a window".into() } else { "an overlay again".into() };
+            }
+            Some(Hit::Unattach) => self.attach = None,
+            Some(Hit::Update) => {
+                // the service is restarted by systemd (into the new binary); on its own, the widget runs itself anew
+                if self.daemon {
+                    // the new process opens the panel again at once (as it was: a window if pinned)
+                    let _ = fs::write(reopen_file(), b"1");
+                    let _ = Command::new("systemctl").args(["--user", "restart", "agents-widget.service"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+                } else if let Ok(exe) = std::env::current_exe() {
+                    let exe = PathBuf::from(exe.to_string_lossy().trim_end_matches(" (deleted)").to_string());
+                    let _ = Command::new(exe).spawn();
+                    self.exit = true;
+                }
+            }
+            Some(Hit::ToNewest) => self.to_newest(),
+            Some(Hit::Input) => {
+                let (dx, dy) = (x / self.zoom, y / self.zoom);
+                self.caret_at(self.fill_lx(dx), dy);
+            }
+            None => {}
+            Some(Hit::Menu) => {
+                self.menu_open = !menu_was;
+                if self.menu_open {
+                    self.viewer = None;
+                    self.qa = None;
+                }
+            }
+            Some(Hit::SetTheme(_) | Hit::SetZoom(_)) if self.theme == Theme::Lcars || matches!(hit, Some(Hit::SetTheme(Theme::Lcars))) => {
+                self.menu_open = menu_was;
+                if let Some(Hit::SetTheme(t)) = hit {
+                    self.theme = t;
+                    save_settings(self.theme, self.zoom, self.pinned);
+                } else if let Some(Hit::SetZoom(z)) = hit {
+                    self.set_zoom(z);
+                }
+            }
+            Some(Hit::Space(work)) => self.set_space(work),
+            Some(Hit::View(live)) => {
+                self.live = live;
+                self.scroll = 0;
+                self.scroll_to.set(0.0);
+                self.scroll_px.set(0.0);
+                self.list_h.set(0.0);
+            }
+            Some(Hit::SetTheme(t)) => {
+                self.theme = t;
+                save_settings(self.theme, self.zoom, self.pinned);
+            }
+            Some(Hit::SetZoom(z)) => self.set_zoom(z),
+            Some(Hit::Close) => self.hide(),
+        }
+        if self.interrupted() != was {
+            self.menu_t = Some(std::time::Instant::now());
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Something has the messages' place (the menu, the viewer, the QA pane).
+    fn interrupted(&self) -> bool {
+        self.menu_open || self.viewer.is_some() || self.qa.is_some()
+    }
+
+    /// QA: open the pane for the conversation's target, with a picture of the panel as it is now.
+    fn open_qa(&mut self) {
+        // to the agent being talked to; from "everyone", the first agent (a report goes to one agent)
+        let chat = self.chat();
+        let target = if chat != EVERYONE { chat } else { self.targets().into_iter().find(|t| t != EVERYONE).unwrap_or(chat) };
+        let mut files = vec![];
+        if let Some(p) = self.panel_picture() {
+            files.push(p);
+        }
+        self.viewer = None;
+        self.menu_open = false;
+        self.qa = Some(Qa { target: target.clone(), text: String::new(), files, bugs: None, busy: false, marking: None, caret: 0 });
+        self.qa_fetch(target);
+    }
+
+    /// QA: read the reports filed to a target (for the list under the report).
+    fn qa_fetch(&self, target: String) {
+        let tx = self.tx.clone();
+        let work = is_work();
+        std::thread::spawn(move || {
+            let out = bus_script("bugs.sh", work).args(["list", "--to", &target, "--status", "all", "--json"]).output();
+            let v = out.ok().and_then(|o| serde_json::from_slice::<Vec<serde_json::Value>>(&o.stdout).ok()).unwrap_or_default();
+            let _ = tx.send(Msg::Bugs(target, v));
+        });
+    }
+
+    /// The panel drawn off screen as it is now, saved as a PNG (for a bug report).
+    fn panel_picture(&self) -> Option<PathBuf> {
+        let k = self.scale.max(1);
+        let (w, h) = (self.width as i32 * k, self.height as i32 * k);
+        let surf = ImageSurface::create(Format::ARgb32, w, h).ok()?;
+        {
+            let cr = Cr::new(&surf).ok()?;
+            let z = k as f64 * self.zoom;
+            cr.scale(z, z);
+            self.paint(&cr, self.width as f64 / self.zoom, self.height as f64 / self.zoom);
+        }
+        let dir = home().join(".cache/agent-inbox/outbox");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join(format!("panel-{}.png", now_secs()));
+        let mut f = fs::File::create(&path).ok()?;
+        surf.write_to_png(&mut f).ok()?;
+        Some(path)
+    }
+
+    /// QA: a screenshot of the screen (niri), without the panel when it is an overlay, shrunk to a JPEG.
+    fn qa_screenshot(&mut self) {
+        let Some(q) = &mut self.qa else { return };
+        q.busy = true;
+        let overlay = self.window.is_none();
+        if overlay {
+            // the overlay steps aside for the picture, and comes back with the pane as it was
+            self.gone();
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            if overlay {
+                std::thread::sleep(Duration::from_millis(350));
+            }
+            let dir = home().join(".cache/agent-inbox/outbox");
+            let _ = fs::create_dir_all(&dir);
+            let png = dir.join(format!("screen-{}.png", now_secs()));
+            let _ = fs::remove_file(&png);
+            let ok = Command::new("niri").args(["msg", "action", "screenshot-screen", "--show-pointer", "false", "--path"]).arg(&png).status().is_ok_and(|s| s.success());
+            let mut out = None;
+            if ok {
+                // niri writes it a moment later
+                for _ in 0..60 {
+                    if fs::metadata(&png).is_ok_and(|m| m.len() > 0) {
+                        std::thread::sleep(Duration::from_millis(150));
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if let Ok(img) = image::open(&png) {
+                    let small = img.thumbnail(1920, 1920).to_rgb8();
+                    let jpg = png.with_extension("jpg");
+                    if let Ok(f) = fs::File::create(&jpg) {
+                        let mut w = std::io::BufWriter::new(f);
+                        if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, 85).encode_image(&small).is_ok() {
+                            out = Some(jpg);
+                        }
+                    }
+                }
+                let _ = fs::remove_file(&png);
+            }
+            let _ = tx.send(Msg::QaShot(out));
+        });
+    }
+
+    /// QA: file the report (bugs.sh file), its text and files.
+    fn qa_submit(&mut self) {
+        let Some(q) = &mut self.qa else { return };
+        if q.text.trim().is_empty() || q.busy {
+            self.status = "describe the bug first".into();
+            return;
+        }
+        q.busy = true;
+        let (target, text, files) = (q.target.clone(), q.text.clone(), q.files.clone());
+        let from = if self.me.is_empty() { format!("user.{}", host_label()) } else { self.me.clone() };
+        let tx = self.tx.clone();
+        let work = is_work();
+        std::thread::spawn(move || {
+            let out = bus_script("bugs.sh", work).arg("file").arg(&target).arg(&text).args(&files).arg("--from").arg(&from).output();
+            let r = match out {
+                Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()),
+                Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(Msg::Filed(r));
+        });
+    }
+
+    /// The point (design coordinates) as a pixel of the picture being marked, if it is on it.
+    fn mark_point(&self, dx: f64, dy: f64) -> Option<(f64, f64)> {
+        let (ox, oy, k, iw, ih) = self.mark_xf.get();
+        if k <= 0.0 {
+            return None;
+        }
+        let (px, py) = ((dx - ox) / k, (dy - oy) / k);
+        (px >= -2.0 && py >= -2.0 && px <= iw + 2.0 && py <= ih + 2.0).then(|| (px.clamp(0.0, iw), py.clamp(0.0, ih)))
+    }
+
+    /// QA: draw the boxes into the picture (red, with a light fill), save the marked copy, and attach it instead.
+    fn mark_done(&mut self) {
+        let Some(q) = &mut self.qa else { return };
+        let Some((i, boxes, _)) = q.marking.take() else { return };
+        if boxes.is_empty() {
+            return;
+        }
+        let Some(src) = q.files.get(i).cloned() else { return };
+        let Some(img) = self.image_max(&src, 4096) else { return };
+        let (w, h) = (img.width(), img.height());
+        let Ok(mut out) = ImageSurface::create(Format::ARgb32, w, h) else { return };
+        if let Ok(cr) = Cr::new(&out) {
+            let _ = cr.set_source_surface(&img, 0.0, 0.0);
+            let _ = cr.paint();
+            let lw = (w.max(h) as f64 / 400.0).max(3.0);
+            for b in &boxes {
+                let (x0, y0, x1, y1) = (b[0].min(b[2]), b[1].min(b[3]), b[0].max(b[2]), b[1].max(b[3]));
+                cr.rectangle(x0, y0, x1 - x0, y1 - y0);
+                cr.set_source_rgba(1.0, 0.15, 0.1, 0.12);
+                let _ = cr.fill_preserve();
+                cr.set_source_rgb(1.0, 0.15, 0.1);
+                cr.set_line_width(lw);
+                let _ = cr.stroke();
+            }
+        }
+        out.flush();
+        // as a JPEG (a screenshot as PNG is several MB)
+        let stride = out.stride() as usize;
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        if let Ok(data) = out.data() {
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let o = y * stride + x * 4;
+                    rgb.extend_from_slice(&[data[o + 2], data[o + 1], data[o]]);
+                }
+            }
+        }
+        let stem = src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "picture".into());
+        let dir = home().join(".cache/agent-inbox/outbox");
+        let path = dir.join(format!("{}-marked-{}.jpg", stem.trim_end_matches("-marked"), now_secs()));
+        let saved = image::RgbImage::from_raw(w as u32, h as u32, rgb).is_some_and(|im| {
+            fs::File::create(&path).ok().is_some_and(|f| {
+                let mut wr = std::io::BufWriter::new(f);
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut wr, 88).encode_image(&im).is_ok()
+            })
+        });
+        if let Some(q) = &mut self.qa {
+            if saved {
+                q.files[i] = path;
+                self.status = format!("{} region(s) marked", boxes.len());
+            } else {
+                self.status = "the marked picture could not be saved".into();
+            }
+        }
+    }
+
+    /// QA: read a filed report in the viewer.
+    fn qa_read(&mut self, id: String) {
+        let tx = self.tx.clone();
+        let work = is_work();
+        std::thread::spawn(move || {
+            let text = bus_script("bugs.sh", work).args(["show", &id]).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+            let pic = text.lines().filter_map(|l| l.strip_prefix("file: ")).map(PathBuf::from).find(|p| is_image(p));
+            let _ = tx.send(Msg::BugText(id, text, pic));
+        });
+    }
+
+    /// Type at the caret.
+    fn insert(&mut self, t: &str) {
+        let c = self.caret.min(self.input.len());
+        let c = if self.input.is_char_boundary(c) { c } else { self.input.len() };
+        self.input.insert_str(c, t);
+        self.caret = c + t.len();
+    }
+
+    fn prev_boundary(&self, i: usize) -> usize {
+        self.input[..i.min(self.input.len())].char_indices().last().map(|(k, _)| k).unwrap_or(0)
+    }
+
+    fn next_boundary(&self, i: usize) -> usize {
+        let i = i.min(self.input.len());
+        self.input[i..].chars().next().map(|c| i + c.len_utf8()).unwrap_or(i)
+    }
+
+    /// The start of the word before the caret (skipping spaces first).
+    fn word_left(&self) -> usize {
+        let b = &self.input[..self.caret.min(self.input.len())];
+        let t = b.trim_end_matches(|c: char| c.is_whitespace());
+        t.rfind(|c: char| c.is_whitespace()).map(|k| k + t[k..].chars().next().map(|c| c.len_utf8()).unwrap_or(1)).unwrap_or(0)
+    }
+
+    /// The end of the word after the caret.
+    fn word_right(&self) -> usize {
+        let c = self.caret.min(self.input.len());
+        let a = &self.input[c..];
+        let skip = a.len() - a.trim_start_matches(|ch: char| ch.is_whitespace()).len();
+        let rest = &a[skip..];
+        c + skip + rest.find(|ch: char| ch.is_whitespace()).unwrap_or(rest.len())
+    }
+
+    /// The row the caret is on (in the rows as last drawn).
+    fn caret_row(&self) -> Option<usize> {
+        let rows = self.input_rows.borrow();
+        let c = self.caret;
+        rows.iter().position(|(_, _, b)| b.first().is_some_and(|f| f.0 <= c) && b.last().is_some_and(|l| c <= l.0)).or(if rows.is_empty() { None } else { Some(rows.len() - 1) })
+    }
+
+    /// Home / End: the start or end of the caret's row.
+    fn row_edge(&self, end: bool) -> usize {
+        let rows = self.input_rows.borrow();
+        match self.caret_row().and_then(|r| rows.get(r)) {
+            Some((_, _, b)) => if end { b.last().map(|v| v.0) } else { b.first().map(|v| v.0) }.unwrap_or(self.caret),
+            None => if end { self.input.len() } else { 0 },
+        }
+    }
+
+    /// Up / Down: the nearest place one row away (at the same x).
+    fn row_move(&self, d: i64) -> usize {
+        let rows = self.input_rows.borrow();
+        let Some(r) = self.caret_row() else { return self.caret };
+        let x = rows[r].2.iter().min_by(|a, b| (a.0 as i64 - self.caret as i64).abs().cmp(&(b.0 as i64 - self.caret as i64).abs())).map(|v| v.1).unwrap_or(0.0);
+        let t = r as i64 + d;
+        if t < 0 {
+            return 0;
+        }
+        match rows.get(t as usize) {
+            Some((_, _, b)) => b.iter().min_by(|a, c| (a.1 - x).abs().total_cmp(&(c.1 - x).abs())).map(|v| v.0).unwrap_or(self.caret),
+            None => self.input.len(),
+        }
+    }
+
+    /// A click in the box: the caret to the nearest character boundary.
+    fn caret_at(&mut self, dx: f64, dy: f64) {
+        let rows = self.input_rows.borrow();
+        let Some((_, _, b)) = rows.iter().find(|(y0, y1, _)| dy >= *y0 && dy < *y1).or_else(|| if dy < rows.first().map(|r| r.0).unwrap_or(0.0) { rows.first() } else { rows.last() }) else { return };
+        if let Some(best) = b.iter().min_by(|a, c| (a.1 - dx).abs().total_cmp(&(c.1 - dx).abs())) {
+            let c = best.0;
+            drop(rows);
+            self.caret = c;
+        }
+    }
+
+    /// Show conversation i: the draft typed in the one left is kept, the one for i comes back.
+    fn select(&mut self, i: usize) {
+        if i == self.selected {
+            return;
+        }
+        // the rail's buttons move to their new places from where they are
+        *self.rail_from.borrow_mut() = self.rail_pos.borrow().clone();
+        self.rail_t.set(Some(std::time::Instant::now()));
+        let old = self.chat();
+        let typed = std::mem::take(&mut self.input);
+        if !typed.is_empty() {
+            self.drafts.insert(old, typed);
+        } else {
+            self.drafts.remove(&old);
+        }
+        self.selected = i;
+        self.input = self.drafts.remove(&self.chat()).unwrap_or_default();
+        self.caret = self.input.len();
+        self.scroll = 0;
+        self.scroll_to.set(0.0);
+        self.scroll_px.set(0.0);
+        self.list_h.set(0.0);
+        self.needs_redraw = true;
+    }
+
+    /// Open a message (or its file) in the viewer.
+    fn open_viewer(&mut self, title: String, body: String, file: Option<PathBuf>) {
+        let image = file.clone().filter(|f| is_image(f));
+        let text = if image.is_some() {
+            None
+        } else if let Some(f) = &file {
+            // a text file (markdown, code, a log): shown as markdown; up to 2 MB
+            fs::metadata(f).ok().filter(|m| m.len() < 2_000_000).and_then(|_| fs::read(f).ok()).and_then(|b| String::from_utf8(b).ok()).or(Some(body))
+        } else {
+            Some(body)
+        };
+        let name = file.as_ref().and_then(|f| f.file_name()).map(|n| n.to_string_lossy().to_string());
+        let title = match name {
+            Some(n) => format!("{title}  ·  {}", n.splitn(3, '-').last().unwrap_or(&n)),
+            None => title,
+        };
+        self.menu_open = false;
+        self.viewer = Some(Viewer { title, text, image, path: file, size: 15.0, scroll: 0.0, sel: None, dragging: false });
+        self.needs_redraw = true;
+    }
+
+    fn close_viewer(&mut self) {
+        if self.viewer.take().is_some() {
+            self.needs_redraw = true;
+        }
+    }
+
+    /// Copy to the clipboard: the selected lines, or the whole text.
+    fn copy_view(&mut self) {
+        let Some(v) = &self.viewer else { return };
+        let text = match v.sel {
+            Some((a, b)) => {
+                let (a, b) = (a.min(b), a.max(b));
+                self.view_lines.borrow().iter().skip(a).take(b - a + 1).map(|l| l.2.clone()).collect::<Vec<_>>().join("\n")
+            }
+            None => v.text.clone().unwrap_or_else(|| v.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()),
+        };
+        if let Ok(mut c) = Command::new("wl-copy").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+            use std::io::Write;
+            if let Some(mut i) = c.stdin.take() {
+                let _ = i.write_all(text.as_bytes());
+            }
+            let _ = c.wait();
+            self.status = format!("copied {} characters", text.chars().count());
+        }
+    }
+
+    /// The viewer line under a point (design coordinates).
+    fn view_line_at(&self, y: f64) -> Option<usize> {
+        let lines = self.view_lines.borrow();
+        if lines.is_empty() {
+            return None;
+        }
+        Some(lines.iter().position(|l| y < l.1).unwrap_or(lines.len() - 1))
+    }
+
+    fn in_view_body(&self, x: f64, y: f64) -> bool {
+        let (bx, by, bw, bh) = self.view_body.get();
+        self.viewer.as_ref().is_some_and(|v| v.text.is_some()) && x >= bx && x <= bx + bw && y >= by && y <= by + bh
+    }
+
+    fn view_scroll(&mut self, dy: f64) {
+        let max = self.view_max.get();
+        if let Some(v) = &mut self.viewer {
+            v.scroll = (v.scroll + dy).clamp(0.0, max.max(0.0));
+            self.needs_redraw = true;
+        }
+    }
+
+    /// Scroll the messages: up (older) by positive steps, down (newer) by negative.
+    /// Back to the newest message (eased).
+    fn to_newest(&mut self) {
+        self.scroll = 0;
+        self.scroll_to.set(0.0);
+        self.needs_redraw = true;
+    }
+
+    /// LCARS: scroll the list by px (up, to older, positive); `glide` eases there, else it follows at once (touchpad).
+    fn scroll_px_by(&mut self, d: f64, glide: bool) {
+        let max = self.scroll_max.get();
+        let to = (self.scroll_to.get() + d).clamp(0.0, max);
+        self.scroll_to.set(to);
+        if !glide {
+            self.scroll_px.set(to);
+        }
+        self.needs_redraw = true;
+    }
+
+    /// The height a card takes (laid out once, then remembered).
+    fn card_height(&self, cr: &Cr, c: &Card, mw: f64, st: &md::Style) -> f64 {
+        use std::hash::{Hash, Hasher};
+        let mut hs = std::collections::hash_map::DefaultHasher::new();
+        (&c.title, &c.body, &c.file, &c.image, c.mine, (mw * 10.0) as i64, (st.size * 10.0) as i64).hash(&mut hs);
+        let key = hs.finish();
+        if let Some(h) = self.card_h_cache.borrow().get(&key) {
+            return *h;
+        }
+        let cw = if c.mine { mw - 90.0 } else { mw };
+        let mut lines = if c.body.is_empty() { vec![] } else { md::layout(cr, &c.body, cw - 32.0, st) };
+        let cut = lines.len() > 10;
+        lines.truncate(10);
+        let text_h = md::height(&lines) + if cut { 20.0 } else { 0.0 };
+        let img_h = c.image.as_ref().map(|p| self.image_h(p, cw - 30.0, 220.0)).unwrap_or(0.0);
+        let other_file = c.file.is_some() && c.image.is_none();
+        let h = 24.0 + 8.0 + text_h + if img_h > 0.0 { img_h + 10.0 } else { 0.0 } + if other_file { 22.0 } else { 0.0 } + 6.0;
+        self.card_h_cache.borrow_mut().insert(key, h);
+        h
+    }
+
+    fn scroll_by(&mut self, steps: i64) {
+        if self.theme == Theme::Lcars {
+            return self.scroll_px_by(steps as f64 * 120.0, true);
+        }
+        let n = self.cards().len();
+        let s = self.scroll as i64 + steps;
+        let max = if steps > 0 && self.hidden_older.get() == 0 { self.scroll as i64 } else { n.saturating_sub(1) as i64 };
+        self.scroll = s.clamp(0, max.max(0)) as usize;
+        self.needs_redraw = true;
+    }
+
+    /// A clickable part, as drawn.
+    fn hit(&self, x: f64, y: f64, w: f64, h: f64, what: Hit) {
+        if self.no_hits.get() {
+            return;
+        }
+        // cut to the scrolled area being painted (nothing of it outside: no target)
+        let (x, y, w, h) = match self.hit_clip.get() {
+            Some((cx, cy, cw, ch)) => {
+                let (x0, y0, x1, y1) = (x.max(cx), y.max(cy), (x + w).min(cx + cw), (y + h).min(cy + ch));
+                if x1 <= x0 || y1 <= y0 {
+                    return;
+                }
+                (x0, y0, x1 - x0, y1 - y0)
+            }
+            None => (x, y, w, h),
+        };
+        // where it is on screen (the painting may be mirrored, or shifted under a mirror): clicks are on the screen
+        let (a, b) = XMAP.with(|m| m.get());
+        let sx = if a < 0.0 { b - (x + w) } else { x + b };
+        self.hits.borrow_mut().push((sx, y, w, h, what));
+    }
+
+    /// The battery as the system says it ("BATTERY 87% · CHARGING"), read at most every 30 s; None without one
+    fn battery(&self) -> Option<String> {
+        let (at, last) = self.battery_cache.borrow().clone();
+        if at.is_some_and(|t: std::time::Instant| t.elapsed() < Duration::from_secs(30)) {
+            return last;
+        }
+        let read = || -> Option<String> {
+            let dir = fs::read_dir("/sys/class/power_supply").ok()?.flatten().map(|e| e.path()).find(|p| fs::read_to_string(p.join("type")).is_ok_and(|t| t.trim() == "Battery"))?;
+            let cap = fs::read_to_string(dir.join("capacity")).ok()?.trim().to_string();
+            let status = fs::read_to_string(dir.join("status")).unwrap_or_default().trim().to_uppercase();
+            Some(if status.is_empty() || status == "UNKNOWN" { format!("BATTERY {cap}%") } else { format!("BATTERY {cap}%  ·  {status}") })
+        };
+        let v = read();
+        *self.battery_cache.borrow_mut() = (Some(std::time::Instant::now()), v.clone());
+        v
+    }
+
+    /// A click's x in the Fill's own layout (it is shifted when the navigation is on the right)
+    fn fill_lx(&self, dx: f64) -> f64 {
+        if mirrored() && self.theme == Theme::Lcars {
+            dx + self.fill_x.get()
+        } else {
+            dx
+        }
+    }
+
+    /// The rail's drag edge on screen, in panel units (the gap beside the rail: west of it when mirrored)
+    fn rail_edge(&self) -> f64 {
+        let w = self.width as f64 / self.zoom;
+        if mirrored() && self.theme == Theme::Lcars { w - self.rail_w - 4.0 } else { self.rail_w + 4.0 }
+    }
+
+    /// The rail's width for a drag to screen x `dx`
+    fn rail_to(&self, dx: f64) -> f64 {
+        let w = self.width as f64 / self.zoom;
+        let r = if mirrored() && self.theme == Theme::Lcars { w - dx } else { dx };
+        r.clamp(120.0, (w * 0.45).max(130.0))
+    }
+
+    fn paint(&self, cr: &Cr, w: f64, h: f64) {
+        self.hits.borrow_mut().clear();
+        self.hit_clip.set(None);
+        match self.theme {
+            Theme::Lcars => self.paint_lcars(cr, w, h),
+            Theme::Dark => self.paint_dark(cr, w, h),
+        }
+        if self.menu_open && self.theme == Theme::Dark {
+            self.paint_menu(cr, w);
+        }
+        if self.qa.is_some() && self.viewer.is_none() && self.theme == Theme::Dark {
+            let (vx, vy, vw, vh) = (330.0, 56.0, w - 340.0, h - 56.0 - 96.0);
+            rounded(cr, vx, vy, vw, vh, 10.0);
+            cr.set_source_rgba(0.06, 0.07, 0.09, 0.99);
+            let _ = cr.fill();
+            self.paint_qa(cr, vx, vy, vw, vh, 1.0);
+        }
+        if self.viewer.is_some() && self.theme == Theme::Dark {
+            // over the messages' column
+            let (vx, vy, vw, vh) = (330.0, 56.0, w - 340.0, h - 56.0 - 96.0);
+            rounded(cr, vx, vy, vw, vh, 10.0);
+            cr.set_source_rgba(0.06, 0.07, 0.09, 0.99);
+            let _ = cr.fill();
+            self.paint_viewer(cr, vx, vy, vw, vh, 1.0);
+        }
+    }
+
+    // ---- LCARS ----------------------------------------------------------------------------------------------------
+
+    /// LCARS: one Hull, N + W + S around the Fill and opening east (a C), with the
+    /// matching concave corners where the Fill meets it and semicircular caps on its free arms. The targets are edge
+    /// actions on the west rail (square, a gutter apart, flashing white only while pressed); the selected one lends
+    /// its colour to the Hull. The two views are square Hull buttons in the north arm, whose remaining run takes the
+    /// active view's colour and ends in a cap. Opening: the geometry first, then the content brightens; closing in
+    /// reverse.
+    /// The panel's still parts: the field, the Fill (its glow) and the Hull with its caps (paint_lcars lays them down
+    /// from a cache)
+    #[allow(clippy::too_many_arguments)]
+    fn paint_hull(&self, cr: &Cr, w: f64, h: f64, arm_end: f64, geo: (f64, f64, f64, f64, f64, f64), chrome: (f64, f64, f64)) {
+        let (sw, nh, sh, ro, ri, cap_w) = geo;
+        cr.set_operator(cairo::Operator::Source);
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.0);
+        let _ = cr.paint();
+        cr.set_operator(cairo::Operator::Over);
+
+        // the field behind everything: the dark between segments, and behind the caps
+        let _ = cr.save();
+        cr.rectangle(0.0, 0.0, arm_end, h);
+        cr.clip();
+        rounded(cr, 0.0, 0.0, w, h, ro);
+        set(cr, BLACK);
+        let _ = cr.fill();
+
+        // the Fill: the content's field, its two west corners concave against the Hull
+        let (fx, fy, fw, fh) = (sw, nh, w - sw, h - nh - sh);
+        set(cr, SURFACE);
+        cr.rectangle(fx, fy, fw, fh);
+        let _ = cr.fill();
+        // (no glow over it: the field is black, as LCARS has it - "a shade of black", 2026-12-06)
+
+        // the Hull: one path, N + W + S, the outer corners convex (ro), the inner concave (ri)
+        let n_end = arm_end - cap_w - GUT;
+        let s_end = arm_end - cap_w - GUT;
+        hull_c(cr, w.min(n_end), h, sw, nh, sh, ro, ri, s_end);
+        set(cr, chrome);
+        let _ = cr.fill();
+        // the caps: the free tips of the arms, semicircles facing the opening (east)
+        pill_right(cr, arm_end - cap_w, 0.0, cap_w, nh);
+        set(cr, chrome);
+        let _ = cr.fill();
+        pill_right(cr, arm_end - cap_w, h - sh, cap_w, sh);
+        set(cr, chrome);
+        let _ = cr.fill();
+        let _ = cr.restore();
+
+    }
+
+    fn paint_lcars(&self, cr: &Cr, w: f64, h: f64) {
+        prof("start");
+        let face = LCARS_FONT;
+        let chrome = self.chrome_now();
+        let (sw, nh, sh, ro, ri) = (self.rail_w.min(w * 0.5).max(110.0), 46.0, 34.0, 52.0, 30.0);
+        self.fill_x.set(sw);
+        // the navigation on the right: the geometry mirrored (the text in it upright); the Fill unmirrored below
+        let mirror = mirrored();
+        let _ = cr.save();
+        if mirror {
+            cr.translate(w, 0.0);
+            cr.scale(-1.0, 1.0);
+            xmap(-1.0, w);
+        } else {
+            xmap(1.0, 0.0);
+        }
+        let cap_w = 34.0;
+
+        // the motion: g, how far the geometry has come (0..1); b, the content's brightness (never zero opacity)
+        let (g, b) = match self.anim {
+            Some((true, t)) => {
+                let d = t.elapsed().as_secs_f64();
+                let g = ease_out((d / 0.40).min(1.0));
+                let r = ((d - 0.12) / (OPEN_S - 0.12)).clamp(0.0, 1.0);
+                let b = if r < 0.55 { 0.58 + (1.12 - 0.58) * ease_out(r / 0.55) } else { 1.12 - 0.12 * ease_out((r - 0.55) / 0.45) };
+                (g, b)
+            }
+            Some((false, t)) => {
+                let d = (t.elapsed().as_secs_f64() / CLOSE_S).min(1.0);
+                // the content leaves before the geometry
+                (1.0 - ease_in(((d - 0.35) / 0.65).clamp(0.0, 1.0)), 1.0 - 0.42 * (d / 0.35).min(1.0))
+            }
+            None => (1.0, 1.0),
+        };
+        let arm_end = sw + ri + (w - sw - ri) * g; // where the north and south arms (with their caps) end now
+
+        let (fx, fy, fw, fh) = (sw, nh, w - sw, h - nh - sh);
+        let n_end = arm_end - cap_w - GUT;
+        let s_end = arm_end - cap_w - GUT;
+        // the field, the Fill and its glow, the Hull: the same every frame until the size, the rail, the colour or the
+        // opening move - painted once into a picture and laid down after (on a slow machine they were 158 of a frame's
+        // 186 ms: a full-screen radial gradient and three full-screen fills)
+        // (the scale: mirrored, the matrix's xx is negative)
+        let dz = cr.matrix().xx().abs();
+        let key = [w, h, arm_end, sw, chrome.0, chrome.1, chrome.2, dz, if mirror { 1.0 } else { 0.0 }, if is_work() { 1.0 } else { 0.0 }].map(|v| (v * 1000.0).round() as i64);
+        let fresh = self.hull_cache.borrow().as_ref().is_none_or(|(k, _)| *k != key);
+        if fresh {
+            let (pw, ph) = ((w * dz).ceil() as i32, (h * dz).ceil() as i32);
+            if let Ok(surf) = ImageSurface::create(Format::ARgb32, pw.max(1), ph.max(1)) {
+                if let Ok(c) = Cr::new(&surf) {
+                    c.scale(dz, dz);
+                    if mirror {
+                        c.translate(w, 0.0);
+                        c.scale(-1.0, 1.0);
+                    }
+                    self.paint_hull(&c, w, h, arm_end, (sw, nh, sh, ro, ri, cap_w), chrome);
+                }
+                surf.flush();
+                *self.hull_cache.borrow_mut() = Some((key, surf));
+            }
+        }
+        if let Some((_, surf)) = self.hull_cache.borrow().as_ref() {
+            let _ = cr.save();
+            cr.identity_matrix();
+            cr.set_operator(cairo::Operator::Source);
+            let _ = cr.set_source_surface(surf, 0.0, 0.0);
+            let _ = cr.paint();
+            let _ = cr.restore();
+            cr.set_operator(cairo::Operator::Over);
+        }
+
+        prof("hull");
+        // ---- the north arm: the title (structure), the view selectors, the actions ----
+        font(cr, face, 34.0, false);
+        set(cr, BLACK);
+        let title = "AGENT BUS";
+        let tx = sw + ri + 4.0;
+        cr.move_to(tx, nh - 7.0);
+        let _ = show_m(cr, title);
+        let mut x = tx + text_w(cr, title) + 18.0;
+        // the views: square Hull buttons, each coloured by the surface it activates; the run after them takes the
+        // active one's colour
+        // both views stay east of the title, in their places (LIVE moved west of it when on: "make right", 2026-12-06);
+        // the run after them takes the active one's colour
+        let views: Vec<(&str, bool, (f64, f64, f64))> = vec![("TO ME", false, LILAC), ("LIVE", true, GREEN)];
+        font(cr, face, 17.0, false);
+        for (label, live, color) in views {
+            let bw = text_w(cr, label) + 34.0;
+            if x + bw + GUT > n_end {
+                break;
+            }
+            self.segment(cr, x, 0.0, bw, nh, color, label, 17.0, Hit::View(live));
+            x += bw + GUT;
+        }
+        // the actions, at the east end of the north arm, before its cap
+        let mut actions: Vec<(&str, Hit)> = vec![("QA", Hit::Qa), (if self.full { "EXIT FULL" } else { "FULL" }, Hit::Full)];
+        if self.layer_shell.is_some() {
+            actions.push((if self.pinned { "UNPIN" } else { "PIN" }, Hit::Pin));
+        }
+        actions.push(("MENU", Hit::Menu));
+        if self.update_ready {
+            actions.insert(0, ("UPDATE", Hit::Update));
+        }
+        let mut ax = n_end;
+        let mut placed = vec![];
+        for (label, hit) in actions.iter().rev() {
+            let bw = text_w(cr, label) + 40.0;
+            ax -= bw;
+            placed.push((ax, bw, *label, hit.clone()));
+            ax -= GUT;
+        }
+        // the spaces: the one shown is lit in its colour, the other dim (blinking its colour with a count when
+        // messages came in it); drawn once the actions are placed, to fit what is left (smaller when it is tight)
+        let blink = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) / 500) % 2 == 0;
+        let labels: Vec<(bool, String)> = [false, true]
+            .iter()
+            .map(|&work| {
+                let l = if work { "WORK" } else { "PERSONAL" };
+                (work, if is_work() != work && self.hidden_unread > 0 { format!("{l} {}", self.hidden_unread) } else { l.to_string() })
+            })
+            .collect();
+        let room = ax - x - GUT * 2.0;
+        let (size, pad) = [(17.0, 26.0), (15.0, 18.0), (13.0, 12.0)]
+            .into_iter()
+            .find(|&(sz, pd)| {
+                font(cr, face, sz, false);
+                labels.iter().map(|(_, l)| text_w(cr, l) + pd + GUT).sum::<f64>() <= room
+            })
+            .unwrap_or((13.0, 12.0));
+        font(cr, face, size, false);
+        for (work, label) in &labels {
+            let bw = text_w(cr, label) + pad;
+            if x + bw + GUT > ax {
+                break;
+            }
+            let lit = is_work() == *work || (self.hidden_unread > 0 && blink);
+            let color = if lit { space_color(*work) } else { IDLE_C };
+            // (WORK mode: the shown button and the blinking one are filled red, the rest outlined)
+            self.segment(cr, x, 0.0, bw, nh, color, label, size, Hit::Space(*work));
+            x += bw + GUT;
+        }
+        // the run between the views and the actions (a gutter after the views): the active view's colour
+        x += GUT;
+        if ax > x {
+            cr.rectangle(x, 0.0, ax - x, nh);
+            set(cr, chrome);
+        let _ = cr.fill(); // (the Hull's colour: it changes with the selection, as the rest of the Hull does)
+            // the panel's address, as structure; in full screen the battery before it (nothing else shows it then)
+            font(cr, face, 14.0, false);
+            set(cr, BLACK);
+            // the longest that fits: the battery and the address, the battery alone, the address alone
+            let mut lines = vec![];
+            if let Some(b) = self.battery().filter(|_| self.full) {
+                lines.push(format!("{b}   ·   {}", self.me.to_uppercase()));
+                lines.push(b);
+            }
+            lines.push(self.me.to_uppercase());
+            let me = lines.into_iter().find(|l| text_w(cr, l) + 24.0 < ax - x).unwrap_or_default();
+            if !me.is_empty() {
+                cr.move_to(ax - 12.0 - text_w(cr, &me), nh - 9.0);
+                let _ = show_m(cr, &me);
+            }
+            set(cr, BLACK);
+            cr.rectangle(ax, 0.0, GUT, nh);
+            let _ = cr.fill();
+        }
+        for (px, bw, label, hit) in placed {
+            // UPDATE blinks (white / orange, twice a second) until pressed
+            let blink = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) / 500) % 2 == 0;
+            let color = match hit {
+                Hit::Update => if blink { TEXT } else { ORANGE },
+                Hit::Menu if self.menu_open => AMBER,
+                Hit::Menu => BLUE,
+                Hit::Qa => ORANGE,
+                _ => ROSE,
+            };
+            self.segment(cr, px, 0.0, bw, nh, color, label, 17.0, hit);
+            set(cr, BLACK);
+            cr.rectangle(px + bw, 0.0, GUT, nh);
+            let _ = cr.fill();
+        }
+
+        prof("north");
+        // ---- the west rail: the targets, as edge actions ----
+        let targets = self.targets();
+        // the first button sits right under the rail's label (structure) - the label clear above it
+        let rail_top = nh + 26.0;
+        let rail_bottom = h - sh - ri - 10.0;
+        font(cr, face, 14.0, false);
+        set(cr, BLACK);
+        cr.move_to(sw - 10.0 - text_w(cr, "SEND TO"), nh + 18.0);
+        let _ = show_m(cr, "SEND TO");
+        let (bh, rows) = (52.0, ((rail_bottom - rail_top + GUT) / (52.0 + GUT)).floor().max(1.0) as usize);
+        // the selected one first, joined to the Hull right under SEND TO (no gutter: it is the Hull's colour); the rest
+        // in their order below it, each a gutter apart. A new selection moves them there (eased, ~0.35 s).
+        let sel = self.selected.min(targets.len().saturating_sub(1));
+        let mut order: Vec<usize> = vec![sel];
+        order.extend((0..targets.len()).filter(|i| *i != sel));
+        order.truncate(rows);
+        let p = self.rail_t.get().map(|t| (t.elapsed().as_secs_f64() / 0.35).min(1.0)).unwrap_or(1.0);
+        let e = ease_out(p);
+        let from = self.rail_from.borrow().clone();
+        // the full text open (the viewer): a line item under the selected target, lit - the others move down for it
+        let sub_h = 40.0;
+        // its label: the opening words of what is shown (the target above already says who it is from)
+        let viewing = self
+            .viewer
+            .as_ref()
+            .map(|v| v.text.as_deref().and_then(|t| t.lines().map(|l| l.replace(['*', '#', '`', '_'], "").trim().to_string()).find(|l| !l.is_empty())).unwrap_or_else(|| v.title.clone()))
+            .filter(|_| !self.live);
+        let sub = if viewing.is_some() { sub_h + GUT } else { 0.0 };
+        let mut placed: Vec<(usize, f64)> = order
+            .iter()
+            .enumerate()
+            .map(|(slot, i)| {
+                let to = rail_top + 4.0 + slot as f64 * (bh + GUT) + if slot > 0 { sub } else { 0.0 };
+                let y = match from.get(i) {
+                    Some(f) if p < 1.0 => f + (to - f) * e,
+                    _ => to,
+                };
+                (*i, y)
+            })
+            .collect();
+        *self.rail_pos.borrow_mut() = placed.iter().cloned().collect();
+        // the others first, the selected last (on top while they pass each other)
+        placed.sort_by_key(|(i, _)| *i == order[0]);
+        for (i, y) in placed {
+            let t = &targets[i];
+            // joined to the Hull only while it is who you send to (in LIVE nothing is: every button has its gutter)
+            let selected = i == order[0] && !self.live;
+            let color = if selected { chrome } else { TARGET_COLORS[i % TARGET_COLORS.len()] };
+            if !selected {
+                set(cr, BLACK);
+                cr.rectangle(0.0, y - GUT, sw, GUT);
+                let _ = cr.fill();
+            }
+            let (l1, l2) = if t == EVERYONE {
+                ("EVERYONE".to_string(), "ALL INBOXES".to_string())
+            } else {
+                let p: Vec<&str> = t.split('.').collect();
+                (p.get(3..).map(|r| r.join(".")).unwrap_or_default().to_uppercase(), format!("{} · {}", p.get(1).unwrap_or(&""), p.get(2).unwrap_or(&"")).to_uppercase())
+            };
+            // the selected one has no gutter above: the Hull's colour runs into it
+            cr.rectangle(0.0, y, sw, bh);
+            set(cr, color);
+            let _ = cr.fill();
+            self.flash(cr, 0.0, y, sw, bh);
+            self.hit(0.0, y, sw, bh, Hit::Target(i));
+            // unread: a black block with the count, at the segment's west end
+            let un = if selected && !self.live { 0 } else { self.unread(t, &targets) };
+            if un > 0 {
+                font(cr, face, 18.0, false);
+                let l = un.to_string();
+                let bw = text_w(cr, &l) + 18.0;
+                set(cr, BLACK);
+                cr.rectangle(0.0, y, bw, bh);
+                let _ = cr.fill();
+                set(cr, color);
+                cr.move_to((bw - text_w(cr, &l)) / 2.0, y + 32.0);
+                let _ = show_m(cr, &l);
+            }
+            set(cr, BLACK);
+            font(cr, face, 19.0, false);
+            let l1 = ellipsize(cr, &l1, sw - 20.0);
+            cr.move_to(sw - 10.0 - text_w(cr, &l1), y + 25.0);
+            let _ = show_m(cr, &l1);
+            font(cr, face, 12.0, false);
+            let l2 = ellipsize(cr, &l2, sw - 20.0);
+            cr.move_to(sw - 10.0 - text_w(cr, &l2), y + 43.0);
+            let _ = show_m(cr, &l2);
+            set(cr, BLACK);
+            cr.rectangle(0.0, y + bh, sw, GUT);
+            let _ = cr.fill();
+        }
+        if let (Some(title), Some(&sy)) = (viewing, self.rail_pos.borrow().get(&order[0])) {
+            // indented from the rail's edge, in the selected one's colour, lit: what the pane shows now
+            let (x0, y0) = (22.0, sy + bh + GUT);
+            set(cr, BLACK);
+            cr.rectangle(0.0, y0 - GUT, sw, sub_h + 2.0 * GUT);
+            let _ = cr.fill();
+            cr.rectangle(x0, y0, sw - x0, sub_h);
+            set(cr, TEXT);
+            let _ = cr.fill();
+            cr.rectangle(0.0, y0, x0 - GUT, sub_h);
+            set(cr, chrome);
+        let _ = cr.fill();
+            self.hit(0.0, y0, sw, sub_h, Hit::ViewShown);
+            set(cr, BLACK);
+            font(cr, face, 15.0, false);
+            let t = ellipsize(cr, &title.to_uppercase(), sw - x0 - 20.0);
+            cr.move_to(sw - 10.0 - text_w(cr, &t), y0 + 26.0);
+            let _ = show_m(cr, &t);
+        }
+        let _ = rows;
+
+        prof("rail");
+        // ---- the south arm: whom a message goes to, the nodes (status, not actions) ----
+        font(cr, face, 15.0, false);
+        let to = targets.get(self.selected).map(|t| if t == EVERYONE { "EVERYONE".to_string() } else { short_name(t).to_uppercase() }).unwrap_or_default();
+        let foot = if self.status.is_empty() { format!("TO {to}") } else { format!("TO {to}  ·  {}", self.status.to_uppercase()) };
+        let mut nx = s_end;
+        let mut node_segs = vec![];
+        for (name, up) in self.snap.nodes.iter().rev() {
+            let label = name.to_uppercase();
+            let nw = text_w(cr, &label) + 24.0;
+            if nx - nw < sw + ri + 260.0 {
+                break;
+            }
+            nx -= nw;
+            node_segs.push((nx, nw, label, *up));
+            nx -= GUT;
+        }
+        // the machine the selected agent runs on takes its colour
+        let sel_node = targets.get(self.selected).and_then(|t| self.snap.agents.iter().find(|a| &a.name == t)).map(|a| a.node.trim_start_matches("rabbit@").to_uppercase());
+        let sel_color = TARGET_COLORS[self.selected % TARGET_COLORS.len()];
+        for (x0, nw, label, up) in node_segs {
+            set(cr, BLACK);
+            cr.rectangle(x0 - GUT, h - sh, GUT, sh);
+            let _ = cr.fill();
+            cr.rectangle(x0, h - sh, nw, sh);
+            let everyone = targets.get(self.selected).is_some_and(|t| t == EVERYONE);
+            let has_agent = self.snap.agents.iter().any(|a| a.name.starts_with("agent.") && a.node.to_uppercase() == label);
+            let lit = !self.live && (if everyone { has_agent } else { sel_node.as_deref() == Some(label.as_str()) });
+            set(cr, if !up { RED } else if lit { sel_color } else { GREEN });
+            let _ = cr.fill();
+            set(cr, BLACK);
+            cr.move_to(x0 + 12.0, h - 10.0);
+            let _ = show_m(cr, &label);
+        }
+        set(cr, BLACK);
+        cr.move_to(sw + ri + 4.0, h - 10.0);
+        let _ = show_m(cr, &ellipsize(cr, &foot, nx - sw - ri - 20.0));
+        if !self.snap.error.is_empty() {
+            set(cr, RED);
+            font(cr, body(), 12.0, false);
+            cr.move_to(fx + 26.0, fy + 22.0);
+            let _ = show_m(cr, &ellipsize(cr, &self.snap.error, fw - 50.0));
+        }
+
+        prof("south");
+        // under a mirror the Fill is flipped back: its content as it is, shifted to the screen's west
+        if mirror {
+            cr.translate(2.0 * fx + fw, 0.0);
+            cr.scale(-1.0, 1.0);
+            xmap(1.0, -fx);
+        }
+        // ---- the Fill: the messages (newest at the bottom), then the line to type in ----
+        // (the menu interrupts this pane: it exits toward the east edge, and comes back when the menu is dismissed)
+        let since = self.menu_t.map(|t| t.elapsed().as_secs_f64()).unwrap_or(9.0);
+        let interrupted = self.interrupted();
+        let away = if interrupted { ease_in((since / 0.32).min(1.0)) } else { 1.0 - ease_out((since / 0.40).min(1.0)) };
+        let _ = cr.save();
+        cr.rectangle(fx, fy, (arm_end - fx).max(0.0), fh);
+        cr.clip();
+        let _ = cr.save();
+        self.no_hits.set(away > 0.0);
+        cr.translate(away * fw * 1.05, 0.0);
+        // LIVE: the traffic in a section of its own, in LIVE's green (the messages laid out inside it); an interrupt
+        // still takes the whole Fill
+        let whole = (fx, fy, fw, fh);
+        let (fx, fy, fw, fh) = if self.live {
+            let (cx, cy, cw, ch) = self.paint_section_north(cr, (fx, fy, fw, fh), GREEN, "LIVE", &[("TO ME".to_string(), Hit::View(false), LILAC)], "EVERY MESSAGE GOING BY ON THE BUS, WHILE THE PANEL IS OPEN");
+            (cx - 28.0, cy - 20.0, cw + 56.0, ch + 30.0)
+        } else {
+            (fx, fy, fw, fh)
+        };
+        let (mx, mw) = (fx + 28.0, fw - 56.0);
+        let keys_extra = if self.touch.is_some() || self.osk { 80.0 + GUT } else { 0.0 } + if self.sttme.is_empty() { 0.0 } else { 104.0 + GUT };
+        let (_, input_h) = self.input_layout(cr, fw - 56.0 - 96.0 - GUT - 44.0 - keys_extra);
+        let osk_h = self.osk_h();
+        let input_y = fy + fh - input_h - 16.0 - osk_h;
+        let attach_h = if self.attach.is_some() { 64.0 } else { 0.0 };
+        // the heading, as the menu's: who this conversation is with (or the traffic), in amber over a rule
+        let who = if self.live {
+            "LIVE  ·  EVERY MESSAGE ON THE BUS".to_string()
+        } else if self.chat() == EVERYONE {
+            "EVERYONE  ·  EVERY AGENT WITH AN INBOX".to_string()
+        } else {
+            short_name(&self.chat()).to_uppercase()
+        };
+        font(cr, face, 28.0, false);
+        // (the main accent: amber, red in WORK)
+        let main = if is_work() { WORK_RED } else { AMBER };
+        set(cr, main);
+        cr.move_to(mx, fy + 44.0);
+        let _ = show_m(cr, &ellipsize(cr, &who, mw - 260.0));
+        set(cr, main);
+        cr.rectangle(mx, fy + 56.0, mw, 3.0);
+        let _ = cr.fill();
+        let floor = fy + 68.0;
+        let bot_lim = input_y - 14.0 - attach_h;
+        let cards = self.cards();
+        // the list's geometry: every card's height (cached), how far it can scroll
+        let st_list = self.md_style(14.0);
+        let heights: Vec<f64> = cards.iter().map(|c| self.card_height(cr, c, mw, &st_list)).collect();
+        let total: f64 = heights.iter().map(|h| h + 12.0).sum();
+        let max = (total - (bot_lim - floor)).max(0.0);
+        self.scroll_max.set(max);
+        let last = self.list_h.get();
+        if last > 0.0 && total > last + 0.5 && self.scroll_to.get() > 0.5 {
+            // more came in below while scrolled up: what is being read stays where it is
+            let d = total - last;
+            self.scroll_to.set(self.scroll_to.get() + d);
+            self.scroll_px.set(self.scroll_px.get() + d);
+        }
+        self.list_h.set(total);
+        self.scroll_to.set(self.scroll_to.get().clamp(0.0, max));
+        self.scroll_px.set(self.scroll_px.get().clamp(0.0, max));
+        let mut bottom = bot_lim + self.scroll_px.get();
+        let _ = cr.save();
+        cr.rectangle(fx, floor - 6.0, fw, bot_lim - floor + 10.0);
+        cr.clip();
+        // what scrolls under the bar or the cap is not clicked there: its targets clipped like its paint
+        self.hit_clip.set(Some((fx, floor - 6.0, fw, bot_lim - floor + 10.0)));
+        let (mut older, mut newer) = (0usize, 0usize);
+        let fresh = self.fresh_until.is_some_and(|t| std::time::Instant::now() < t);
+        if cards.is_empty() {
+            font(cr, face, 18.0, false);
+            set(cr, DIM);
+            cr.move_to(mx, floor + 24.0);
+            let empty = if self.live {
+                "LIVE  ·  NOTHING HAS GONE BY SINCE THE PANEL OPENED".to_string()
+            } else if self.chat() == EVERYONE {
+                "NO BROADCASTS YET  ·  WHAT YOU SEND HERE GOES TO EVERY AGENT".to_string()
+            } else {
+                format!("NO MESSAGES WITH {} YET", short_name(&self.chat()).to_uppercase())
+            };
+            let _ = show_m(cr, &ellipsize(cr, &empty, mw));
+        }
+        for (n, Card { time, title, body, from, image, file, mine }) in cards.iter().enumerate().rev() {
+            // off the list's window: counted, not drawn
+            let ch = heights[n];
+            if bottom - ch >= bot_lim {
+                newer += 1;
+                bottom -= ch + 12.0;
+                continue;
+            }
+            if bottom <= floor {
+                older += 1;
+                bottom -= ch + 12.0;
+                continue;
+            }
+            // a notification: its heading always visible, what it says beneath (markdown), a colour bar to its west;
+            // older ones a little greyer each step back from the newest (which is in full colour)
+            let base = self.color_of(from);
+            let k = ((cards.len() - 1 - n) as f64 * 0.07).min(0.55);
+            let grey = (0.36, 0.36, 0.38);
+            let color = (base.0 + (grey.0 - base.0) * k, base.1 + (grey.1 - base.1) * k, base.2 + (grey.2 - base.2) * k);
+            let (cx, cw) = if *mine { (mx + 90.0, mw - 90.0) } else { (mx, mw) };
+            let st = self.md_style(14.0);
+            let mut lines = if body.is_empty() { vec![] } else { md::layout(cr, body, cw - 32.0, &st) };
+            let cut = lines.len() > 10;
+            lines.truncate(10);
+            let text_h = md::height(&lines) + if cut { 20.0 } else { 0.0 };
+            let img_h = image.as_ref().map(|p| self.image_h(p, cw - 30.0, 220.0)).unwrap_or(0.0);
+            let other_file = file.is_some() && image.is_none();
+            let head = 24.0;
+            let _ = (text_h, img_h, other_file);
+            let card_h = ch;
+            let y = bottom - card_h;
+            let newest = n + 1 == cards.len();
+            let (mx, mw) = (cx, cw);
+            self.hit(mx, y, mw, card_h, Hit::OpenCard(title.clone(), body.clone(), file.clone()));
+            // the body: its far corners rounded like the Fill's
+            rounded_corners(cr, mx + GUT, y + head, mw - GUT, card_h - head, [0.0, 0.0, 10.0, 0.0]);
+            set(cr, SURFACE2);
+            let _ = cr.fill();
+            // the section's Hull: its heading bar and west bar as one elbow (convex outside, concave inside), the
+            // heading ending in an east cap and the bar in a south cap (white while the message is fresh)
+            card_elbow(cr, mx, y, mw, card_h, head, GUT);
+            set(cr, if newest && fresh { TEXT } else { color });
+            let _ = cr.fill();
+            self.flash(cr, mx, y, mw, head);
+            font(cr, face, 16.0, false);
+            set(cr, BLACK);
+            cr.move_to(mx + 14.0, y + 18.0);
+            // (Antonio has no arrow: "TO")
+            let _ = show_m(cr, &ellipsize(cr, &title.to_uppercase().replace('→', "TO"), mw - 100.0));
+            let time = time.to_uppercase();
+            cr.move_to(mx + mw - 18.0 - text_w(cr, &time), y + 18.0);
+            let _ = show_m(cr, &time);
+            let mut ty = y + head + 6.0;
+            for l in &lines {
+                md::draw_line(cr, l, mx + 18.0, ty, mw - 32.0, &st);
+                ty += l.h;
+            }
+            if cut {
+                font(cr, face, 14.0, false);
+                set(cr, color);
+                cr.move_to(mx + 18.0, ty + 15.0);
+                let _ = show_m(cr, "MORE  ·  CLICK TO READ ALL");
+                ty += 20.0;
+            }
+            if let Some(p) = image {
+                self.draw_image(cr, p, mx + 18.0, ty + 4.0, mw - 30.0, 220.0);
+            } else if let Some(f) = file {
+                font(cr, face, 15.0, false);
+                set(cr, AMBER);
+                let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let name = name.splitn(3, '-').last().unwrap_or(&name).to_uppercase();
+                cr.move_to(mx + 18.0, ty + 16.0);
+                let _ = show_m(cr, &ellipsize(cr, &format!("FILE  ·  {name}  ·  CLICK TO OPEN"), mw - 36.0));
+            }
+            bottom = y - 12.0;
+        }
+        let _ = cr.restore();
+        self.hit_clip.set(None);
+        self.hidden_older.set(older);
+        // where the list is: older ones above, newer ones below (a click goes back to the newest)
+        font(cr, face, 14.0, false);
+        if self.hidden_older.get() > 0 {
+            // a button (a tap here went through to the card under it and opened it): a page up
+            let l = format!("{} OLDER ABOVE  ·  TAP, WHEEL OR PAGE UP", self.hidden_older.get());
+            let lw = text_w(cr, &l) + 28.0;
+            rounded(cr, mx + mw - lw, fy + 26.0, lw, 22.0, 11.0);
+            set(cr, chrome);
+            let _ = cr.fill();
+            self.flash_r(cr, mx + mw - lw, fy + 26.0, lw, 22.0, [11.0; 4]);
+            self.hit(mx + mw - lw, fy + 26.0, lw, 22.0, Hit::PageUp);
+            set(cr, BLACK);
+            cr.move_to(mx + mw - lw + 14.0, fy + 42.0);
+            let _ = show_m(cr, &l);
+        }
+        if self.scroll_to.get() > 1.0 && newer > 0 {
+            let l = format!("{newer} NEWER BELOW  ·  CLICK FOR THE NEWEST");
+            let lw = text_w(cr, &l) + 28.0;
+            let ly = input_y - attach_h - 30.0;
+            rounded(cr, mx + mw - lw, ly, lw, 22.0, 11.0);
+            set(cr, if is_work() { WORK_RED } else { AMBER });
+            let _ = cr.fill();
+            self.flash_r(cr, mx + mw - lw, ly, lw, 22.0, [11.0; 4]);
+            self.hit(mx + mw - lw, ly, lw, 22.0, Hit::ToNewest);
+            set(cr, BLACK);
+            cr.move_to(mx + mw - lw + 14.0, ly + 16.0);
+            let _ = show_m(cr, &l);
+        }
+
+        // what will go with the message: a picture or a file, as a Fill control (rounded is allowed here)
+        if let Some(a) = &self.attach {
+            let ay = input_y - attach_h - 6.0;
+            rounded(cr, mx, ay, mw, attach_h, 12.0);
+            set(cr, SURFACE2);
+            let _ = cr.fill();
+            let tw = if is_image(a) { self.draw_image(cr, a, mx + 10.0, ay + 6.0, 90.0, attach_h - 12.0).0 } else { 0.0 };
+            font(cr, face, 16.0, false);
+            set(cr, AMBER);
+            let name = a.file_name().map(|n| n.to_string_lossy().to_uppercase()).unwrap_or_default();
+            cr.move_to(mx + 24.0 + tw, ay + 28.0);
+            let _ = show_m(cr, &ellipsize(cr, &format!("ATTACHED  ·  {name}"), mw - tw - 140.0));
+            font(cr, body(), 12.0, false);
+            set(cr, DIM);
+            cr.move_to(mx + 24.0 + tw, ay + 48.0);
+            let _ = show_m(cr, "Enter sends it (with what you type)  ·  Backspace drops it");
+            let (xw, xx) = (70.0, mx + mw - 80.0);
+            rounded(cr, xx, ay + 16.0, xw, 32.0, 16.0);
+            set(cr, RED);
+            let _ = cr.fill();
+            self.flash_r(cr, xx, ay + 16.0, xw, 32.0, [16.0; 4]);
+            self.hit(xx, ay + 16.0, xw, 32.0, Hit::Unattach);
+            font(cr, face, 15.0, false);
+            set(cr, BLACK);
+            cr.move_to(xx + (xw - text_w(cr, "DROP")) / 2.0, ay + 37.0);
+            let _ = show_m(cr, "DROP");
+        }
+
+        prof("cards");
+        // the box to type in: a Fill control (rounded), growing with what is typed (up to 8 lines), KEYS and SEND beside
+        // it; the on-screen keyboard under it when shown
+        let send_w = 96.0;
+        let keys_w = if self.touch.is_some() || self.osk { 80.0 } else { 0.0 };
+        let talk_w = if self.sttme.is_empty() { 0.0 } else { 104.0 };
+        let iw = mw - send_w - GUT - if keys_w > 0.0 { keys_w + GUT } else { 0.0 } - if talk_w > 0.0 { talk_w + GUT } else { 0.0 };
+        let (ilines, ih) = self.input_layout(cr, iw - 44.0);
+        let iy = fy + fh - 16.0 - ih - osk_h;
+        if self.osk {
+            self.paint_osk(cr, mx, fy + fh - 10.0 - osk_h, mw);
+        }
+        // rounded where it is free (west), square where it meets SEND
+        rounded_corners(cr, mx, iy, iw, ih, [20.0, 0.0, 0.0, 20.0]);
+        set(cr, SURFACE2);
+        let _ = cr.fill_preserve();
+        set(cr, if self.focused { chrome } else { DIM });
+        cr.set_line_width(2.0);
+        let _ = cr.stroke();
+        self.hit(mx, iy, iw, ih, Hit::Input);
+        let typed = !self.input.is_empty();
+        if typed {
+            font(cr, body(), 16.0, false);
+            let mut ly = iy + 26.0;
+            let mut geo = Vec::new();
+            let c = self.caret.min(self.input.len());
+            for (a, b) in &ilines {
+                let row = &self.input[*a..*b];
+                set(cr, TEXT);
+                cr.move_to(mx + 22.0, ly);
+                let _ = show_m(cr, row);
+                // each character boundary's x (for clicks and Up/Down)
+                let mut bounds = vec![(*a, mx + 22.0)];
+                for (k, ch) in row.char_indices() {
+                    let end = k + ch.len_utf8();
+                    bounds.push((a + end, mx + 22.0 + text_w(cr, &row[..end])));
+                }
+                if *a <= c && c <= *b {
+                    let cx = mx + 22.0 + text_w(cr, &row[..c - a]);
+                    set(cr, chrome);
+                    cr.rectangle(cx, ly - 16.0, 2.0, 20.0);
+                    let _ = cr.fill();
+                }
+                geo.push((ly - 18.0, ly + 4.0, bounds));
+                ly += 22.0;
+            }
+            *self.input_rows.borrow_mut() = geo;
+        } else if self.focused && self.kb_focus {
+            // focused and empty: no placeholder, the caret waits
+            set(cr, chrome);
+            cr.rectangle(mx + 22.0, iy + 10.0, 2.0, 20.0);
+            let _ = cr.fill();
+            *self.input_rows.borrow_mut() = vec![(iy, iy + ih, vec![(0, mx + 22.0)])];
+        } else {
+            self.input_rows.borrow_mut().clear();
+            font(cr, face, 16.0, false);
+            set(cr, DIM);
+            let hint = if self.focused { "TYPE  ·  ENTER SENDS  ·  SHIFT+ENTER NEW LINE  ·  CTRL+V PASTES" } else { "SUPER+Z OR CLICK TO ANSWER" };
+            cr.move_to(mx + 22.0, iy + 26.0);
+            let _ = show_m(cr, &ellipsize(cr, hint, iw - 44.0));
+        }
+        let mut sx = mx + iw + GUT;
+        if talk_w > 0.0 {
+            // TALK: held, it listens (lit white); let go, sttme writes what was said into the line
+            cr.rectangle(sx, iy, talk_w, ih);
+            set(cr, if self.transcribing { AMBER } else { GREEN });
+            let _ = cr.fill();
+            self.flash(cr, sx, iy, talk_w, ih);
+            self.hit(sx, iy, talk_w, ih, Hit::Talk);
+            let tl = if self.talk.is_some() { "LISTENING" } else if self.transcribing { "HEARING" } else { "TALK" };
+            font(cr, face, 18.0, false);
+            set(cr, BLACK);
+            cr.move_to(sx + (talk_w - text_w(cr, tl)) / 2.0, iy + ih / 2.0 + 7.0);
+            let _ = show_m(cr, tl);
+            // sttme's trace, over the messages just above TALK
+            let cx = (sx + talk_w / 2.0).clamp(mx + 170.0, mx + mw - 170.0);
+            self.paint_trace(cr, cx, iy);
+            sx += talk_w + GUT;
+        }
+        if keys_w > 0.0 {
+            // KEYS: the on-screen keyboard (lit while it shows)
+            cr.rectangle(sx, iy, keys_w, ih);
+            set(cr, if self.osk { AMBER } else { LILAC });
+            let _ = cr.fill();
+            self.flash(cr, sx, iy, keys_w, ih);
+            self.hit(sx, iy, keys_w, ih, Hit::Keys);
+            font(cr, face, 18.0, false);
+            set(cr, BLACK);
+            cr.move_to(sx + (keys_w - text_w(cr, "KEYS")) / 2.0, iy + ih / 2.0 + 7.0);
+            let _ = show_m(cr, "KEYS");
+            sx += keys_w + GUT;
+        }
+        // SEND: square where it faces the box, rounded at its free east end
+        rounded_corners(cr, sx, iy, send_w, ih, [0.0, 20.0, 20.0, 0.0]);
+        set(cr, if typed || self.attach.is_some() { ORANGE } else { (0.45, 0.32, 0.24) });
+        let _ = cr.fill();
+        self.flash_r(cr, sx, iy, send_w, ih, [0.0, 20.0, 20.0, 0.0]);
+        self.hit(sx, iy, send_w, ih, Hit::Send);
+        font(cr, face, 18.0, false);
+        set(cr, BLACK);
+        cr.move_to(sx + (send_w - text_w(cr, "SEND")) / 2.0, iy + ih / 2.0 + 7.0);
+        let _ = show_m(cr, "SEND");
+        prof("input");
+        let _ = cr.restore();
+        self.no_hits.set(false);
+        // the drag handle between the rail and the messages: a grip on hover, the rail's width follows a drag
+        if self.on_handle || self.dragging_rail {
+            let gy = fy + fh / 2.0 - 30.0;
+            rounded(cr, fx + 3.0, gy, 6.0, 60.0, 3.0);
+            set(cr, if self.dragging_rail { TEXT } else { chrome });
+            let _ = cr.fill();
+            for k in 0..3 {
+                cr.set_source_rgba(0.0, 0.0, 0.0, 0.55);
+                cr.rectangle(fx + 4.0, gy + 22.0 + k as f64 * 7.0, 4.0, 2.0);
+                let _ = cr.fill();
+            }
+        }
+        let (fx, fy, fw, fh) = whole;
+        // the interrupt: the menu in the pane's place, revealed (painted throughout, brightening; never from nothing)
+        if self.menu_open && away >= 0.999 {
+            // a section in MENU's colour
+            let (cx, cy, cw, ch) = self.paint_section_north(cr, (fx, fy, fw, fh), AMBER, "SETTINGS", &[("CLOSE".to_string(), Hit::Menu, RED)], "ESC OR MENU RETURNS TO THE MESSAGES");
+            self.paint_lcars_menu(cr, cx - 34.0, cy - 70.0, cw + 68.0, ch + 58.0, since - 0.32);
+        } else if self.viewer.is_some() && away >= 0.999 {
+            self.paint_viewer(cr, fx, fy, fw, fh, since - 0.32);
+        } else if self.qa.is_some() && away >= 0.999 {
+            // the keyboard under the report when it shows (not while a picture is being marked)
+            let kb = self.osk && self.qa.as_ref().is_some_and(|q| q.marking.is_none());
+            // a section in QA's colour
+            let to = self.qa.as_ref().map(|q| short_name(&q.target).to_uppercase()).unwrap_or_default();
+            let (cx, cy, cw, ch) = self.paint_section_north(cr, (fx, fy, fw, fh), ORANGE, &format!("QA  ·  A BUG REPORT TO {to}"), &[], "THE PANEL AS IT WAS IS ATTACHED  ·  ESC CANCELS");
+            let qh = if kb { ch - self.osk_h() } else { ch };
+            self.paint_qa(cr, cx - 28.0, cy - 6.0, cw + 56.0, qh + 6.0, since - 0.32);
+            if kb {
+                self.paint_osk(cr, cx, cy + ch - self.osk_h(), cw);
+                self.paint_trace(cr, cx + cw / 2.0, cy + ch - self.osk_h());
+            }
+        }
+        // the content's reveal: dimmed, then a little over-bright, then itself
+        if (b - 1.0).abs() > 0.004 {
+            if b < 1.0 {
+                cr.set_source_rgba(0.0, 0.0, 0.0, 1.0 - b);
+            } else {
+                cr.set_source_rgba(1.0, 1.0, 1.0, (b - 1.0) * 0.5);
+            }
+            cr.rectangle(fx, fy, fw, fh);
+            let _ = cr.fill();
+        }
+        let _ = cr.restore();
+        let _ = cr.restore();
+        xmap(1.0, 0.0);
+    }
+
+    /// The menu, as LCARS has it: not a pop-up but an interrupt - it takes the messages' place in the Fill.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_lcars_menu(&self, cr: &Cr, fx: f64, fy: f64, fw: f64, fh: f64, t: f64) {
+        let face = LCARS_FONT;
+        let (mx, mw) = (fx + 34.0, fw - 68.0);
+        // (its title and how to leave are on its section's arms)
+        let scale_now = format!("{}%", (self.zoom * 100.0).round());
+        let rows: Vec<(&str, Vec<(String, Hit, bool)>)> = vec![
+            ("THEME", vec![("LCARS".into(), Hit::SetTheme(Theme::Lcars), self.theme == Theme::Lcars), ("DARK".into(), Hit::SetTheme(Theme::Dark), self.theme == Theme::Dark)]),
+            ("SCALE", ZOOMS.iter().map(|z| (format!("{}%", (z * 100.0).round()), Hit::SetZoom(*z), (self.zoom - z).abs() < 0.01)).collect()),
+            ("WINDOW", vec![(if self.pinned { "UNPIN: BACK TO AN OVERLAY".into() } else { "PIN AS A WINDOW".into() }, Hit::Pin, false), (if self.full { "EXIT FULL SCREEN".into() } else { "FULL SCREEN (F11)".into() }, Hit::Full, self.full)]),
+            ("NAV", vec![("ON THE LEFT".into(), Hit::Mirror(false), !mirrored()), ("ON THE RIGHT".into(), Hit::Mirror(true), mirrored())]),
+            ("SOUNDS", vec![("ON".into(), Hit::Sounds(true), SOUNDS_ON.load(Ordering::Relaxed)), ("OFF".into(), Hit::Sounds(false), !SOUNDS_ON.load(Ordering::Relaxed))]),
+            ("SFX VOL", SFX_VOLS.iter().map(|p| (format!("{p}%"), Hit::SfxVol(*p), SFX_VOL.load(Ordering::Relaxed) == *p)).collect()),
+            ("PANEL", vec![("CLOSE".into(), Hit::Close, false), ("RESTART PANEL".into(), Hit::Update, false)]),
+            ("NAME", vec![(if self.user_name.is_empty() { "NOT SET: TYPE /NAME <NAME> AND ENTER".into() } else { format!("{}  ·  /NAME <NAME> CHANGES IT", self.user_name.to_uppercase()) }, Hit::Input, false)]),
+        ];
+        // the content under the heading scrolls (the wheel), clipped to the pane
+        let _ = cr.save();
+        cr.rectangle(fx, fy + 70.0, fw, fh - 70.0);
+        cr.clip();
+        self.hit_clip.set(Some((fx, fy + 70.0, fw, fh - 70.0)));
+        let y0 = fy + 100.0 - self.menu_scroll;
+        let mut y = y0;
+        for (label, items) in rows {
+            font(cr, face, 18.0, false);
+            set(cr, DIM);
+            cr.move_to(mx, y + 25.0);
+            let _ = show_m(cr, label);
+            let mut x = mx + 130.0;
+            for (k, (text, hit, on)) in items.into_iter().enumerate() {
+                font(cr, face, 17.0, false);
+                let bw = text_w(cr, &text) + 40.0;
+                if x + bw > mx + mw {
+                    x = mx + 130.0;
+                    y += 36.0 + GUT;
+                }
+                // a Fill control: rounded; the current choice in amber, the rest in their surface colours
+                rounded(cr, x, y, bw, 36.0, 18.0);
+                set(cr, if on { AMBER } else if matches!(hit, Hit::Close) { RED } else if k % 2 == 0 { BLUE } else { LILAC });
+                let _ = cr.fill();
+                self.flash_r(cr, x, y, bw, 36.0, [18.0; 4]);
+                self.hit(x, y, bw, 36.0, hit);
+                set(cr, BLACK);
+                cr.move_to(x + 20.0, y + 25.0);
+                let _ = show_m(cr, &text);
+                x += bw + GUT;
+            }
+            if label == "SCALE" {
+                font(cr, body(), 12.0, false);
+                set(cr, DIM);
+                cr.move_to(mx + 130.0, y + 54.0);
+                let _ = show_m(cr, &format!("now {scale_now}  ·  Ctrl + / Ctrl - / Ctrl 0, or Ctrl + wheel"));
+                y += 20.0;
+            }
+            y += 36.0 + 22.0;
+            set(cr, SURFACE2);
+            cr.rectangle(mx, y - 12.0, mw, 1.0);
+            let _ = cr.fill();
+        }
+        // the reading text's face: each offered in itself, a line of sample beside its name
+        font(cr, face, 18.0, false);
+        set(cr, DIM);
+        cr.move_to(mx, y + 25.0);
+        let _ = show_m(cr, "FONT");
+        font(cr, body(), 12.0, false);
+        cr.move_to(mx + 130.0, y + 25.0);
+        let _ = show_m(cr, "the messages, the line, the viewer and QA (the LCARS labels stay)");
+        y += 40.0;
+        let now = body();
+        let sample = "The quick brown fox jumps · 0123 → ✓";
+        let pill = |cr: &Cr, x: f64, y: f64, w: f64, h: f64, color: (f64, f64, f64), hit: Hit| {
+            rounded(cr, x, y, w, h, h / 2.0);
+            set(cr, color);
+            let _ = cr.fill();
+            self.flash_r(cr, x, y, w, h, [h / 2.0; 4]);
+            self.hit(x, y, w, h, hit);
+        };
+        // closed: the face in use, shown in itself, and CHANGE
+        let (lx, lw) = (mx + 130.0, mw - 130.0);
+        font(cr, now, 16.0, false);
+        let shown = if now == BODY_FONT { format!("{BODY_FONT} (the default)") } else { now.to_string() };
+        set(cr, TEXT);
+        cr.move_to(lx, y + 23.0);
+        let _ = show_m(cr, &ellipsize(cr, &shown, lw - 160.0));
+        let nw = text_w(cr, &shown).min(lw - 160.0);
+        set(cr, DIM);
+        cr.move_to(lx + nw + 24.0, y + 23.0);
+        md::show_fb(cr, &ellipsize(cr, sample, (lw - 160.0 - nw - 24.0).max(0.0)));
+        font(cr, face, 17.0, false);
+        let cl = if self.font_open { "DONE" } else { "CHANGE" };
+        let cw = text_w(cr, cl) + 40.0;
+        pill(cr, mx + mw - cw, y, cw, 34.0, if self.font_open { AMBER } else { BLUE }, Hit::FontOpen);
+        set(cr, BLACK);
+        cr.move_to(mx + mw - cw + 20.0, y + 24.0);
+        let _ = show_m(cr, cl);
+        y += 46.0;
+        if self.font_open {
+            if self.fonts.borrow().is_none() {
+                *self.fonts.borrow_mut() = Some(reading_fonts());
+            }
+            let all = self.fonts.borrow().clone().unwrap_or_default();
+            let n_other = all.iter().filter(|f| !f.contains("Nerd Font")).count();
+            let offered: Vec<String> = all.into_iter().filter(|f| self.font_all || f.contains("Nerd Font")).collect();
+            // the default first, then a row a family: its name in its first face, its variants as chips
+            let mut groups = vec![(format!("DEFAULT · {BODY_FONT}"), vec![("REGULAR", String::new())])];
+            groups.extend(font_groups(&offered));
+            for (base, vs) in groups {
+                let row_h = 34.0;
+                if y + row_h > fy + 70.0 && y < fy + fh {
+                    let fam = vs.first().map(|(_, f)| if f.is_empty() { BODY_FONT.to_string() } else { f.clone() }).unwrap_or_default();
+                    let on_any = vs.iter().any(|(_, f)| if f.is_empty() { now == BODY_FONT } else { now == f.as_str() });
+                    font(cr, &fam, 15.0, false);
+                    set(cr, if on_any { AMBER } else { TEXT });
+                    cr.move_to(lx, y + 23.0);
+                    let _ = show_m(cr, &ellipsize(cr, &base, lw * 0.45));
+                    // the chips, east
+                    font(cr, face, 15.0, false);
+                    let mut cx = mx + mw;
+                    for (v, f) in vs.iter().rev() {
+                        let bw = text_w(cr, v) + 30.0;
+                        cx -= bw;
+                        let on = if f.is_empty() { now == BODY_FONT } else { now == f.as_str() };
+                        pill(cr, cx, y + 2.0, bw, row_h - 4.0, if on { AMBER } else { LILAC }, Hit::SetFont(f.clone()));
+                        set(cr, BLACK);
+                        cr.move_to(cx + 15.0, y + 22.0);
+                        let _ = show_m(cr, v);
+                        cx -= GUT;
+                    }
+                }
+                y += row_h + 4.0;
+            }
+            if n_other > 0 {
+                font(cr, face, 16.0, false);
+                let t = if self.font_all { "NERD FONTS ONLY".to_string() } else { format!("SHOW ALL {n_other} OTHER SYSTEM FONTS") };
+                let bw = text_w(cr, &t) + 40.0;
+                pill(cr, lx, y + 4.0, bw, 32.0, BLUE, Hit::FontAll);
+                set(cr, BLACK);
+                cr.move_to(lx + 20.0, y + 25.0);
+                let _ = show_m(cr, &t);
+                y += 44.0;
+            }
+        }
+        y += 16.0;
+        set(cr, SURFACE2);
+        cr.rectangle(mx, y - 12.0, mw, 1.0);
+        let _ = cr.fill();
+        // the bus's health: its nodes and queues (the management API, read while the menu is open)
+        font(cr, face, 22.0, false);
+        set(cr, AMBER);
+        cr.move_to(mx, y + 18.0);
+        let _ = show_m(cr, "BUS STATUS");
+        cr.rectangle(mx, y + 28.0, mw, 2.0);
+        let _ = cr.fill();
+        y += 42.0;
+        let st = self.md_style(13.0);
+        let text = if self.health.is_empty() { "*Reading the bus…*".to_string() } else { self.health.clone() };
+        for l in md::layout(cr, &text, mw, &st) {
+            if y + l.h > fy + 60.0 && y < fy + fh {
+                md::draw_line(cr, &l, mx, y, mw, &st);
+            }
+            y += l.h;
+        }
+        let _ = cr.restore();
+        self.hit_clip.set(None);
+        self.menu_max.set((y + self.menu_scroll - y0 - (fh - 120.0)).max(0.0));
+        // revealed: painted from the start, dim, then a little bright, then itself
+        if t < 0.68 {
+            let r = (t / 0.68).clamp(0.0, 1.0);
+            let b = if r < 0.55 { 0.58 + 0.54 * ease_out(r / 0.55) } else { 1.12 - 0.12 * ease_out((r - 0.55) / 0.45) };
+            if b < 1.0 {
+                cr.set_source_rgba(0.0, 0.0, 0.0, 1.0 - b);
+            } else {
+                cr.set_source_rgba(1.0, 1.0, 1.0, (b - 1.0) * 0.5);
+            }
+            cr.rectangle(fx, fy, fw, fh);
+            let _ = cr.fill();
+        }
+    }
+
+    /// What is typed, wrapped to `width` (its newlines kept) as byte ranges, the 8 rows around the caret; and the
+    /// box's height for them.
+    fn input_layout(&self, cr: &Cr, width: f64) -> (Vec<(usize, usize)>, f64) {
+        if self.input.is_empty() {
+            return (vec![], 40.0);
+        }
+        font(cr, body(), 16.0, false);
+        let rows = edit_rows(cr, &self.input, width);
+        let c = self.caret.min(self.input.len());
+        let at = rows.iter().position(|(a, b)| *a <= c && c <= *b).unwrap_or(rows.len().saturating_sub(1));
+        let first = if rows.len() <= 8 { 0 } else { at.saturating_sub(7).min(rows.len() - 8) };
+        let shown: Vec<(usize, usize)> = rows.into_iter().skip(first).take(8).collect();
+        let h = 18.0 + shown.len() as f64 * 22.0;
+        (shown, h.max(40.0))
+    }
+
+    /// How markdown looks in this theme.
+    fn md_style(&self, size: f64) -> md::Style {
+        if self.theme == Theme::Lcars {
+            md::Style { body: body(), mono: MONO_FONT, head: LCARS_FONT, upper_heads: true, size, text: TEXT, dim: DIM, accent: AMBER, link: BLUE, code_bg: BLACK }
+        } else {
+            md::Style {
+                body: body(),
+                mono: MONO_FONT,
+                head: "Sans",
+                upper_heads: false,
+                size,
+                text: (0.90, 0.92, 0.96),
+                dim: (0.62, 0.66, 0.74),
+                accent: accent_light(),
+                link: accent_light(),
+                code_bg: (0.05, 0.06, 0.08),
+            }
+        }
+    }
+
+    /// The viewer: a message or a file in the messages' place - a picture as large as fits, or text rendered as
+    /// markdown that can be selected (drag), copied (COPY, Ctrl+C; Ctrl+A all), scrolled and sized (A- / A+).
+    #[allow(clippy::too_many_arguments)]
+    fn paint_viewer(&self, cr: &Cr, fx: f64, fy: f64, fw: f64, fh: f64, t: f64) {
+        let Some(v) = &self.viewer else { return };
+        let lcars = self.theme == Theme::Lcars;
+        let face = if lcars { LCARS_FONT } else { "Sans" };
+        let (mx, mw) = (fx + 28.0, fw - 56.0);
+        // the controls, east to west: CLOSE, OPEN, COPY, A+, A-
+        let mut controls: Vec<(String, Hit, (f64, f64, f64))> = vec![("CLOSE".into(), Hit::ViewClose, RED)];
+        if v.path.is_some() {
+            controls.push(("OPEN".into(), Hit::ViewExternal, LILAC));
+        }
+        if v.text.is_some() {
+            controls.push((if v.sel.is_some() { "COPY SELECTION".into() } else { "COPY ALL".into() }, Hit::ViewCopy, AMBER));
+            controls.push(("A+".into(), Hit::ViewFont(1.0), BLUE));
+            controls.push(("A-".into(), Hit::ViewFont(-1.0), BLUE));
+        }
+        let title = if lcars { v.title.to_uppercase().replace('→', "TO") } else { v.title.clone() };
+        let (bx, by, bw, bh);
+        if lcars {
+            // a section of the main Hull (the LCARS grammar): one gutter inside the Fill, its own
+            // C in a colour unlike its parent's - north arm (its title, structural; its actions, square segments with
+            // gutters, then a cap), a west rail (its depth), a south return (what it is, then a cap) - and the text in
+            // the dark field the C wraps, its west corners concave
+            let what = if v.image.is_some() {
+                "PICTURE".to_string()
+            } else {
+                let n = v.text.as_deref().map(|t| t.lines().count()).unwrap_or(0);
+                format!("FULL TEXT  ·  {n} LINE{}", if n == 1 { "" } else { "S" })
+            };
+            // in the colour of what opened it: the conversation's
+            (bx, by, bw, bh) = self.paint_section(cr, (fx, fy, fw, fh), self.chrome_now(), &title, &controls, &what);
+        } else {
+            font(cr, face, 16.0, false);
+            let mut x = mx + mw;
+            for (label, hit, color) in &controls {
+                let bw = text_w(cr, label) + 32.0;
+                x -= bw;
+                rounded(cr, x, fy + 14.0, bw, 32.0, 16.0);
+                set(cr, *color);
+                let _ = cr.fill();
+                self.flash_r(cr, x, fy + 14.0, bw, 32.0, [16.0; 4]);
+                self.hit(x, fy + 14.0, bw, 32.0, hit.clone());
+                set(cr, BLACK);
+                cr.move_to(x + 16.0, fy + 36.0);
+                let _ = show_m(cr, label);
+                x -= GUT;
+            }
+            font(cr, face, 16.0, true);
+            set(cr, AMBER);
+            cr.move_to(mx, fy + 38.0);
+            let _ = show_m(cr, &ellipsize(cr, &title, x - mx - 16.0));
+            set(cr, AMBER);
+            cr.rectangle(mx, fy + 56.0, mw, 2.0);
+            let _ = cr.fill();
+            (bx, by, bw, bh) = (mx, fy + 66.0, mw, fh - 66.0 - 14.0);
+        }
+        // the body
+        self.view_body.set((bx, by, bw, bh));
+        let _ = cr.save();
+        cr.rectangle(bx, by, bw, bh);
+        cr.clip();
+        self.hit_clip.set(Some((bx, by, bw, bh)));
+        if let Some(p) = &v.image {
+            if let Some(img) = self.image_max(p, 2048) {
+                let (iw, ih) = (img.width() as f64, img.height() as f64);
+                let k = (bw / iw).min(bh / ih).min(2.0);
+                let (dw, dh) = (iw * k, ih * k);
+                let _ = cr.save();
+                cr.translate(bx + (bw - dw) / 2.0, by + (bh - dh) / 2.0);
+                cr.scale(k, k);
+                let _ = cr.set_source_surface(&img, 0.0, 0.0);
+                let _ = cr.paint();
+                let _ = cr.restore();
+            }
+            self.view_lines.borrow_mut().clear();
+        } else if let Some(text) = &v.text {
+            let st = self.md_style(v.size);
+            let text: String = text.chars().take(300_000).collect();
+            let lines = md::layout(cr, &text, bw - 22.0, &st);
+            let total = md::height(&lines);
+            self.view_max.set((total - bh + 20.0).max(0.0));
+            let mut y = by + 6.0 - v.scroll;
+            let mut rows = Vec::with_capacity(lines.len());
+            let (sa, sb) = v.sel.map(|(a, b)| (a.min(b), a.max(b))).unwrap_or((usize::MAX, 0));
+            for (i, l) in lines.iter().enumerate() {
+                if i >= sa && i <= sb {
+                    cr.set_source_rgba(st.accent.0, st.accent.1, st.accent.2, 0.28);
+                    cr.rectangle(bx, y, bw - 12.0, l.h);
+                    let _ = cr.fill();
+                }
+                if y + l.h >= by && y <= by + bh {
+                    md::draw_line(cr, l, bx + 4.0, y, bw - 22.0, &st);
+                }
+                rows.push((y, y + l.h, l.raw()));
+                y += l.h;
+            }
+            *self.view_lines.borrow_mut() = rows;
+            // where in it you are
+            if total > bh {
+                let frac = bh / total;
+                let th = (bh * frac).max(24.0);
+                let ty = by + (bh - th) * (v.scroll / self.view_max.get().max(1.0));
+                rounded(cr, bx + bw - 6.0, ty, 6.0, th, 3.0);
+                set(cr, if lcars { LILAC } else { accent_light() });
+                let _ = cr.fill();
+            }
+        }
+        let _ = cr.restore();
+        self.hit_clip.set(None);
+        // revealed like the menu: painted throughout, dim, a little bright, then itself
+        if t < 0.68 {
+            let r = (t / 0.68).clamp(0.0, 1.0);
+            let b = if r < 0.55 { 0.58 + 0.54 * ease_out(r / 0.55) } else { 1.12 - 0.12 * ease_out((r - 0.55) / 0.45) };
+            if b < 1.0 {
+                cr.set_source_rgba(0.0, 0.0, 0.0, 1.0 - b);
+            } else {
+                cr.set_source_rgba(1.0, 1.0, 1.0, (b - 1.0) * 0.5);
+            }
+            cr.rectangle(fx, fy, fw, fh);
+            let _ = cr.fill();
+        }
+    }
+
+    /// A section of the main Hull (the LCARS grammar): one gutter inside the Fill, its own C in
+    /// the colour of the button that opened it - the north arm its title (structural) and its actions (square segments
+    /// a gutter apart, then a cap), the west rail its depth, the south return what it is (then a cap) - around the dark
+    /// field its content takes, its west corners concave. The content's rectangle.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_section(&self, cr: &Cr, (fx, fy, fw, fh): (f64, f64, f64, f64), col: (f64, f64, f64), title: &str, actions: &[(String, Hit, (f64, f64, f64))], what: &str) -> (f64, f64, f64, f64) {
+        self.paint_section_as(cr, (fx, fy, fw, fh), false, col, title, actions, what)
+    }
+
+    /// paint_section, opened from the north arm (MENU, QA, LIVE): RULES.md section 9's north Hull - W + N + E, opening
+    /// south, the content's two north corners concave, the side rails ending in caps that face south
+    #[allow(clippy::too_many_arguments)]
+    fn paint_section_north(&self, cr: &Cr, r: (f64, f64, f64, f64), col: (f64, f64, f64), title: &str, actions: &[(String, Hit, (f64, f64, f64))], what: &str) -> (f64, f64, f64, f64) {
+        self.paint_section_as(cr, r, true, col, title, actions, what)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_section_as(&self, cr: &Cr, (fx, fy, fw, fh): (f64, f64, f64, f64), north: bool, col: (f64, f64, f64), title: &str, actions: &[(String, Hit, (f64, f64, f64))], what: &str) -> (f64, f64, f64, f64) {
+        let face = LCARS_FONT;
+        let g = 7.0;
+        let (sx, sy, sww, shh) = (fx + g, fy + g, fw - 2.0 * g, fh - 2.0 * g);
+        let (rail, arm, ro, ri, cap) = (25.0, 30.0, 26.0, 14.0, 30.0);
+        if north {
+            // the Hull: the north arm with its convex outer corners, the two side rails down to their caps (a gap, then
+            // a semicircle facing south), and the content's field with its north corners concave against it
+            let capw = rail;
+            set(cr, col);
+            rounded_corners(cr, sx, sy, sww, arm + ri, [ro, ro, 0.0, 0.0]);
+            let _ = cr.fill();
+            for x in [sx, sx + sww - rail] {
+                cr.rectangle(x, sy + arm, rail, shh - arm - capw - GUT);
+                let _ = cr.fill();
+                rounded_corners(cr, x, sy + shh - capw, rail, capw, [0.0, 0.0, rail / 2.0, rail / 2.0]);
+                let _ = cr.fill();
+            }
+            set(cr, BLACK);
+            rounded_corners(cr, sx + rail, sy + arm, sww - 2.0 * rail, shh - arm, [ri, ri, 0.0, 0.0]);
+            let _ = cr.fill();
+            // the actions centred on the arm (the north Hull is symmetric: "center the close button", 2026-12-06),
+            // square, a gutter apart
+            font(cr, face, 16.0, false);
+            let total: f64 = actions.iter().map(|(l, _, _)| text_w(cr, l) + 30.0 + GUT).sum::<f64>() - if actions.is_empty() { 0.0 } else { GUT };
+            let mut x = sx + (sww + total) / 2.0;
+            for (label, hit, color) in actions {
+                let bw = text_w(cr, label) + 30.0;
+                x -= bw;
+                set(cr, BLACK);
+                cr.rectangle(x + bw, sy, GUT, arm);
+                let _ = cr.fill();
+                self.section_action(cr, x, sy, bw, arm, *color, label, hit.clone());
+                x -= GUT;
+            }
+            if !actions.is_empty() {
+                set(cr, BLACK);
+                cr.rectangle(x, sy, GUT, arm);
+                let _ = cr.fill();
+            }
+            font(cr, face, 20.0, false);
+            set(cr, BLACK);
+            cr.move_to(sx + ro + 6.0, sy + arm - 7.0);
+            let _ = show_m(cr, &ellipsize(cr, title, (x - sx - ro - 18.0).max(0.0)));
+            font(cr, face, 13.0, false);
+            cr.move_to(sx + (rail - text_w(cr, "02")) / 2.0, sy + arm + ri + 16.0);
+            let _ = show_m(cr, "02");
+            // what it is: under the content, between the rails' caps (no south arm on a north Hull)
+            font(cr, face, 13.0, false);
+            set(cr, DIM);
+            cr.move_to(sx + rail + 14.0, sy + shh - 8.0);
+            let _ = show_m(cr, &ellipsize(cr, what, (sww - 2.0 * rail - 28.0).max(0.0)));
+            return (sx + rail + 14.0, sy + arm + 10.0, sww - 2.0 * rail - 28.0, shh - arm - 30.0);
+        }
+        let end = sww - cap - GUT;
+        let _ = cr.save();
+        cr.translate(sx, sy);
+        hull_c(cr, end, shh, rail, arm, arm, ro, ri, end);
+        set(cr, col);
+        let _ = cr.fill();
+        pill_right(cr, sww - cap, 0.0, cap, arm);
+        let _ = cr.fill();
+        pill_right(cr, sww - cap, shh - arm, cap, arm);
+        let _ = cr.fill();
+        let _ = cr.restore();
+        font(cr, face, 16.0, false);
+        let mut x = sx + end;
+        for (label, hit, color) in actions {
+            let bw = text_w(cr, label) + 30.0;
+            x -= bw;
+            set(cr, BLACK);
+            cr.rectangle(x + bw, sy, GUT, arm);
+            let _ = cr.fill();
+            self.section_action(cr, x, sy, bw, arm, *color, label, hit.clone());
+            x -= GUT;
+        }
+        if !actions.is_empty() {
+            set(cr, BLACK);
+            cr.rectangle(x, sy, GUT, arm);
+            let _ = cr.fill();
+        }
+        font(cr, face, 20.0, false);
+        set(cr, BLACK);
+        cr.move_to(sx + rail + ri + 6.0, sy + arm - 7.0);
+        let _ = show_m(cr, &ellipsize(cr, title, (x - sx - rail - ri - 18.0).max(0.0)));
+        font(cr, face, 15.0, false);
+        cr.move_to(sx + rail + ri + 6.0, sy + shh - 9.0);
+        let _ = show_m(cr, &ellipsize(cr, what, (sww - rail - ri - cap - 30.0).max(0.0)));
+        font(cr, face, 13.0, false);
+        cr.move_to(sx + (rail - text_w(cr, "02")) / 2.0, sy + arm + ri + 16.0);
+        let _ = show_m(cr, "02");
+        (sx + rail + 16.0, sy + arm + 10.0, sww - rail - 16.0 - 14.0, shh - 2.0 * arm - 20.0)
+    }
+
+    /// A section's action on its arm: a square segment, its label centred (a short arm: the label in the corner looked
+    /// off - "center the close button", 2026-12-06), white while pressed
+    #[allow(clippy::too_many_arguments)]
+    fn section_action(&self, cr: &Cr, x: f64, y: f64, w: f64, h: f64, color: (f64, f64, f64), label: &str, hit: Hit) {
+        cr.rectangle(x, y, w, h);
+        set(cr, color);
+        let _ = cr.fill();
+        self.flash(cr, x, y, w, h);
+        font(cr, LCARS_FONT, 16.0, false);
+        set(cr, BLACK);
+        let e = cr.text_extents(label).ok();
+        let (tw, th) = e.map(|e| (e.x_advance(), e.height())).unwrap_or((0.0, 12.0));
+        cr.move_to(x + (w - tw) / 2.0, y + (h + th) / 2.0);
+        let _ = show_m(cr, label);
+        self.hit(x, y, w, h, hit);
+    }
+
+    /// The QA pane: a bug report to the conversation's target - its text, its screenshots (the panel as it was is
+    /// attached at once; + SCREENSHOT takes the screen; Ctrl+V pastes a picture), and the reports filed so far with
+    /// their status (a click reads one). It goes to the replicated bug queue (bugs.sh), and the target is told.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_qa(&self, cr: &Cr, fx: f64, fy: f64, fw: f64, fh: f64, t: f64) {
+        let Some(q) = &self.qa else { return };
+        let lcars = self.theme == Theme::Lcars;
+        let face = if lcars { LCARS_FONT } else { "Sans" };
+        let (mx, mw) = (fx + 28.0, fw - 56.0);
+        if let Some((i, boxes, drag)) = &q.marking {
+            // marking: the picture as large as fits; drag a box round what is wrong
+            let mut x = mx + mw;
+            font(cr, face, 16.0, false);
+            for (label, hit, color) in [("CANCEL", Hit::MarkCancel, RED), ("UNDO", Hit::MarkUndo, BLUE), ("DONE", Hit::MarkDone, if boxes.is_empty() { (0.45, 0.32, 0.24) } else { ORANGE })] {
+                let bw = text_w(cr, label) + 32.0;
+                x -= bw;
+                rounded(cr, x, fy + 14.0, bw, 32.0, 16.0);
+                set(cr, color);
+                let _ = cr.fill();
+                self.flash_r(cr, x, fy + 14.0, bw, 32.0, [16.0; 4]);
+                self.hit(x, fy + 14.0, bw, 32.0, hit);
+                set(cr, BLACK);
+                cr.move_to(x + 16.0, fy + 36.0);
+                let _ = show_m(cr, label);
+                x -= GUT;
+            }
+            font(cr, face, if lcars { 22.0 } else { 15.0 }, !lcars);
+            set(cr, ORANGE);
+            let title = format!("MARK WHAT IS WRONG  ·  DRAG A BOX  ·  {} MARKED", boxes.len());
+            cr.move_to(mx, fy + 38.0);
+            let _ = show_m(cr, &ellipsize(cr, &title, x - mx - 16.0));
+            cr.rectangle(mx, fy + 56.0, mw, 2.0);
+            let _ = cr.fill();
+            let (bx, by, bw, bh) = (mx, fy + 68.0, mw, fh - 68.0 - 14.0);
+            if let Some(img) = q.files.get(*i).and_then(|f| self.image_max(f, 4096)) {
+                let (iw, ih) = (img.width() as f64, img.height() as f64);
+                let k = (bw / iw).min(bh / ih);
+                let (ox, oy) = (bx + (bw - iw * k) / 2.0, by + (bh - ih * k) / 2.0);
+                self.mark_xf.set((ox, oy, k, iw, ih));
+                let _ = cr.save();
+                cr.translate(ox, oy);
+                cr.scale(k, k);
+                let _ = cr.set_source_surface(&img, 0.0, 0.0);
+                let _ = cr.paint();
+                let _ = cr.restore();
+                for (n, b) in boxes.iter().chain(drag.iter()).enumerate() {
+                    let (x0, y0, x1, y1) = (b[0].min(b[2]), b[1].min(b[3]), b[0].max(b[2]), b[1].max(b[3]));
+                    cr.rectangle(ox + x0 * k, oy + y0 * k, (x1 - x0) * k, (y1 - y0) * k);
+                    cr.set_source_rgba(1.0, 0.15, 0.1, 0.14);
+                    let _ = cr.fill_preserve();
+                    cr.set_source_rgb(1.0, 0.15, 0.1);
+                    cr.set_line_width(if n < boxes.len() { 3.0 } else { 2.0 });
+                    let _ = cr.stroke();
+                }
+            }
+            return;
+        }
+        let to = if q.target == EVERYONE { "every agent".to_string() } else { short_name(&q.target) };
+        // the controls: FILE IT, CANCEL
+        let mut x = mx + mw;
+        font(cr, face, 16.0, false);
+        let ready = !q.text.trim().is_empty() && !q.busy;
+        let label_file = if q.busy { "WORKING…" } else { "FILE IT" };
+        let mut qbuttons = vec![("CANCEL", Hit::QaCancel, RED), (label_file, Hit::QaSubmit, if ready { ORANGE } else { (0.45, 0.32, 0.24) })];
+        // a touch screen: the keyboard and TALK for the report
+        if self.touch.is_some() || self.osk {
+            qbuttons.insert(1, ("KEYS", Hit::Keys, if self.osk { AMBER } else { LILAC }));
+        }
+        if !self.sttme.is_empty() {
+            qbuttons.insert(1, (if self.talk.is_some() { "LISTENING" } else if self.transcribing { "HEARING" } else { "TALK" }, Hit::Talk, if self.transcribing { AMBER } else { GREEN }));
+        }
+        for (label, hit, color) in qbuttons {
+            let bw = text_w(cr, label) + 32.0;
+            x -= bw;
+            rounded(cr, x, fy + 14.0, bw, 32.0, 16.0);
+            set(cr, color);
+            let _ = cr.fill();
+            self.flash_r(cr, x, fy + 14.0, bw, 32.0, [16.0; 4]);
+            self.hit(x, fy + 14.0, bw, 32.0, hit);
+            set(cr, BLACK);
+            cr.move_to(x + 16.0, fy + 36.0);
+            let _ = show_m(cr, label);
+            x -= GUT;
+        }
+        font(cr, face, if lcars { 24.0 } else { 16.0 }, !lcars);
+        set(cr, ORANGE);
+        let title = format!("FILE A BUG  ·  TO {}", if lcars { to.to_uppercase() } else { to.clone() });
+        cr.move_to(mx, fy + 38.0);
+        let _ = show_m(cr, &ellipsize(cr, &title, x - mx - 16.0));
+        cr.rectangle(mx, fy + 56.0, mw, 2.0);
+        let _ = cr.fill();
+        // who it goes to: every agent on the bus, the chosen one in amber
+        font(cr, face, 14.0, false);
+        set(cr, DIM);
+        cr.move_to(mx, fy + 86.0);
+        let _ = show_m(cr, "TO");
+        let mut px = mx + 34.0;
+        let mut py = fy + 68.0;
+        for (i, t) in self.targets().iter().enumerate().filter(|(_, t)| *t != EVERYONE) {
+            let label = t.split('.').skip(3).collect::<Vec<_>>().join(".");
+            let host = t.split('.').nth(2).unwrap_or("");
+            let label = format!("{} · {}", if label.is_empty() { t.clone() } else { label }, host);
+            let label = if lcars { label.to_uppercase() } else { label };
+            font(cr, face, 14.0, false);
+            let bw = text_w(cr, &label) + 28.0;
+            if px + bw > mx + mw {
+                px = mx + 34.0;
+                py += 30.0;
+            }
+            let on = *t == q.target;
+            rounded(cr, px, py, bw, 26.0, 13.0);
+            set(cr, if on { AMBER } else { TARGET_COLORS[i % TARGET_COLORS.len()] });
+            let _ = cr.fill();
+            if !on {
+                // the others dimmed, so the chosen one stands out
+                cr.set_source_rgba(0.0, 0.0, 0.0, 0.45);
+                rounded(cr, px, py, bw, 26.0, 13.0);
+                let _ = cr.fill();
+            }
+            self.flash_r(cr, px, py, bw, 26.0, [13.0; 4]);
+            self.hit(px, py, bw, 26.0, Hit::QaTarget(t.clone()));
+            set(cr, BLACK);
+            cr.move_to(px + 14.0, py + 18.0);
+            let _ = show_m(cr, &label);
+            px += bw + GUT;
+        }
+        // the report's text
+        let ty = py + 40.0;
+        font(cr, body(), 15.0, false);
+        let rows = edit_rows(cr, &q.text, mw - 36.0);
+        let qc = q.caret.min(q.text.len());
+        let at = rows.iter().position(|(a, b)| *a <= qc && qc <= *b).unwrap_or(rows.len().saturating_sub(1));
+        let first = if rows.len() <= 8 { 0 } else { at.saturating_sub(7).min(rows.len() - 8) };
+        let shown: Vec<(usize, usize)> = rows.into_iter().skip(first).take(8).collect();
+        let th = (shown.len() as f64 * 21.0 + 24.0).max(96.0);
+        rounded(cr, mx, ty, mw, th, 16.0);
+        set(cr, SURFACE2);
+        let _ = cr.fill_preserve();
+        set(cr, ORANGE);
+        cr.set_line_width(2.0);
+        let _ = cr.stroke();
+        self.hit(mx, ty, mw, th, Hit::QaText);
+        if q.text.is_empty() {
+            font(cr, face, 15.0, false);
+            set(cr, DIM);
+            cr.move_to(mx + 18.0, ty + 28.0);
+            let _ = show_m(cr, &ellipsize(cr, "WHAT IS WRONG  ·  ENTER NEW LINE  ·  CTRL+ENTER FILES IT  ·  CTRL+V PASTES A PICTURE  ·  ESC CANCELS", mw - 36.0));
+        } else {
+            font(cr, body(), 15.0, false);
+            let mut ly = ty + 26.0;
+            for (a, b) in &shown {
+                let row = &q.text[*a..*b];
+                set(cr, TEXT);
+                cr.move_to(mx + 18.0, ly);
+                let _ = show_m(cr, row);
+                if *a <= qc && qc <= *b {
+                    set(cr, ORANGE);
+                    cr.rectangle(mx + 18.0 + text_w(cr, &row[..qc - a]), ly - 15.0, 2.0, 19.0);
+                    let _ = cr.fill();
+                }
+                ly += 21.0;
+            }
+        }
+        // the screenshots and files
+        let ay = ty + th + 16.0;
+        font(cr, face, 15.0, false);
+        set(cr, DIM);
+        cr.move_to(mx, ay + 14.0);
+        let _ = show_m(cr, "ATTACHED");
+        let mut x = mx;
+        let row_y = ay + 24.0;
+        for (i, f) in q.files.iter().enumerate() {
+            let (tw, th2) = (132.0, 84.0);
+            if x + tw > mx + mw - 170.0 {
+                break;
+            }
+            rounded(cr, x, row_y, tw, th2, 8.0);
+            set(cr, SURFACE2);
+            let _ = cr.fill();
+            if is_image(f) {
+                self.hit(x, row_y, tw, th2, Hit::QaMark(i));
+                let (dw, dh) = (self.image_w(f, tw - 8.0, th2 - 8.0), self.image_h(f, tw - 8.0, th2 - 8.0));
+                self.draw_image(cr, f, x + (tw - dw) / 2.0, row_y + (th2 - dh) / 2.0, tw - 8.0, th2 - 8.0);
+            } else {
+                font(cr, face, 13.0, false);
+                set(cr, AMBER);
+                let name = f.file_name().map(|n| n.to_string_lossy().to_uppercase()).unwrap_or_default();
+                cr.move_to(x + 8.0, row_y + 46.0);
+                let _ = show_m(cr, &ellipsize(cr, &name, tw - 16.0));
+            }
+            // its remove button
+            rounded(cr, x + tw - 26.0, row_y + 4.0, 22.0, 22.0, 11.0);
+            set(cr, RED);
+            let _ = cr.fill();
+            self.hit(x + tw - 26.0, row_y + 4.0, 22.0, 22.0, Hit::QaRemove(i));
+            font(cr, face, 14.0, false);
+            set(cr, BLACK);
+            cr.move_to(x + tw - 19.0, row_y + 20.0);
+            let _ = show_m(cr, "X");
+            x += tw + GUT;
+        }
+        let sb = "+ SCREENSHOT";
+        font(cr, face, 15.0, false);
+        let sw = text_w(cr, sb) + 32.0;
+        rounded(cr, mx + mw - sw, row_y + 26.0, sw, 32.0, 16.0);
+        set(cr, if q.busy { DIM } else { BLUE });
+        let _ = cr.fill();
+        self.flash_r(cr, mx + mw - sw, row_y + 26.0, sw, 32.0, [16.0; 4]);
+        self.hit(mx + mw - sw, row_y + 26.0, sw, 32.0, Hit::QaScreen);
+        set(cr, BLACK);
+        cr.move_to(mx + mw - sw + 16.0, row_y + 48.0);
+        let _ = show_m(cr, sb);
+        // the reports filed so far
+        let ly = row_y + 84.0 + 26.0;
+        font(cr, face, 15.0, false);
+        set(cr, DIM);
+        cr.move_to(mx, ly);
+        let _ = show_m(cr, &format!("FILED TO {}", to.to_uppercase()));
+        set(cr, SURFACE2);
+        cr.rectangle(mx, ly + 8.0, mw, 1.0);
+        let _ = cr.fill();
+        let mut y = ly + 16.0;
+        match &q.bugs {
+            None => {
+                set(cr, DIM);
+                cr.move_to(mx, y + 20.0);
+                let _ = show_m(cr, "READING…");
+            }
+            Some(v) if v.is_empty() => {
+                set(cr, DIM);
+                cr.move_to(mx, y + 20.0);
+                let _ = show_m(cr, "NONE YET");
+            }
+            Some(v) => {
+                for b in v.iter().rev() {
+                    if y + 30.0 > fy + fh - 10.0 {
+                        break;
+                    }
+                    let st = b["status"].as_str().unwrap_or("open");
+                    let id = b["id"].as_str().unwrap_or("").to_string();
+                    let first = b["text"].as_str().unwrap_or("").lines().next().unwrap_or("").to_string();
+                    let color = match st {
+                        "tracking" => BLUE,
+                        "question" => ROSE,
+                        "done" => GREEN,
+                        _ => AMBER,
+                    };
+                    self.hit(mx, y, mw, 28.0, Hit::QaBug(id.clone()));
+                    font(cr, face, 14.0, false);
+                    let sl = st.to_uppercase();
+                    let pw = 96.0;
+                    rounded(cr, mx, y + 3.0, pw, 22.0, 11.0);
+                    set(cr, color);
+                    let _ = cr.fill();
+                    set(cr, BLACK);
+                    cr.move_to(mx + (pw - text_w(cr, &sl)) / 2.0, y + 19.0);
+                    let _ = show_m(cr, &sl);
+                    font(cr, body(), 14.0, false);
+                    set(cr, TEXT);
+                    cr.move_to(mx + pw + 14.0, y + 19.0);
+                    let _ = show_m(cr, &ellipsize(cr, &first, mw - pw - 200.0));
+                    font(cr, body(), 11.0, false);
+                    set(cr, DIM);
+                    cr.move_to(mx + mw - text_w(cr, &id), y + 19.0);
+                    let _ = show_m(cr, &id);
+                    y += 30.0;
+                }
+            }
+        }
+        if t < 0.68 {
+            let r = (t / 0.68).clamp(0.0, 1.0);
+            let b = if r < 0.55 { 0.58 + 0.54 * ease_out(r / 0.55) } else { 1.12 - 0.12 * ease_out((r - 0.55) / 0.45) };
+            if b < 1.0 {
+                cr.set_source_rgba(0.0, 0.0, 0.0, 1.0 - b);
+            } else {
+                cr.set_source_rgba(1.0, 1.0, 1.0, (b - 1.0) * 0.5);
+            }
+            cr.rectangle(fx, fy, fw, fh);
+            let _ = cr.fill();
+        }
+    }
+
+    /// The width a picture takes drawn to fit (mw, mh).
+    fn image_w(&self, p: &PathBuf, mw: f64, mh: f64) -> f64 {
+        self.image(p).map(|i| i.width() as f64 * (mw / i.width() as f64).min(mh / i.height() as f64).min(1.0)).unwrap_or(0.0)
+    }
+
+    /// A square Hull button: its colour, its label at its bottom right, white while pressed.
+    #[allow(clippy::too_many_arguments)]
+    fn segment(&self, cr: &Cr, x: f64, y: f64, w: f64, h: f64, color: (f64, f64, f64), label: &str, size: f64, hit: Hit) {
+        cr.rectangle(x, y, w, h);
+        set(cr, color);
+        let _ = cr.fill();
+        self.flash(cr, x, y, w, h);
+        font(cr, LCARS_FONT, size, false);
+        set(cr, BLACK);
+        cr.move_to(x + w - 12.0 - text_w(cr, label), y + h - 9.0);
+        let _ = show_m(cr, label);
+        self.hit(x, y, w, h, hit);
+    }
+
+    /// White while pressed, with a glow round it (LCARS's press: no lasting "selected" look); fading once let go.
+    fn flash(&self, cr: &Cr, x: f64, y: f64, w: f64, h: f64) {
+        self.flash_r(cr, x, y, w, h, [0.0; 4]);
+    }
+
+    /// The press flash in the button's own shape (its corners' radii: a rounded button stays rounded when lit)
+    fn flash_r(&self, cr: &Cr, x: f64, y: f64, w: f64, h: f64, radii: [f64; 4]) {
+        if let Some(((px, py, pw, ph), t)) = self.pressed {
+            let near = |a: f64, b: f64| (a - b).abs() < 0.5;
+            if near(px, x) && near(py, y) && near(pw, w) && near(ph, h) {
+                let a = if self.held { 1.0 } else { 1.0 - ease_out((t.elapsed().as_secs_f64() / 0.26).min(1.0)) };
+                if a <= 0.0 {
+                    return;
+                }
+                // the glow: soft white rings outside the button
+                for k in 1..=4 {
+                    let g = k as f64 * 2.5;
+                    rounded(cr, x - g, y - g, w + 2.0 * g, h + 2.0 * g, (h / 2.0).min(10.0) + g);
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.10 * a / k as f64);
+                    let _ = cr.fill();
+                }
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.95 * a);
+                rounded_corners(cr, x, y, w, h, radii);
+                let _ = cr.fill();
+            }
+        }
+    }
+
+    /// The colour a sender's messages carry: its target colour, lilac for the rest.
+    fn color_of(&self, from: &str) -> (f64, f64, f64) {
+        self.targets().iter().position(|t| t == from).map(|i| TARGET_COLORS[i % TARGET_COLORS.len()]).unwrap_or(if from.starts_with("panel.") { AMBER } else { LILAC })
+    }
+
+    /// The menu: the theme and the scale, and closing the panel (both themes).
+    fn paint_menu(&self, cr: &Cr, w: f64) {
+        let lcars = self.theme == Theme::Lcars;
+        let face = if lcars { LCARS_FONT } else { "Sans" };
+        let (mw, row) = (230.0, 32.0);
+        let items: Vec<(String, Hit, bool)> = vec![
+            ("THEME: LCARS".into(), Hit::SetTheme(Theme::Lcars), self.theme == Theme::Lcars),
+            ("THEME: DARK".into(), Hit::SetTheme(Theme::Dark), self.theme == Theme::Dark),
+        ]
+        .into_iter()
+        .chain(ZOOMS.iter().map(|z| (format!("SCALE {}%", (z * 100.0).round()), Hit::SetZoom(*z), (self.zoom - z).abs() < 0.01)))
+        .chain(std::iter::once((if self.pinned { "UNPIN: AN OVERLAY".to_string() } else { "PIN AS A WINDOW".to_string() }, Hit::Pin, self.pinned)))
+        .chain(std::iter::once((if self.full { "EXIT FULL SCREEN".to_string() } else { "FULL SCREEN (F11)".to_string() }, Hit::Full, self.full)))
+        .chain(std::iter::once(("CLOSE PANEL".to_string(), Hit::Close, false)))
+        .collect();
+        let (x, y0) = (w - 18.0 - mw, 58.0);
+        let mh = items.len() as f64 * row + 16.0;
+        rounded(cr, x, y0, mw, mh, if lcars { 14.0 } else { 10.0 });
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.97);
+        let _ = cr.fill_preserve();
+        if lcars { set(cr, BLUE) } else { cr.set_source_rgba(accent().0, accent().1, accent().2, 0.8) }
+        cr.set_line_width(2.0);
+        let _ = cr.stroke();
+        for (i, (label, hit, on)) in items.into_iter().enumerate() {
+            let y = y0 + 8.0 + i as f64 * row;
+            self.hit(x + 6.0, y, mw - 12.0, row - 4.0, hit);
+            if lcars {
+                rounded(cr, x + 8.0, y + 2.0, mw - 16.0, row - 6.0, (row - 6.0) / 2.0);
+                set(cr, if on { AMBER } else if i % 2 == 0 { LILAC } else { BLUE });
+                let _ = cr.fill();
+                cr.set_source_rgb(0.0, 0.0, 0.0);
+            } else {
+                if on {
+                    rounded(cr, x + 8.0, y + 2.0, mw - 16.0, row - 6.0, 6.0);
+                    cr.set_source_rgba(accent().0, accent().1, accent().2, 0.35);
+                    let _ = cr.fill();
+                }
+                cr.set_source_rgb(0.92, 0.94, 0.98);
+            }
+            font(cr, face, if lcars { 17.0 } else { 13.0 }, false);
+            let label = if lcars { label } else { title_case(&label) };
+            cr.move_to(x + 22.0, y + row - 12.0);
+            let _ = show_m(cr, &label);
+        }
+    }
+
+    /// The targets: everyone, then each agent but this widget itself.
+    fn targets(&self) -> Vec<String> {
+        let mut t = vec![EVERYONE.to_string()];
+        t.extend(self.snap.agents.iter().filter(|a| a.name != self.me && a.name.starts_with("agent.")).map(|a| a.name.clone()));
+        t
+    }
+
+    fn send(&mut self) {
+        let text = self.input.trim().to_string();
+        // the panel's own commands (not sent): /name NAME
+        if let Some(n) = text.strip_prefix("/name") {
+            let n = n.trim().to_string();
+            save_name(&n);
+            self.user_name = n.clone();
+            self.status = if n.is_empty() { "your name is cleared (shown as you)".into() } else { format!("your name is {n}") };
+            self.input.clear();
+            self.caret = 0;
+            return;
+        }
+        let attach = self.attach.take();
+        if text.is_empty() && attach.is_none() {
+            return;
+        }
+        let targets = self.targets();
+        let target = targets.get(self.selected).cloned().unwrap_or_else(|| EVERYONE.into());
+        let script = home().join("Scripts/pubsub_pub.sh");
+        let work = is_work();
+        let from = if self.me.is_empty() { format!("user.{}", host_label()) } else { self.me.clone() };
+        let tx = self.tx.clone();
+        self.status = format!("sending to {target}…");
+        self.input.clear();
+        self.caret = 0;
+        std::thread::spawn(move || {
+            // the file first (an agent reads the picture, then what is said about it), then the text
+            let mut out = Ok(std::process::Output { status: std::process::ExitStatus::default(), stdout: vec![], stderr: vec![] });
+            if let Some(f) = &attach {
+                out = Command::new(&script).env("RMQ_SPACE", space_name(work)).arg(&target).arg(f).arg("--from").arg(&from).output();
+            }
+            if !text.is_empty() && out.as_ref().is_ok_and(|o| o.status.success()) {
+                out = Command::new(&script).env("RMQ_SPACE", space_name(work)).arg(&target).arg(&text).arg("--from").arg(&from).output();
+            }
+            if out.as_ref().is_ok_and(|o| o.status.success()) && !from.is_empty() {
+                let log = inbox_dir(work).join(format!("{from}.jsonl"));
+                let ts = now_secs() as i64;
+                let mut lines = String::new();
+                if let Some(f) = &attach {
+                    let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    lines += &format!("{}\n", serde_json::json!({"ts": ts, "from": from, "kind": format!("file:{name}"), "to": target, "file": f, "body": format!("(file {name})")}));
+                }
+                if !text.is_empty() {
+                    lines += &format!("{}\n", serde_json::json!({"ts": ts, "from": from, "kind": "text", "to": target, "body": text}));
+                }
+                use std::io::Write;
+                if let Ok(mut fh) = fs::OpenOptions::new().create(true).append(true).open(&log) {
+                    let _ = fh.write_all(lines.as_bytes());
+                }
+            }
+            let msg = match out {
+                Ok(o) => {
+                    let said = String::from_utf8_lossy(if o.status.success() { &o.stdout } else { &o.stderr }).trim().replace('\n', "; ");
+                    if o.status.success() { said } else { format!("not sent: {said}") }
+                }
+                Err(e) => format!("not sent: {}: {e}", script.display()),
+            };
+            let _ = tx.send(Msg::Sent(msg));
+        });
+    }
+
+    /// The conversation a message belongs to: with the agent who sent it, or the one it was sent to; "everyone" for
+    /// broadcasts and for agents no longer on the bus.
+    fn chat_of(&self, e: &Entry, targets: &[String]) -> String {
+        let other = if e.from == self.me { &e.to } else { &e.from };
+        if targets.iter().any(|t| t == other) { other.clone() } else { EVERYONE.to_string() }
+    }
+
+    /// The conversation shown: the selected target's.
+    fn chat(&self) -> String {
+        self.targets().get(self.selected).cloned().unwrap_or_else(|| EVERYONE.into())
+    }
+
+    /// Messages in a conversation after it was last read.
+    fn unread(&self, chat: &str, targets: &[String]) -> usize {
+        let upto = self.seen.get(chat).copied().unwrap_or(self.started);
+        self.msgs.iter().filter(|e| e.from != self.me && e.ts > upto && self.chat_of(e, targets) == chat).count()
+    }
+
+    /// What the message list shows: the selected target's conversation, or (LIVE) everything going by.
+    fn cards(&self) -> Vec<Card> {
+        let targets = self.targets();
+        let chat = self.chat();
+        let mine: Vec<Entry>;
+        let list = if self.live {
+            &self.traffic
+        } else {
+            mine = self.msgs.iter().filter(|e| self.chat_of(e, &targets) == chat).cloned().collect();
+            &mine
+        };
+        list.iter()
+            .map(|e| Card {
+                time: clock(e.ts),
+                title: if e.from == self.me {
+                    format!("{}  →  {}", if self.user_name.is_empty() { "you" } else { &self.user_name }, short_to(&e.to))
+                } else if self.live {
+                    format!("{}  →  {}", short_name(&e.from), short_to(&e.to))
+                } else {
+                    short_name(&e.from)
+                },
+                body: if e.image().is_some() && e.body.starts_with("(file ") { String::new() } else { e.body.clone() },
+                from: e.from.clone(),
+                image: e.image().cloned(),
+                file: e.file.clone(),
+                mine: e.from == self.me,
+            })
+            .collect()
+    }
+
+    /// The panel's inbox name in a space
+    fn me_of(&self, work: bool) -> &str {
+        if work { &self.me_work } else { &self.me_personal }
+    }
+
+    fn reload_messages(&mut self) {
+        self.msgs = self.read_messages();
+    }
+
+    /// The panel's inbox file, its last 30 messages.
+    fn read_messages(&self) -> Vec<Entry> {
+        if self.me.is_empty() {
+            return vec![];
+        }
+        let path = inbox_dir(is_work()).join(format!("{}.jsonl", self.me));
+        let text = fs::read_to_string(path).unwrap_or_default();
+        let mut v: Vec<Entry> = text.lines().rev().take(200).filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).map(|v| Entry::from_json(&v)).collect();
+        v.reverse();
+        v
+    }
+
+    /// A picture, decoded once and kept (at most 640 px a side), as cairo draws it.
+    fn image(&self, p: &PathBuf) -> Option<ImageSurface> {
+        self.image_max(p, 640)
+    }
+
+    /// A picture at most `max` px a side, decoded once and kept.
+    fn image_max(&self, p: &PathBuf, max: u32) -> Option<ImageSurface> {
+        let key = PathBuf::from(format!("{}#{max}", p.display()));
+        if let Some(s) = self.images.borrow().get(&key) {
+            return s.clone();
+        }
+        let surf = image::open(p).ok().map(|i| i.thumbnail(max, max).to_rgba8()).and_then(|img| {
+            let (w, h) = (img.width() as i32, img.height() as i32);
+            let mut surf = ImageSurface::create(Format::ARgb32, w, h).ok()?;
+            let stride = surf.stride() as usize;
+            {
+                let mut data = surf.data().ok()?;
+                for (y, row) in img.rows().enumerate() {
+                    for (x, px) in row.enumerate() {
+                        let [r, g, b, a] = px.0;
+                        let pm = |c: u8| ((c as u16 * a as u16) / 255) as u8;
+                        let o = y * stride + x * 4;
+                        data[o..o + 4].copy_from_slice(&[pm(b), pm(g), pm(r), a]);
+                    }
+                }
+            }
+            Some(surf)
+        });
+        self.images.borrow_mut().insert(key, surf.clone());
+        surf
+    }
+
+    /// Draw a picture to fit (x, y, mw, mh), its aspect kept; its drawn size.
+    fn draw_image(&self, cr: &Cr, p: &PathBuf, x: f64, y: f64, mw: f64, mh: f64) -> (f64, f64) {
+        let Some(img) = self.image(p) else { return (0.0, 0.0) };
+        let (iw, ih) = (img.width() as f64, img.height() as f64);
+        let k = (mw / iw).min(mh / ih).min(1.0);
+        let _ = cr.save();
+        cr.rectangle(x, y, iw * k, ih * k);
+        cr.clip();
+        cr.translate(x, y);
+        cr.scale(k, k);
+        let _ = cr.set_source_surface(&img, 0.0, 0.0);
+        let _ = cr.paint();
+        let _ = cr.restore();
+        (iw * k, ih * k)
+    }
+
+    /// The height a picture takes drawn to fit (mw, mh).
+    fn image_h(&self, p: &PathBuf, mw: f64, mh: f64) -> f64 {
+        self.image(p).map(|i| i.height() as f64 * (mw / i.width() as f64).min(mh / i.height() as f64).min(1.0)).unwrap_or(0.0)
+    }
+
+    /// Ctrl+V: a picture on the clipboard is attached; a file's path is attached; text is typed.
+    fn paste(&mut self) {
+        let types = Command::new("wl-paste").arg("--list-types").output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+        let types: Vec<&str> = types.lines().collect();
+        let pick = ["image/png", "image/jpeg", "image/webp", "image/gif"].into_iter().find(|t| types.contains(t));
+        if let Some(t) = pick {
+            let dir = home().join(".cache/agent-inbox/outbox");
+            let _ = fs::create_dir_all(&dir);
+            let ext = t.trim_start_matches("image/").replace("jpeg", "jpg");
+            let path = dir.join(format!("pasted-{}.{ext}", now_secs()));
+            if let Ok(o) = Command::new("wl-paste").args(["--no-newline", "--type", t]).output() {
+                if o.status.success() && !o.stdout.is_empty() && fs::write(&path, &o.stdout).is_ok() {
+                    self.attach = Some(path);
+                    self.status = "a picture is attached: Enter sends it".into();
+                    return;
+                }
+            }
+        }
+        let text = Command::new("wl-paste").arg("--no-newline").output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+        let as_path = text.trim().trim_start_matches("file://").to_string();
+        if !as_path.is_empty() && !as_path.contains('\n') && std::path::Path::new(&as_path).is_file() {
+            self.attach = Some(PathBuf::from(&as_path));
+            self.status = "a file is attached: Enter sends it".into();
+        } else {
+            let text = text.replace('\r', "").replace('\t', "    ");
+            if text.chars().count() > 800 || text.lines().count() > 12 {
+                // a large paste goes as a file, referenced in the message
+                let dir = home().join(".cache/agent-inbox/outbox");
+                let _ = fs::create_dir_all(&dir);
+                let name = format!("pasted-{}.md", now_secs());
+                let path = dir.join(&name);
+                if fs::write(&path, &text).is_ok() {
+                    self.attach = Some(path);
+                    let sep = if self.caret > 0 && !self.input[..self.caret].ends_with(' ') { " " } else { "" };
+                    self.insert(&format!("{sep}(the pasted text is attached: {name}) "));
+                    self.status = format!("{} lines pasted as an attachment", text.lines().count());
+                    return;
+                }
+            }
+            self.insert(&text);
+        }
+    }
+
+    /// Fractional scaling for a new surface: the compositor says its scale; a viewport maps the buffer onto it.
+    fn attach_scaling(&mut self, surface: &wl_surface::WlSurface) {
+        if let (Some(m), Some(vp)) = (&self.frac_mgr, &self.viewporter) {
+            self.frac_obj = Some(m.get_fractional_scale(surface, &self.qh, ()));
+            self.viewport = Some(vp.get_viewport(surface, &self.qh, ()));
+        }
+    }
+
+    /// The panel's surface, whichever it is now.
+    fn surface(&self) -> Option<wl_surface::WlSurface> {
+        self.window.as_ref().map(|w| w.wl_surface().clone()).or_else(|| self.layer.as_ref().map(|l| l.wl_surface().clone()))
+    }
+
+    /// Something is moving: frames are drawn ~60 a second until it settles.
+    fn animating(&self) -> bool {
+        let now = std::time::Instant::now();
+        self.anim.is_some()
+            || self.menu_t.is_some_and(|t| now.duration_since(t) < Duration::from_millis(720))
+            || (self.scroll_to.get() - self.scroll_px.get()).abs() > 0.01
+            || self.rail_t.get().is_some_and(|t| now.duration_since(t) < Duration::from_millis(420))
+            || (!self.held && self.pressed.is_some_and(|(_, t)| now.duration_since(t) < Duration::from_millis(260)))
+            || now.duration_since(self.chrome.2) < Duration::from_millis(520)
+            || self.talk.is_some()
+            || self.repeat.is_some()
+    }
+
+    /// The hull's colour now: the selected agent's, eased in over half a second.
+    fn chrome_now(&self) -> (f64, f64, f64) {
+        // WORK: the frame is red whatever is selected
+        if is_work() {
+            return WORK_RED;
+        }
+        let (a, b, t0) = self.chrome;
+        let t = (t0.elapsed().as_secs_f64() / 0.5).clamp(0.0, 1.0);
+        let e = t * t * (3.0 - 2.0 * t);
+        (a.0 + (b.0 - a.0) * e, a.1 + (b.1 - a.1) * e, a.2 + (b.2 - a.2) * e)
+    }
+
+    fn draw(&mut self) {
+        if !self.configured {
+            return;
+        }
+        MENU_OPEN.store(self.menu_open && self.surface().is_some(), Ordering::Relaxed);
+        if !self.menu_open {
+            self.menu_scroll = 0.0;
+        }
+        // the conversation on screen is read
+        if !self.live && self.surface().is_some() {
+            let chat = self.chat();
+            let targets = self.targets();
+            if let Some(last) = self.msgs.iter().filter(|e| self.chat_of(e, &targets) == chat).map(|e| e.ts).max() {
+                self.seen.insert(chat, last);
+            }
+        }
+        // the active child lends its colour to the hull: ease to the selected target's
+        // (LIVE lends its green: the whole Hull says the traffic view is on)
+        let want = if self.live { GREEN } else { TARGET_COLORS[self.selected % TARGET_COLORS.len()] };
+        if want != self.chrome.1 {
+            self.chrome = (self.chrome_now(), want, std::time::Instant::now());
+        }
+        let k = self.scale.max(1);
+        let (w, h) = (self.width as i32, self.height as i32);
+        // at the compositor's own (fractional) scale when it says one, through the viewport; else whole-number scale
+        let frac = if self.viewport.is_some() && self.frac > 0.0 { Some(self.frac) } else { None };
+        let f = frac.unwrap_or(k as f64);
+        let (bw, bh) = ((w as f64 * f).round() as i32, (h as f64 * f).round() as i32);
+        let Ok((buffer, canvas)) = self.pool.create_buffer(bw, bh, bw * 4, wl_shm::Format::Argb8888) else { return };
+        // SAFETY: the canvas outlives the cairo surface, which is flushed and dropped before the buffer is attached
+        let canvas: &'static mut [u8] = unsafe { std::mem::transmute(canvas) };
+        {
+            let surface = ImageSurface::create_for_data(canvas, Format::ARgb32, bw, bh, bw * 4).expect("cairo surface");
+            let cr = Cr::new(&surface).expect("cairo context");
+            let z = f * self.zoom;
+            cr.scale(z, z);
+            let t0 = std::time::Instant::now();
+            self.paint(&cr, self.width as f64 / self.zoom, self.height as f64 / self.zoom);
+            surface.flush();
+            // AGENTS_WIDGET_PROFILE=1: how long each frame takes to paint (a slow machine: what to make cheaper)
+            if std::env::var_os("AGENTS_WIDGET_PROFILE").is_some() {
+                eprintln!("paint {bw}x{bh}: {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            // AGENTS_WIDGET_DUMP=<file.png>: every frame drawn, saved (to see what the panel shows)
+            if let Ok(path) = std::env::var("AGENTS_WIDGET_DUMP") {
+                drop(cr);
+                // whole frames only: written beside it, then renamed over it
+                let tmp = format!("{path}.tmp");
+                if let Ok(mut f) = fs::File::create(&tmp) {
+                    if surface.write_to_png(&mut f).is_ok() {
+                        let _ = fs::rename(&tmp, &path);
+                    }
+                }
+            }
+        }
+        let Some(s) = self.surface() else { return };
+        if frac.is_some() {
+            s.set_buffer_scale(1);
+            if let Some(vp) = &self.viewport {
+                vp.set_destination(w, h);
+            }
+        } else {
+            s.set_buffer_scale(k);
+        }
+        // attach_to marks the buffer busy until the compositor releases it, so its memory is not drawn over meanwhile
+        // (a plain attach let the next frame reuse the memory on screen: the panel flickered while typing)
+        if buffer.attach_to(&s).is_err() {
+            return;
+        }
+        s.damage_buffer(0, 0, bw, bh);
+        s.commit();
+        self.needs_redraw = false;
+        self.last_draw = std::time::Instant::now();
+    }
+
+    fn paint_dark(&self, cr: &Cr, w: f64, h: f64) {
+        let pad = 22.0;
+        cr.set_operator(cairo::Operator::Source);
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.0);
+        let _ = cr.paint();
+        cr.set_operator(cairo::Operator::Over);
+        rounded(cr, 0.5, 0.5, w - 1.0, h - 1.0, 16.0);
+        cr.set_source_rgba(0.09, 0.10, 0.13, 0.99);
+        let _ = cr.fill_preserve();
+        cr.set_source_rgba(accent().0, accent().1, accent().2, 0.6);
+        cr.set_line_width(1.0);
+        let _ = cr.stroke();
+
+        // the title, this panel's address, the nodes
+        font(cr, "Sans", 20.0, true);
+        cr.set_source_rgb(0.92, 0.94, 0.98);
+        cr.move_to(pad, pad + 18.0);
+        let _ = show_m(cr, "Agent bus");
+        let mut x = pad + 128.0;
+        font(cr, "Sans", 12.0, false);
+        for (name, up) in &self.snap.nodes {
+            cr.set_source_rgb(if *up { 0.30 } else { 0.85 }, if *up { 0.80 } else { 0.30 }, 0.40);
+            cr.arc(x + 4.0, pad + 13.0, 4.0, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
+            cr.set_source_rgb(0.62, 0.66, 0.74);
+            cr.move_to(x + 12.0, pad + 17.0);
+            let _ = show_m(cr, name);
+            x += 22.0 + text_w(cr, name);
+        }
+        // the menu button, and this panel's address beside it
+        let (bw, bx) = (64.0, w - pad - 64.0);
+        rounded(cr, bx, pad, bw, 26.0, 8.0);
+        cr.set_source_rgba(accent().0, accent().1, accent().2, if self.menu_open { 0.55 } else { 0.25 });
+        let _ = cr.fill();
+        font(cr, "Sans", 13.0, true);
+        cr.set_source_rgb(0.92, 0.94, 0.98);
+        cr.move_to(bx + (bw - text_w(cr, "Menu")) / 2.0, pad + 18.0);
+        let _ = show_m(cr, "Menu");
+        self.hit(bx, pad, bw, 26.0, Hit::Menu);
+        let (pw, px) = (64.0, bx - 72.0);
+        rounded(cr, px, pad, pw, 26.0, 8.0);
+        cr.set_source_rgba(accent().0, accent().1, accent().2, if self.pinned { 0.55 } else { 0.25 });
+        let _ = cr.fill();
+        font(cr, "Sans", 13.0, true);
+        cr.set_source_rgb(0.92, 0.94, 0.98);
+        let pl = if self.pinned { "Unpin" } else { "Pin" };
+        cr.move_to(px + (pw - text_w(cr, pl)) / 2.0, pad + 18.0);
+        let _ = show_m(cr, pl);
+        self.hit(px, pad, pw, 26.0, Hit::Pin);
+        let (fw, fx) = (64.0, px - 72.0);
+        rounded(cr, fx, pad, fw, 26.0, 8.0);
+        cr.set_source_rgba(accent().0, accent().1, accent().2, if self.full { 0.55 } else { 0.25 });
+        let _ = cr.fill();
+        font(cr, "Sans", 13.0, true);
+        cr.set_source_rgb(0.92, 0.94, 0.98);
+        let fl = if self.full { "Exit full" } else { "Full" };
+        cr.move_to(fx + (fw - text_w(cr, fl)) / 2.0, pad + 18.0);
+        let _ = show_m(cr, fl);
+        self.hit(fx, pad, fw, 26.0, Hit::Full);
+        let (qw, qx) = (48.0, fx - 56.0);
+        rounded(cr, qx, pad, qw, 26.0, 8.0);
+        cr.set_source_rgba(0.95, 0.55, 0.30, 0.55);
+        let _ = cr.fill();
+        font(cr, "Sans", 13.0, true);
+        cr.set_source_rgb(1.0, 1.0, 1.0);
+        cr.move_to(qx + (qw - text_w(cr, "QA")) / 2.0, pad + 18.0);
+        let _ = show_m(cr, "QA");
+        self.hit(qx, pad, qw, 26.0, Hit::Qa);
+        let bx = qx;
+        if !self.me.is_empty() {
+            font(cr, "Monospace", 11.0, false);
+            cr.set_source_rgb(0.50, 0.54, 0.62);
+            let tag = format!("you are {}", self.me);
+            cr.move_to(bx - 14.0 - text_w(cr, &tag), pad + 17.0);
+            let _ = show_m(cr, &tag);
+        }
+
+        let top = pad + 46.0;
+        let box_top = h - 84.0;
+        let split = 330.0;
+
+        // ---- left: who a message goes to ----
+        font(cr, "Sans", 11.0, true);
+        cr.set_source_rgb(0.50, 0.54, 0.62);
+        cr.move_to(pad, top);
+        let _ = show_m(cr, "SEND TO");
+        let row = 40.0;
+        let list_top = top + 10.0;
+        let targets = self.targets();
+        let max_rows = ((box_top - 14.0 - list_top) / row).floor().max(1.0) as usize;
+        let first = self.selected.saturating_sub(max_rows.saturating_sub(1));
+        for (i, t) in targets.iter().enumerate().skip(first).take(max_rows) {
+            let y = list_top + (i - first) as f64 * row;
+            self.hit(pad - 8.0, y, split - pad, row - 4.0, Hit::Target(i));
+            if i == self.selected {
+                rounded(cr, pad - 8.0, y, split - pad, row - 4.0, 8.0);
+                cr.set_source_rgba(accent().0, accent().1, accent().2, 0.28);
+        let _ = cr.fill();
+            }
+            let (title, sub) = if t == EVERYONE {
+                ("everyone".to_string(), "every agent with an inbox".to_string())
+            } else {
+                let a = self.snap.agents.iter().find(|a| &a.name == t);
+                (short_name(t), a.map(|a| format!("{} · {}{}", short_dir(&a.dir), a.node, if a.waiting > 0 { format!(" · {} waiting", a.waiting) } else { String::new() })).unwrap_or_default())
+            };
+            let un = if i == self.selected && !self.live { 0 } else { self.unread(t, &targets) };
+            if un > 0 {
+                font(cr, "Sans", 11.0, true);
+                let l = un.to_string();
+                let bw = text_w(cr, &l) + 12.0;
+                rounded(cr, split - 12.0 - bw, y + 6.0, bw, 18.0, 9.0);
+                cr.set_source_rgb(0.95, 0.45, 0.40);
+                let _ = cr.fill();
+                cr.set_source_rgb(1.0, 1.0, 1.0);
+                cr.move_to(split - 12.0 - bw + 6.0, y + 19.0);
+                let _ = show_m(cr, &l);
+            }
+            font(cr, "Sans", 14.0, i == self.selected);
+            cr.set_source_rgb(0.92, 0.94, 0.98);
+            cr.move_to(pad, y + 16.0);
+            let _ = show_m(cr, &ellipsize(cr, &title, split - pad - 12.0));
+            font(cr, "Sans", 11.0, false);
+            cr.set_source_rgb(0.55, 0.59, 0.67);
+            cr.move_to(pad, y + 31.0);
+            let _ = show_m(cr, &ellipsize(cr, &sub, split - pad - 12.0));
+        }
+        if !self.snap.error.is_empty() {
+            font(cr, "Sans", 12.0, false);
+            cr.set_source_rgb(0.95, 0.45, 0.40);
+            cr.move_to(pad, box_top - 20.0);
+            let _ = show_m(cr, &ellipsize(cr, &self.snap.error, split - pad));
+        }
+        // the divider
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.08);
+        cr.rectangle(split + 4.0, top - 10.0, 1.0, box_top - top - 4.0);
+        let _ = cr.fill();
+
+        // ---- right: the messages to this panel, newest at the bottom ----
+        let mx = split + 26.0;
+        let mw = w - mx - pad;
+        // the tabs: the messages to me, the live traffic
+        let mut tx = mx;
+        for (label, live) in [("TO ME", false), ("LIVE", true)] {
+            font(cr, "Sans", 11.0, true);
+            let tw = text_w(cr, label) + 18.0;
+            rounded(cr, tx - 6.0, top - 13.0, tw, 18.0, 9.0);
+            cr.set_source_rgba(accent().0, accent().1, accent().2, if self.live == live { 0.45 } else { 0.12 });
+        let _ = cr.fill();
+            cr.set_source_rgb(0.85, 0.88, 0.94);
+            cr.move_to(tx + 3.0, top);
+            let _ = show_m(cr, label);
+            self.hit(tx - 6.0, top - 13.0, tw, 18.0, Hit::View(live));
+            tx += tw + 6.0;
+        }
+        // the spaces: the one shown lit in its colour
+        tx += 14.0;
+        let blink = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) / 500) % 2 == 0;
+        for work in [false, true] {
+            let mut label = if work { "WORK".to_string() } else { "PERSONAL".to_string() };
+            let shown = is_work() == work;
+            if !shown && self.hidden_unread > 0 {
+                label = format!("{label} {}", self.hidden_unread);
+            }
+            font(cr, "Sans", 11.0, true);
+            let tw = text_w(cr, &label) + 18.0;
+            rounded(cr, tx - 6.0, top - 13.0, tw, 18.0, 9.0);
+            let c = space_color(work);
+            let lit = shown || (self.hidden_unread > 0 && blink);
+            // (WORK mode: the lit one filled red, the other a red outline)
+            cr.set_source_rgba(c.0, c.1, c.2, if lit { 0.85 } else { 0.18 });
+            let _ = cr.fill();
+            if lit { cr.set_source_rgb(0.05, 0.05, 0.08) } else { cr.set_source_rgb(0.85, 0.88, 0.94) }
+            cr.move_to(tx + 3.0, top);
+            let _ = show_m(cr, &label);
+            self.hit(tx - 6.0, top - 13.0, tw, 18.0, Hit::Space(work));
+            tx += tw + 6.0;
+        }
+        let msgs = self.cards();
+        let fresh = self.fresh_until.is_some_and(|t| std::time::Instant::now() < t);
+        let floor = top + 12.0;
+        let mut bottom = box_top - 14.0 - if self.attach.is_some() { 30.0 } else { 0.0 } - if self.scroll > 0 { 30.0 } else { 0.0 };
+        if let Some(a) = &self.attach {
+            font(cr, "Sans", 12.0, false);
+            let name = a.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let label = format!("attached: {name}  ·  Backspace drops it");
+            rounded(cr, mx - 6.0, box_top - 36.0, text_w(cr, &label) + 24.0, 24.0, 12.0);
+            cr.set_source_rgba(0.95, 0.75, 0.25, 0.25);
+            let _ = cr.fill();
+            self.hit(mx - 6.0, box_top - 36.0, text_w(cr, &label) + 24.0, 24.0, Hit::Unattach);
+            cr.set_source_rgb(0.95, 0.90, 0.80);
+            cr.move_to(mx + 6.0, box_top - 20.0);
+            let _ = show_m(cr, &label);
+        }
+        if msgs.is_empty() {
+            font(cr, "Sans", 13.0, false);
+            cr.set_source_rgb(0.55, 0.59, 0.67);
+            cr.move_to(mx, top + 34.0);
+            let _ = show_m(cr, if self.live { "Live: nothing has gone by since the panel opened." } else { "Nothing yet. Agents reach you here with notify_user.sh, or by answering you." });
+        }
+        let line_h = 18.0;
+        let mut shown = 0;
+        for (n, Card { time, title, body, from: _, image, file, mine }) in msgs.iter().enumerate().rev().skip(self.scroll) {
+            let (mx, mw) = if *mine { (mx + 70.0, mw - 70.0) } else { (mx, mw) };
+            let st = self.md_style(13.0);
+            let mut lines = if body.is_empty() { vec![] } else { md::layout(cr, body, mw - 24.0, &st) };
+            lines.truncate(8);
+            let img_h = image.as_ref().map(|p| self.image_h(p, mw - 24.0, 200.0)).unwrap_or(0.0);
+            let card_h = 30.0 + md::height(&lines) + 6.0 + if img_h > 0.0 { img_h + 8.0 } else { 0.0 };
+            let _ = line_h;
+            let y = bottom - card_h;
+            if y < floor && shown > 0 {
+                break;
+            }
+            shown += 1;
+            let newest = n + 1 == msgs.len();
+            self.hit(mx - 6.0, y, mw + 6.0, card_h, Hit::OpenCard(title.clone(), body.clone(), file.clone()));
+            rounded(cr, mx - 6.0, y, mw + 6.0, card_h, 10.0);
+            if newest && fresh {
+                cr.set_source_rgba(0.95, 0.75, 0.25, 0.20);
+            } else {
+                cr.set_source_rgba(1.0, 1.0, 1.0, if newest { 0.07 } else { 0.04 });
+            }
+            let _ = cr.fill();
+            // who (short), and when
+            font(cr, "Sans", 12.0, true);
+            cr.set_source_rgb(accent_light().0, accent_light().1, accent_light().2);
+            cr.move_to(mx + 6.0, y + 19.0);
+            let _ = show_m(cr, &ellipsize(cr, title, mw - 80.0));
+            font(cr, "Sans", 11.0, false);
+            cr.set_source_rgb(0.55, 0.59, 0.67);
+            cr.move_to(mx + mw - 10.0 - text_w(cr, time), y + 19.0);
+            let _ = show_m(cr, time);
+            let mut ty = y + 26.0;
+            for l in &lines {
+                md::draw_line(cr, l, mx + 6.0, ty, mw - 24.0, &st);
+                ty += l.h;
+            }
+            if let Some(p) = image {
+                self.draw_image(cr, p, mx + 6.0, ty + 4.0, mw - 24.0, 200.0);
+            }
+            bottom = y - 8.0;
+        }
+
+        self.hidden_older.set(msgs.len().saturating_sub(self.scroll + shown));
+        font(cr, "Sans", 11.0, true);
+        if self.hidden_older.get() > 0 {
+            let l = format!("{} older above", self.hidden_older.get());
+            cr.set_source_rgb(accent_light().0, accent_light().1, accent_light().2);
+            cr.move_to(mx + mw - text_w(cr, &l), top);
+            let _ = show_m(cr, &l);
+        }
+        if self.scroll > 0 {
+            let l = format!("{} newer below · click", self.scroll);
+            let lw = text_w(cr, &l) + 20.0;
+            rounded(cr, mx + mw - lw, box_top - 34.0, lw, 22.0, 11.0);
+            cr.set_source_rgba(0.95, 0.75, 0.25, 0.85);
+            let _ = cr.fill();
+            self.hit(mx + mw - lw, box_top - 34.0, lw, 22.0, Hit::ToNewest);
+            cr.set_source_rgb(0.1, 0.1, 0.1);
+            cr.move_to(mx + mw - lw + 10.0, box_top - 19.0);
+            let _ = show_m(cr, &l);
+        }
+
+        // ---- the line to type in ----
+        let iy = h - 62.0;
+        let w = w - 90.0; // (SEND to its right)
+        rounded(cr, w - pad + 18.0, iy - 22.0, 72.0, 34.0, 8.0);
+        cr.set_source_rgba(accent().0, accent().1, accent().2, 0.75);
+        let _ = cr.fill();
+        self.hit(w - pad + 18.0, iy - 22.0, 72.0, 34.0, Hit::Send);
+        font(cr, "Sans", 13.0, true);
+        cr.set_source_rgb(1.0, 1.0, 1.0);
+        cr.move_to(w - pad + 18.0 + (72.0 - text_w(cr, "Send")) / 2.0, iy);
+        let _ = show_m(cr, "Send");
+        self.hit(pad - 8.0, iy - 22.0, w - 2.0 * pad + 16.0, 34.0, Hit::Input);
+        rounded(cr, pad - 8.0, iy - 22.0, w - 2.0 * pad + 16.0, 34.0, 8.0);
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.07);
+        let _ = cr.fill_preserve();
+        cr.set_source_rgba(accent().0, accent().1, accent().2, 0.8);
+        let _ = cr.stroke();
+        font(cr, "Sans", 15.0, false);
+        let hint = if self.focused { "type a message · Enter sends · Up/Down picks who · Esc closes" } else { "Super+Z to answer" };
+        let flat = self.input.replace('\n', " ⏎ ");
+        let shown = if self.input.is_empty() { hint } else { &flat };
+        let dim = self.input.is_empty();
+        cr.set_source_rgb(if dim { 0.50 } else { 0.95 }, if dim { 0.54 } else { 0.96 }, if dim { 0.62 } else { 0.99 });
+        cr.move_to(pad, iy);
+        let tail = tail_fit(cr, shown, w - 2.0 * pad - 10.0);
+        let _ = show_m(cr, &tail);
+        if !self.input.is_empty() || self.focused {
+            let cx = pad + if self.input.is_empty() { 0.0 } else { text_w(cr, &tail) + 2.0 };
+            if !self.input.is_empty() {
+                cr.rectangle(cx, iy - 15.0, 2.0, 19.0);
+                let _ = cr.fill();
+            }
+        }
+        font(cr, "Sans", 12.0, false);
+        cr.set_source_rgb(0.62, 0.66, 0.74);
+        cr.move_to(pad, h - 18.0);
+        let to = targets.get(self.selected).map(|t| if t == EVERYONE { "everyone".to_string() } else { short_name(t) }).unwrap_or_default();
+        let foot = if self.status.is_empty() { format!("to: {to}") } else { format!("to: {to}   —   {}", self.status) };
+        let _ = show_m(cr, &ellipsize(cr, &foot, w - 2.0 * pad));
+    }
+
+    fn key(&mut self, ev: KeyEvent) {
+        let was = self.interrupted();
+        if let Some((_, boxes, _)) = self.qa.as_mut().and_then(|q| q.marking.as_mut()).filter(|_| self.viewer.is_none()) {
+            match ev.keysym {
+                Keysym::Escape => {
+                    if let Some(q) = &mut self.qa {
+                        q.marking = None;
+                    }
+                }
+                Keysym::Return | Keysym::KP_Enter => self.mark_done(),
+                _ if self.ctrl && matches!(ev.utf8.as_deref(), Some("z") | Some("\u{1a}")) => {
+                    boxes.pop();
+                }
+                _ => {}
+            }
+            self.needs_redraw = true;
+            return;
+        }
+        if self.qa.is_some() && self.viewer.is_none() && !self.menu_open {
+            // the QA pane has the keys: its own text (Enter is a new line; Ctrl+Enter files it; Esc cancels)
+            match ev.keysym {
+                Keysym::Escape => self.qa = None,
+                Keysym::Return | Keysym::KP_Enter if self.ctrl => self.qa_submit(),
+                Keysym::Return | Keysym::KP_Enter => {
+                    if let Some(q) = &mut self.qa {
+                        let c = q.caret.min(q.text.len());
+                        q.text.insert(c, '\n');
+                        q.caret = c + 1;
+                    }
+                }
+                _ => {
+                    // the ordinary editing keys, on the report's text instead of the message's
+                    let (q, qc) = self.qa.as_mut().map(|q| (std::mem::take(&mut q.text), q.caret)).unwrap_or_default();
+                    let typed = std::mem::replace(&mut self.input, q);
+                    let typed_caret = std::mem::replace(&mut self.caret, qc);
+                    let attach = self.attach.take();
+                    let rows = std::mem::take(&mut *self.input_rows.borrow_mut());
+                    self.key_inner(ev);
+                    *self.input_rows.borrow_mut() = rows;
+                    let q = std::mem::replace(&mut self.input, typed);
+                    let qc = std::mem::replace(&mut self.caret, typed_caret);
+                    let pasted = std::mem::replace(&mut self.attach, attach);
+                    if let Some(qa) = &mut self.qa {
+                        qa.text = q;
+                        qa.caret = qc;
+                        qa.files.extend(pasted);
+                    }
+                }
+            }
+        } else {
+            self.key_inner(ev);
+        }
+        if self.interrupted() != was {
+            self.menu_t = Some(std::time::Instant::now());
+        }
+        self.needs_redraw = true;
+    }
+
+    fn key_inner(&mut self, ev: KeyEvent) {
+        let n = self.targets().len();
+        if self.ctrl {
+            match ev.keysym {
+                Keysym::plus | Keysym::equal | Keysym::KP_Add => return self.set_zoom(self.zoom + 0.1),
+                Keysym::minus | Keysym::underscore | Keysym::KP_Subtract => return self.set_zoom(self.zoom - 0.1),
+                Keysym::_0 | Keysym::KP_0 => return self.set_zoom(1.0),
+                _ => {}
+            }
+        }
+        if self.viewer.is_some() {
+            match ev.keysym {
+                Keysym::Escape => return self.close_viewer(),
+                Keysym::Page_Up => return self.view_scroll(-300.0),
+                Keysym::Page_Down => return self.view_scroll(300.0),
+                _ => {}
+            }
+            if self.ctrl {
+                match ev.utf8.as_deref() {
+                    Some("c") | Some("\u{3}") => {
+                        self.copy_view();
+                        self.needs_redraw = true;
+                        return;
+                    }
+                    Some("a") | Some("\u{1}") => {
+                        let n = self.view_lines.borrow().len();
+                        if let Some(v) = &mut self.viewer {
+                            v.sel = if n > 0 { Some((0, n - 1)) } else { None };
+                        }
+                        self.needs_redraw = true;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        match ev.keysym {
+            Keysym::Return | Keysym::KP_Enter if self.shift => self.insert("\n"),
+            Keysym::F11 => self.toggle_full(),
+            Keysym::Escape if self.menu_open => {
+                self.menu_open = false;
+                self.menu_t = Some(std::time::Instant::now());
+            }
+            Keysym::Escape => self.hide(),
+            Keysym::Return | Keysym::KP_Enter => self.send(),
+            // a page: the menu while it is open, else the messages (LCARS scrolls by pixels, gliding; the dark theme by
+            // messages) - the LCARS list did not move on PageUp (it went to the dark theme's scroll)
+            Keysym::Page_Up | Keysym::Page_Down => {
+                let up = ev.keysym == Keysym::Page_Up;
+                let page = (self.height as f64 / self.zoom * 0.6).max(120.0);
+                if self.menu_open {
+                    self.menu_scroll = (self.menu_scroll + if up { -page } else { page }).clamp(0.0, self.menu_max.get());
+                } else if self.theme == Theme::Lcars {
+                    self.scroll_px_by(if up { page } else { -page }, true);
+                } else {
+                    self.scroll_by(if up { 3 } else { -3 });
+                }
+            }
+            Keysym::End if self.input.is_empty() => self.to_newest(),
+            // with something typed, the keys move the caret: by character (Ctrl: word), row ends, the whole text, rows
+            Keysym::Left if !self.input.is_empty() => self.caret = if self.ctrl { self.word_left() } else { self.prev_boundary(self.caret) },
+            Keysym::Right if !self.input.is_empty() => self.caret = if self.ctrl { self.word_right() } else { self.next_boundary(self.caret) },
+            Keysym::Home if self.ctrl => self.caret = 0,
+            Keysym::End if self.ctrl && !self.input.is_empty() => self.caret = self.input.len(),
+            Keysym::Home => self.caret = self.row_edge(false),
+            Keysym::End if !self.input.is_empty() => self.caret = self.row_edge(true),
+            Keysym::Up if !self.input.is_empty() => self.caret = self.row_move(-1),
+            Keysym::Down if !self.input.is_empty() => self.caret = self.row_move(1),
+            Keysym::Delete => {
+                let c = self.caret.min(self.input.len());
+                if c < self.input.len() {
+                    let next = self.next_boundary(c);
+                    self.input.replace_range(c..next, "");
+                }
+            }
+            Keysym::Up => self.select(self.selected.saturating_sub(1)),
+            Keysym::Down => self.select((self.selected + 1).min(n.saturating_sub(1))),
+            Keysym::Tab => self.select((self.selected + 1) % n.max(1)),
+            Keysym::BackSpace if self.input.is_empty() && self.attach.is_some() => self.attach = None,
+            Keysym::BackSpace => self.backspace(),
+            _ => {
+                if self.ctrl {
+                    match ev.utf8.as_deref() {
+                        Some("u") | Some("\u{15}") => {
+                            self.input.clear();
+                            self.caret = 0;
+                        }
+                        Some("v") | Some("\u{16}") => self.paste(),
+                        Some("w") | Some("\u{17}") => {
+                            let c = self.caret.min(self.input.len());
+                            let start = self.word_left();
+                            self.input.replace_range(start..c, "");
+                            self.caret = start;
+                        }
+                        _ => {}
+                    }
+                } else if let Some(t) = ev.utf8 {
+                    if !t.chars().any(|c| c.is_control()) {
+                        self.insert(&t);
+                    }
+                }
+            }
+        }
+        self.needs_redraw = true;
+    }
+}
+
+thread_local! {
+    static PROF: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// AGENTS_WIDGET_PROFILE: the time since the last mark, said with this one's name (where a frame's time goes)
+fn prof(label: &str) {
+    if std::env::var_os("AGENTS_WIDGET_PROFILE").is_none() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    if let Some(t) = PROF.with(|p| p.replace(Some(now))) {
+        eprintln!("  {label}: {:.1} ms", (now - t).as_secs_f64() * 1000.0);
+    }
+}
+
+fn font(cr: &Cr, face: &str, size: f64, bold: bool) {
+    cr.select_font_face(face, FontSlant::Normal, if bold { FontWeight::Bold } else { FontWeight::Normal });
+    cr.set_font_size(size);
+}
+
+fn text_w(cr: &Cr, s: &str) -> f64 {
+    cr.text_extents(s).map(|e| e.x_advance()).unwrap_or(0.0)
+}
+
+fn ellipsize(cr: &Cr, s: &str, max: f64) -> String {
+    if text_w(cr, s) <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.to_string();
+    while !out.is_empty() && text_w(cr, &format!("{out}…")) > max {
+        out.pop();
+    }
+    format!("{out}…")
+}
+
+/// The end of the line that fits (what is being typed stays in view).
+fn tail_fit(cr: &Cr, s: &str, max: f64) -> String {
+    let mut chars: Vec<char> = s.chars().collect();
+    while !chars.is_empty() && text_w(cr, &chars.iter().collect::<String>()) > max {
+        chars.remove(0);
+    }
+    chars.into_iter().collect()
+}
+
+/// An inbox as people read it: agent.claude.node1.qwen4-port -> "qwen4-port · claude on node1"; panel.laptop ->
+/// "you (panel on laptop)".
+fn short_name(n: &str) -> String {
+    let p: Vec<&str> = n.split('.').collect();
+    match p.as_slice() {
+        ["agent", kind, host, rest @ ..] if !rest.is_empty() => format!("{} · {kind} on {host}", rest.join(".")),
+        ["panel", host] => format!("you (panel on {host})"),
+        ["host", host, user] => format!("{user} on {host}"),
+        _ => n.to_string(),
+    }
+}
+
+/// Who a message went to, as people read it: a pattern stays a pattern ("everyone" for agent.#).
+fn short_to(to: &str) -> String {
+    match to {
+        "agent.#" => "everyone".into(),
+        "panel.#" => "the user".into(),
+        t if t.contains('*') || t.contains('#') => t.to_string(),
+        t => short_name(t),
+    }
+}
+
+/// Text wrapped to rows no wider than `max`, as byte ranges of it (newlines end rows; a row breaks after a space where
+/// it can, else where it must) - the input box's rows, so the caret maps to them exactly.
+fn edit_rows(cr: &Cr, text: &str, max: f64) -> Vec<(usize, usize)> {
+    let mut rows = vec![];
+    let mut start = 0;
+    for para in text.split('\n') {
+        let end = start + para.len();
+        let mut a = start;
+        while text[a..end].len() > 0 && text_w(cr, &text[a..end]) > max {
+            // the longest prefix that fits, broken after its last space if it has one
+            let mut fit = a;
+            let mut last_space = None;
+            for (k, ch) in text[a..end].char_indices() {
+                let e = a + k + ch.len_utf8();
+                if text_w(cr, &text[a..e]) > max {
+                    break;
+                }
+                fit = e;
+                if ch == ' ' {
+                    last_space = Some(e);
+                }
+            }
+            let cut = match last_space {
+                Some(sp) if sp > a => sp,
+                _ if fit > a => fit,
+                _ => a + text[a..].chars().next().map(|c| c.len_utf8()).unwrap_or(1),
+            };
+            rows.push((a, cut));
+            a = cut;
+        }
+        rows.push((a, end));
+        start = end + 1;
+    }
+    rows
+}
+
+
+fn short_dir(d: &str) -> String {
+    let h = home().display().to_string();
+    if let Some(rest) = d.strip_prefix(&h) {
+        format!("~{rest}")
+    } else {
+        d.to_string()
+    }
+}
+
+fn rounded(cr: &Cr, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    use std::f64::consts::PI;
+    cr.new_sub_path();
+    cr.arc(x + w - r, y + r, r, -PI / 2.0, 0.0);
+    cr.arc(x + w - r, y + h - r, r, 0.0, PI / 2.0);
+    cr.arc(x + r, y + h - r, r, PI / 2.0, PI);
+    cr.arc(x + r, y + r, r, PI, 3.0 * PI / 2.0);
+    cr.close_path();
+}
+
+// ---- Wayland ---------------------------------------------------------------------------------------------------------
+
+impl CompositorHandler for App {
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, factor: i32) {
+        if factor > 0 && factor != self.scale {
+            self.scale = factor;
+            if self.viewport.is_none() {
+                surface.set_buffer_scale(factor);
+            }
+            self.needs_redraw = true;
+        }
+    }
+    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+}
+
+impl OutputHandler for App {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl ShmHandler for App {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl LayerShellHandler for App {
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
+        self.hide();
+    }
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface, c: LayerSurfaceConfigure, _: u32) {
+        let (dw, dh) = self.logical();
+        self.width = if c.new_size.0 > 0 { c.new_size.0 } else { dw };
+        self.height = if c.new_size.1 > 0 { c.new_size.1 } else { dh };
+        self.configured = true;
+        self.needs_redraw = true;
+    }
+}
+
+impl SeatHandler for App {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
+        if cap == Capability::Keyboard && self.keyboard.is_none() {
+            // with key repeat (held Backspace keeps deleting), timed on the event loop
+            self.keyboard = self
+                .seat_state
+                .get_keyboard_with_repeat(qh, &seat, None, self.loop_handle.clone(), Box::new(|app: &mut App, _, ev| app.key(ev)))
+                .ok();
+        }
+        if cap == Capability::Touch && self.touch.is_none() {
+            self.touch = self.seat_state.get_touch(qh, &seat).ok();
+        }
+        if cap == Capability::Pointer && self.pointer.is_none() {
+            // a themed pointer: the cursor can show the resize arrows over the drag handle
+            let surface = self.compositor.create_surface(qh);
+            self.pointer = self.seat_state.get_pointer_with_theme(qh, &seat, self.shm.wl_shm(), surface, ThemeSpec::default()).ok();
+        }
+    }
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
+        if cap == Capability::Keyboard {
+            self.keyboard = None;
+        }
+        if cap == Capability::Pointer {
+            self.pointer = None;
+        }
+        if cap == Capability::Touch {
+            self.touch = None;
+            self.finger = None;
+        }
+    }
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl KeyboardHandler for App {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {
+        self.kb_focus = true;
+        self.needs_redraw = true;
+    }
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
+        self.kb_focus = false;
+        // the panel lost the focus: its on-screen keyboard goes with it (and a held key stops repeating)
+        self.osk = false;
+        self.osk_shift = false;
+        self.repeat = None;
+        self.needs_redraw = true;
+    }
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, ev: KeyEvent) {
+        self.key(ev);
+    }
+    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, ev: KeyEvent) {
+        self.key(ev);
+    }
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: RawModifiers, _: u32) {
+        self.ctrl = m.ctrl;
+        self.shift = m.shift;
+    }
+}
+
+delegate_compositor!(App);
+delegate_output!(App);
+delegate_shm!(App);
+delegate_seat!(App);
+delegate_keyboard!(App);
+
+impl wayland_client::Dispatch<WpFractionalScaleManagerV1, ()> for App {
+    fn event(_: &mut Self, _: &WpFractionalScaleManagerV1, _: <WpFractionalScaleManagerV1 as wayland_client::Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl wayland_client::Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for App {
+    fn event(app: &mut Self, _: &wp_fractional_scale_v1::WpFractionalScaleV1, ev: wp_fractional_scale_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = ev {
+            let f = scale as f64 / 120.0;
+            if (f - app.frac).abs() > 1e-6 {
+                app.frac = f;
+                app.needs_redraw = true;
+            }
+        }
+    }
+}
+
+impl wayland_client::Dispatch<WpViewporter, ()> for App {
+    fn event(_: &mut Self, _: &WpViewporter, _: <WpViewporter as wayland_client::Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl wayland_client::Dispatch<WpViewport, ()> for App {
+    fn event(_: &mut Self, _: &WpViewport, _: <WpViewport as wayland_client::Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+delegate_xdg_shell!(App);
+delegate_xdg_window!(App);
+
+impl WindowHandler for App {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
+        self.gone();
+        if !self.daemon {
+            self.exit = true;
+        }
+    }
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window, c: WindowConfigure, _: u32) {
+        let (dw, dh) = self.logical();
+        self.width = c.new_size.0.map(|v| v.get()).unwrap_or(dw);
+        self.height = c.new_size.1.map(|v| v.get()).unwrap_or(dh);
+        self.configured = true;
+        self.needs_redraw = true;
+    }
+}
+delegate_pointer!(App);
+delegate_touch!(App);
+
+/// How far a finger moves before a touch is a drag (it scrolls) rather than a tap (a click when it lifts)
+const DRAG_PX: f64 = 14.0;
+
+impl TouchHandler for App {
+    fn down(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, _: u32, _: wl_surface::WlSurface, id: i32, pos: (f64, f64)) {
+        if self.finger.is_some() {
+            return;
+        }
+        let (dx, dy) = (pos.0 / self.zoom, pos.1 / self.zoom);
+        // the rail's edge (LCARS, nothing interrupting): the finger resizes the rail, a finger's width either side
+        let h = self.height as f64 / self.zoom;
+        // (the edge and the gap east of it only: reaching into the rail, it took taps on the buttons' right-aligned
+        // labels - the full text's line item did not close)
+        let edge = self.rail_edge();
+        let outward = if mirrored() { edge - dx } else { dx - edge };
+        if self.theme == Theme::Lcars && !self.interrupted() && (-6.0..=18.0).contains(&outward) && dy > 76.0 && dy < h - 64.0 {
+            self.dragging_rail = true;
+            self.finger = Some((id, pos, pos, Finger::Rail));
+            self.needs_redraw = true;
+            return;
+        }
+        // marking a QA picture: the finger draws the box
+        let marking = self.viewer.is_none() && self.qa.as_ref().is_some_and(|q| q.marking.is_some());
+        if marking {
+            if let Some((px, py)) = self.mark_point(self.fill_lx(dx), dy) {
+                if let Some((_, _, drag)) = self.qa.as_mut().and_then(|q| q.marking.as_mut()) {
+                    *drag = Some([px, py, px, py]);
+                    self.finger = Some((id, pos, pos, Finger::Mark));
+                    self.needs_redraw = true;
+                    return;
+                }
+            }
+        }
+        let hit = self.hit_at(dx, dy);
+        if let Some((hx, hy, hw, hh, Hit::Talk)) = hit {
+            self.start_talk((hx, hy, hw, hh));
+            self.finger = Some((id, pos, pos, Finger::Talk));
+            return;
+        }
+        if let Some((hx, hy, hw, hh, h)) = hit.clone().filter(|h| App::repeats(&h.4)) {
+            // BKSP and the caret act at once and repeat while held
+            self.light(Some((hx, hy, hw, hh)));
+            play(Snd::KeyControl);
+            self.key_action(&h);
+            self.repeat = Some((h, std::time::Instant::now() + Duration::from_millis(450)));
+            self.finger = Some((id, pos, pos, Finger::Held));
+            return;
+        }
+        // lit at once, as long as the finger stays (LCARS: every button lights while pressed)
+        self.light(hit.map(|(hx, hy, hw, hh, _)| (hx, hy, hw, hh)));
+        self.finger = Some((id, pos, pos, Finger::Tap));
+    }
+    fn up(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, _: u32, id: i32) {
+        let Some((fid, start, _, what)) = self.finger else { return };
+        if fid != id {
+            return;
+        }
+        self.finger = None;
+        match what {
+            Finger::Rail => {
+                self.dragging_rail = false;
+                save_rail(self.rail_w);
+            }
+            Finger::Talk => self.stop_talk(),
+            Finger::Drag => self.light(None),
+            Finger::Held => {
+                self.repeat = None;
+                self.light(None);
+            }
+            Finger::Mark => {
+                if let Some((_, boxes, drag)) = self.qa.as_mut().and_then(|q| q.marking.as_mut()) {
+                    if let Some(d) = drag.take() {
+                        let (_, _, k, _, _) = self.mark_xf.get();
+                        // a box, not a stray tap: at least 6 design px each way
+                        if (d[2] - d[0]).abs() * k >= 6.0 && (d[3] - d[1]).abs() * k >= 6.0 {
+                            boxes.push(d);
+                        }
+                    }
+                }
+            }
+            Finger::Tap => {
+                // a tap: a click where the finger went down; on the line to type in it brings the keyboard up
+                let (dx, dy) = (start.0 / self.zoom, start.1 / self.zoom);
+                let on_input = self.hit_at(dx, dy).is_some_and(|h| matches!(h.4, Hit::Input | Hit::QaText));
+                self.click(start.0, start.1);
+                if on_input && !self.osk {
+                    self.osk = true;
+                }
+                self.light(None);
+            }
+        }
+        self.needs_redraw = true;
+    }
+    fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, id: i32, pos: (f64, f64)) {
+        let Some((fid, start, last, what)) = self.finger else { return };
+        if fid != id {
+            return;
+        }
+        let what = match what {
+            Finger::Rail => {
+                let w = self.width as f64 / self.zoom;
+                let _ = w;
+                self.rail_w = self.rail_to(pos.0 / self.zoom);
+                self.card_h_cache.borrow_mut().clear();
+                self.needs_redraw = true;
+                Finger::Rail
+            }
+            Finger::Talk => Finger::Talk,
+            Finger::Held => Finger::Held,
+            Finger::Mark => {
+                let (dx, dy) = (self.fill_lx(pos.0 / self.zoom), pos.1 / self.zoom);
+                let (ox, oy, k, iw, ih) = self.mark_xf.get();
+                if let Some(d) = self.qa.as_mut().and_then(|q| q.marking.as_mut()).and_then(|m| m.2.as_mut()) {
+                    if k > 0.0 {
+                        d[2] = ((dx - ox) / k).clamp(0.0, iw);
+                        d[3] = ((dy - oy) / k).clamp(0.0, ih);
+                    }
+                }
+                self.needs_redraw = true;
+                Finger::Mark
+            }
+            Finger::Tap if ((pos.0 - start.0).powi(2) + (pos.1 - start.1).powi(2)).sqrt() <= DRAG_PX => Finger::Tap,
+            Finger::Tap | Finger::Drag => {
+                if what == Finger::Tap {
+                    // a drag after all: the button it started on is not pressed
+                    self.light(None);
+                }
+                let d = (pos.1 - last.1) / self.zoom;
+                if self.viewer.is_some() {
+                    self.view_scroll(-d);
+                } else if self.menu_open {
+                    self.menu_scroll = (self.menu_scroll - d).clamp(0.0, self.menu_max.get());
+                } else if self.theme == Theme::Lcars {
+                    self.scroll_px_by(d, false);
+                } else {
+                    self.wheel += d / 40.0;
+                    let steps = self.wheel.trunc();
+                    if steps != 0.0 {
+                        self.wheel -= steps;
+                        self.scroll_by(steps as i64);
+                    }
+                }
+                self.needs_redraw = true;
+                Finger::Drag
+            }
+        };
+        self.finger = Some((fid, start, pos, what));
+    }
+    fn shape(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64, _: f64) {}
+    fn orientation(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64) {}
+    fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {
+        self.finger = None;
+    }
+}
+
+impl PointerHandler for App {
+    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        for e in events {
+            self.ptr = e.position;
+            let (dx, dy) = (e.position.0 / self.zoom, e.position.1 / self.zoom);
+            // the drag handle: the gap between the west rail and the messages (LCARS, nothing interrupting)
+            if self.theme == Theme::Lcars && !self.interrupted() {
+                let h = self.height as f64 / self.zoom;
+                let near = (dx - self.rail_edge()).abs() <= 9.0 && dy > 76.0 && dy < h - 64.0;
+                match e.kind {
+                    PointerEventKind::Press { button: 0x110, .. } if near => {
+                        self.dragging_rail = true;
+                        self.needs_redraw = true;
+                        continue;
+                    }
+                    PointerEventKind::Motion { .. } if self.dragging_rail => {
+                        let w = self.width as f64 / self.zoom;
+                        let _ = w;
+                        self.rail_w = self.rail_to(dx);
+                        self.card_h_cache.borrow_mut().clear();
+                        self.needs_redraw = true;
+                        continue;
+                    }
+                    PointerEventKind::Release { button: 0x110, .. } if self.dragging_rail => {
+                        self.dragging_rail = false;
+                        save_rail(self.rail_w);
+                        self.needs_redraw = true;
+                        continue;
+                    }
+                    PointerEventKind::Leave { .. } => {
+                        if self.on_handle {
+                            self.on_handle = false;
+                            self.needs_redraw = true;
+                        }
+                    }
+                    PointerEventKind::Motion { .. } | PointerEventKind::Enter { .. } if near != self.on_handle => {
+                        self.on_handle = near;
+                        if let Some(p) = &self.pointer {
+                            let _ = p.set_cursor(&self.conn, if near { CursorIcon::EwResize } else { CursorIcon::Default });
+                        }
+                        self.needs_redraw = true;
+                    }
+                    _ => {}
+                }
+            }
+            let marking = self.viewer.is_none() && self.qa.as_ref().is_some_and(|q| q.marking.is_some());
+            if marking {
+                // the picture is in the Fill: its own layout's x
+                let dx = self.fill_lx(dx);
+                let pt = self.mark_point(dx, dy);
+                let m = self.qa.as_mut().and_then(|q| q.marking.as_mut());
+                match (e.kind.clone(), m, pt) {
+                    (PointerEventKind::Press { button: 0x110, .. }, Some((_, _, drag)), Some((px, py))) => {
+                        *drag = Some([px, py, px, py]);
+                        self.needs_redraw = true;
+                        continue;
+                    }
+                    (PointerEventKind::Motion { .. }, Some((_, _, Some(d))), _) => {
+                        if let Some((px, py)) = pt.or_else(|| {
+                            let (ox, oy, k, iw, ih) = self.mark_xf.get();
+                            Some((((dx - ox) / k).clamp(0.0, iw), ((dy - oy) / k).clamp(0.0, ih)))
+                        }) {
+                            d[2] = px;
+                            d[3] = py;
+                        }
+                        self.needs_redraw = true;
+                        continue;
+                    }
+                    (PointerEventKind::Release { button: 0x110, .. }, Some((_, boxes, drag)), _) => {
+                        if let Some(d) = drag.take() {
+                            let (_, _, k, _, _) = self.mark_xf.get();
+                            // a box, not a stray click: at least 6 design px each way
+                            if (d[2] - d[0]).abs() * k >= 6.0 && (d[3] - d[1]).abs() * k >= 6.0 {
+                                boxes.push(d);
+                            }
+                        }
+                        self.needs_redraw = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            match e.kind {
+                PointerEventKind::Press { button: 0x110, .. } if self.in_view_body(self.fill_lx(dx), dy) => {
+                    // selecting lines of the viewer's text: from here to where the button is let go
+                    let i = self.view_line_at(dy);
+                    if let Some(v) = &mut self.viewer {
+                        v.sel = i.map(|i| (i, i));
+                        v.dragging = true;
+                    }
+                    self.needs_redraw = true;
+                    continue;
+                }
+                PointerEventKind::Press { button: 0x110, .. } if self.hit_at(dx, dy).is_some_and(|h| matches!(h.4, Hit::Talk)) => {
+                    if let Some((hx, hy, hw, hh, _)) = self.hit_at(dx, dy) {
+                        self.start_talk((hx, hy, hw, hh));
+                    }
+                }
+                PointerEventKind::Release { button: 0x110, .. } if self.talk.is_some() => self.stop_talk(),
+                PointerEventKind::Press { button: 0x110, .. } => {
+                    let held = self.hit_at(dx, dy).map(|h| h.4).filter(App::repeats);
+                    self.click(e.position.0, e.position.1);
+                    if let Some(h) = held {
+                        self.repeat = Some((h, std::time::Instant::now() + Duration::from_millis(450)));
+                    }
+                }
+                PointerEventKind::Motion { .. } if self.viewer.as_ref().is_some_and(|v| v.dragging) => {
+                    let i = self.view_line_at(dy);
+                    if let (Some(v), Some(i)) = (&mut self.viewer, i) {
+                        if let Some((a, _)) = v.sel {
+                            v.sel = Some((a, i));
+                        }
+                    }
+                    self.needs_redraw = true;
+                }
+                PointerEventKind::Release { button: 0x110, .. } => {
+                    self.repeat = None;
+                    if let Some(v) = &mut self.viewer {
+                        v.dragging = false;
+                    }
+                    if self.held {
+                        // let go: the glow fades from now
+                        self.held = false;
+                        if let Some((r, _)) = self.pressed {
+                            self.pressed = Some((r, std::time::Instant::now()));
+                        }
+                        self.needs_redraw = true;
+                    }
+                }
+                _ => {}
+            }
+            if let PointerEventKind::Axis { vertical, .. } = &e.kind {
+                if self.ctrl && vertical.absolute != 0.0 {
+                    // Ctrl + wheel scales
+                    let z = self.zoom - vertical.absolute.signum() * 0.1;
+                    self.set_zoom(z);
+                } else if self.viewer.is_some() {
+                    let d = if vertical.value120 != 0 { vertical.value120 as f64 / 120.0 * 60.0 } else { vertical.absolute * 2.0 };
+                    self.view_scroll(d);
+                } else if self.menu_open {
+                    let d = if vertical.value120 != 0 { vertical.value120 as f64 / 120.0 * 60.0 } else { vertical.absolute };
+                    self.menu_scroll = (self.menu_scroll + d).clamp(0.0, self.menu_max.get());
+                    self.needs_redraw = true;
+                } else if self.theme == Theme::Lcars {
+                    // the wheel glides (80 px a notch); a touchpad follows the finger
+                    if vertical.value120 != 0 {
+                        self.scroll_px_by(-(vertical.value120 as f64) / 120.0 * 80.0, true);
+                    } else if vertical.absolute != 0.0 {
+                        self.scroll_px_by(-vertical.absolute, false);
+                    }
+                } else {
+                    // the wheel scrolls the messages: a notch (120) or 15 px of a touchpad a message
+                    self.wheel += if vertical.value120 != 0 { vertical.value120 as f64 / 120.0 } else { vertical.absolute / 15.0 };
+                    let steps = self.wheel.trunc();
+                    if steps != 0.0 {
+                        self.wheel -= steps;
+                        self.scroll_by(-(steps as i64));
+                    }
+                }
+            }
+        }
+    }
+}
+delegate_layer!(App);
+delegate_registry!(App);
+
+impl ProvidesRegistryState for App {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+    registry_handlers![SeatState, OutputState];
+}
+
+// ---- the toggle, the service ----------------------------------------------------------------------------------------
+
+/// Left by UPDATE / RESTART PANEL: the next start shows the panel at once.
+fn reopen_file() -> PathBuf {
+    PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into())).join("agents-widget.reopen")
+}
+
+fn pid_file() -> PathBuf {
+    PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into())).join("agents-widget.pid")
+}
+
+/// The instance running now: (pid, is it the service).
+fn running() -> Option<(i32, bool)> {
+    let text = fs::read_to_string(pid_file()).ok()?;
+    let mut it = text.split_whitespace();
+    let pid: i32 = it.next()?.parse().ok()?;
+    let daemon = it.next() == Some("daemon");
+    let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+    (pid != std::process::id() as i32 && comm.trim() == "agents-widget").then_some((pid, daemon))
+}
+
+static TERM: AtomicBool = AtomicBool::new(false);
+/// The panel is on screen: only then is the bus asked how it is (nothing is read or drawn while it is hidden)
+static VISIBLE: AtomicBool = AtomicBool::new(false);
+/// The menu is open: only then is the bus's health asked (every 5 s)
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+static TOGGLE: AtomicBool = AtomicBool::new(false);
+
+/// The write end of the pipe that wakes the event loop when a signal comes (written from the handler: async-signal-safe)
+static WAKE_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+fn wake() {
+    let fd = WAKE_FD.load(Ordering::SeqCst);
+    if fd >= 0 {
+        unsafe { libc::write(fd, b"w".as_ptr() as *const libc::c_void, 1) };
+    }
+}
+
+extern "C" fn on_term(_: libc::c_int) {
+    TERM.store(true, Ordering::SeqCst);
+    wake();
+}
+extern "C" fn on_toggle(_: libc::c_int) {
+    TOGGLE.store(true, Ordering::SeqCst);
+    wake();
+}
+
+/// A desktop notification (the freedesktop one, through notify-send): who replied, and what.
+fn notify(from: &str, body: &str, image: Option<&PathBuf>, space: Option<&str>) {
+    let body: String = if image.is_some() && body.starts_with("(file ") { "a picture".into() } else { body.chars().take(300).collect() };
+    let icon = image.map(|p| p.display().to_string()).unwrap_or_else(|| "mail-message-new".into());
+    let _ = Command::new("notify-send")
+        .args(["--app-name=Agent bus", &format!("--icon={icon}"), "--expire-time=10000"])
+        .arg(match space {
+            Some(sp) => format!("{sp} · Message from {}", short_name(from)),
+            None => format!("Message from {}", short_name(from)),
+        })
+        .arg(body)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+/// Each line appended to the inbox file from now on, as a Reply - woken by inotify, so nothing polls.
+fn watch_inbox(path: PathBuf, work: bool, tx: Sender<Msg>) {
+    if work {
+        watch_file(path, tx, |v| Msg::Reply(Entry::from_json(v).in_space(true)));
+    } else {
+        watch_file(path, tx, |v| Msg::Reply(Entry::from_json(v)));
+    }
+}
+
+/// The live tap's file: each line a message that went by
+fn watch_tap(tx: Sender<Msg>) {
+    // both spaces' tap files are watched; only the shown space's tap runs, and what the other's says is dropped
+    let _ = fs::create_dir_all(inbox_dir(true));
+    let p = inbox_dir(false).join(format!("{}.jsonl", tap_name()));
+    let _ = fs::write(&p, b"");
+    watch_file(p, tx.clone(), |v| Msg::Traffic(Entry::from_json(v)));
+    let w = inbox_dir(true).join(format!("{}.jsonl", tap_name()));
+    let _ = fs::write(&w, b"");
+    watch_file(w, tx, |v| Msg::Traffic(Entry::from_json(v).in_space(true)));
+}
+
+/// New builds of the panel come over the bus (`release.sh publish agents-widget FILE`): release.sh installs the newest
+/// kept one over this program at start (when newer), then each one as it is published, for as long as this process
+/// lives. Only the file is replaced; `watch_binary` then shows UPDATE. Its log: ~/.cache/agent-inbox/release.log.
+fn follow_releases() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let exe = PathBuf::from(exe.to_string_lossy().trim_end_matches(" (deleted)").to_string());
+    let script = bus_dir().join("bin/release.sh");
+    if !script.is_file() {
+        return;
+    }
+    let _ = Command::new(script)
+        .args(["follow", "agents-widget"])
+        .arg(&exe)
+        .arg(std::process::id().to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+/// A new build installed over this program (its file replaced or rewritten): told once - woken by inotify.
+fn watch_binary(tx: Sender<Msg>) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let exe = PathBuf::from(exe.to_string_lossy().trim_end_matches(" (deleted)").to_string());
+    let (Some(dir), Some(name)) = (exe.parent().map(|d| d.to_path_buf()), exe.file_name().map(|n| n.to_string_lossy().to_string())) else { return };
+    let started = fs::metadata(&exe).and_then(|m| m.modified()).ok();
+    std::thread::spawn(move || unsafe {
+        let fd = libc::inotify_init1(libc::IN_CLOEXEC);
+        if fd < 0 {
+            return;
+        }
+        let c = std::ffi::CString::new(dir.to_string_lossy().as_bytes()).unwrap_or_default();
+        if libc::inotify_add_watch(fd, c.as_ptr(), libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE) < 0 {
+            return;
+        }
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+            if n <= 0 {
+                return;
+            }
+            let mut off = 0usize;
+            let mut hit = false;
+            while off + 16 <= n as usize {
+                let len = u32::from_ne_bytes([buf[off + 12], buf[off + 13], buf[off + 14], buf[off + 15]]) as usize;
+                let nm = &buf[off + 16..(off + 16 + len).min(n as usize)];
+                let nm = String::from_utf8_lossy(nm).trim_end_matches('\0').to_string();
+                if nm == name {
+                    hit = true;
+                }
+                off += 16 + len;
+            }
+            if hit {
+                // settle (the copy finishing), then check it really changed
+                std::thread::sleep(Duration::from_millis(400));
+                let now = fs::metadata(dir.join(&name)).and_then(|m| m.modified()).ok();
+                if now.is_some() && now != started {
+                    let _ = tx.send(Msg::Updated);
+                    return;
+                }
+            }
+        }
+    });
+}
+
+fn tap_name() -> String {
+    format!("tap.{}.{}", host_label(), std::process::id())
+}
+
+/// Each line appended to a file from now on, made into a Msg - woken by inotify, so nothing polls.
+fn watch_file(path: PathBuf, tx: Sender<Msg>, make: fn(&serde_json::Value) -> Msg) {
+    std::thread::spawn(move || {
+        use std::io::{Read, Seek, SeekFrom};
+        let _ = fs::OpenOptions::new().create(true).append(true).open(&path);
+        let mut offset = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        // SAFETY: plain syscalls on an fd this thread owns
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return;
+        }
+        let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap_or_default();
+        unsafe { libc::inotify_add_watch(fd, cpath.as_ptr(), libc::IN_MODIFY | libc::IN_CLOSE_WRITE) };
+        let mut buf = [0u8; 4096];
+        let mut carry = String::new();
+        loop {
+            // SAFETY: buf is ours and its length is passed
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n <= 0 {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            let Ok(mut f) = fs::File::open(&path) else { continue };
+            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+            if len < offset {
+                offset = 0; // truncated
+            }
+            if f.seek(SeekFrom::Start(offset)).is_err() {
+                continue;
+            }
+            let mut new = String::new();
+            let _ = f.read_to_string(&mut new);
+            offset += new.len() as u64;
+            carry.push_str(&new);
+            while let Some(i) = carry.find('\n') {
+                let line: String = carry.drain(..=i).collect();
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                    if tx.send(make(&v)).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn main() -> anyhow::Result<()> {
+    set_body(&load_font());
+    MIRROR.store(load_mirror(), Ordering::Relaxed);
+    WORK.store(load_space(), Ordering::Relaxed);
+    SOUNDS_ON.store(load_sounds(), Ordering::Relaxed);
+    SFX_VOL.store(load_sfx_vol(), Ordering::Relaxed);
+    // --health: the bus's health (what the menu shows) as markdown, printed
+    if std::env::args().any(|a| a == "--health") {
+        let h = health(is_work());
+        println!("{h}");
+        if std::env::args().any(|a| a == "--layout") {
+            let surf = ImageSurface::create(Format::ARgb32, 10, 10)?;
+            let cr = Cr::new(&surf)?;
+            let st = md::Style { body: body(), mono: MONO_FONT, head: LCARS_FONT, upper_heads: true, size: 13.0, text: TEXT, dim: DIM, accent: AMBER, link: BLUE, code_bg: BLACK };
+            for l in md::layout(&cr, &h, 900.0, &st) {
+                eprintln!("h={:.1} raw={:?}", l.h, l.raw().chars().take(60).collect::<String>());
+            }
+        }
+        return Ok(());
+    }
+    let daemon = std::env::args().any(|a| a == "--daemon");
+    // --snapshot: draw and leave - no signal to the service, no pid file, no registration on the bus
+    let snapshot_only = std::env::args().any(|a| a == "--snapshot");
+    match if snapshot_only { None } else { running() } {
+        // the service is up: the key shows or hides its panel
+        Some((pid, true)) if !daemon => {
+            // SAFETY: a signal to our own process (it wrote the pid file and runs this program)
+            unsafe { libc::kill(pid, libc::SIGUSR1) };
+            return Ok(());
+        }
+        // a widget run on its own is open: the key closes it
+        Some((pid, false)) if !daemon => {
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+            return Ok(());
+        }
+        Some((_, true)) => anyhow::bail!("the agents-widget service runs already"),
+        _ => {}
+    }
+    if !snapshot_only {
+        fs::write(pid_file(), format!("{} {}", std::process::id(), if daemon { "daemon" } else { "once" }))?;
+    }
+    // SAFETY: the handlers only store to atomics
+    unsafe {
+        libc::signal(libc::SIGTERM, on_term as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGUSR1, on_toggle as *const () as libc::sighandler_t);
+    }
+
+    let conn = Connection::connect_to_env()?;
+    let (globals, event_queue) = registry_queue_init::<App>(&conn)?;
+    let qh = event_queue.handle();
+    let compositor = CompositorState::bind(&globals, &qh)?;
+    // GNOME has no layer shell: the panel is a window there (PIN is moot)
+    let layer_shell = LayerShell::bind(&globals, &qh).ok();
+    let xdg = XdgShell::bind(&globals, &qh)?;
+    let shm = Shm::bind(&globals, &qh)?;
+    let pool = SlotPool::new((W * H * 4 * 2 * 4 * 4) as usize, &shm)?;
+
+    let (theme, zoom, pinned) = load_settings();
+    // --theme dark|lcars: for a snapshot, the theme to draw
+    let theme = match std::env::args().position(|a| a == "--theme").and_then(|j| std::env::args().nth(j + 1)).as_deref() {
+        Some("dark") => Theme::Dark,
+        Some("lcars") => Theme::Lcars,
+        _ => theme,
+    };
+    // --space personal|work: for a snapshot, the space to draw (else the one saved)
+    let space_arg = std::env::args().position(|a| a == "--space").and_then(|j| std::env::args().nth(j + 1));
+    WORK.store(space_arg.map_or_else(load_space, |v| v == "work"), Ordering::Relaxed);
+    // no overlays (GNOME): a window, as if pinned (a closed one stays closed, not popping up by itself)
+    let pinned = pinned || layer_shell.is_none();
+    let mut event_loop: EventLoop<App> = EventLoop::try_new()?;
+    let (tx, rx) = channel::<Msg>();
+    event_loop.handle().insert_source(rx, |ev, _, app: &mut App| {
+        if let ChanEvent::Msg(m) = ev {
+            match m {
+                Msg::Snapshot(s) => {
+                    if s == app.snap {
+                        return; // nothing changed: nothing to draw
+                    }
+                    let n = 1 + s.agents.len();
+                    app.snap = s;
+                    if app.selected >= n {
+                        app.selected = n - 1;
+                    }
+                }
+                Msg::Sent(s) => {
+                    if s.starts_with("not sent") {
+                        play(Snd::Denied);
+                    }
+                    app.status = s;
+                }
+                Msg::Heard(r) => {
+                    app.transcribing = false;
+                    match r {
+                        Ok(t) if !t.trim().is_empty() => {
+                            // the words go where TALK was for: the QA report when its pane is open, else the line
+                            let t = t.trim().to_string();
+                            app.osk_edit(|a| {
+                                let c = a.caret.min(a.input.len());
+                                let sep = if c > 0 && !a.input[..c].ends_with([' ', '\n']) { " " } else { "" };
+                                a.insert(&format!("{sep}{t}"));
+                            });
+                            app.status = "heard".into();
+                            beep(BEEP_DONE, "done");
+                        }
+                        Ok(_) => app.status = "heard nothing".into(),
+                        Err(e) => {
+                            play(Snd::Denied);
+                            app.status = e;
+                        }
+                    }
+                    app.needs_redraw = true;
+                }
+                Msg::Health(h) => {
+                    app.health = h;
+                    if !app.menu_open {
+                        return;
+                    }
+                }
+                Msg::Updated => {
+                    if !app.update_ready {
+                        play(Snd::Alert);
+                    }
+                    app.update_ready = true;
+                    app.status = "a new build is installed: UPDATE restarts into it".into();
+                }
+                Msg::Bugs(t, v) => {
+                    if let Some(q) = app.qa.as_mut().filter(|q| q.target == t) {
+                        q.bugs = Some(v);
+                    }
+                }
+                Msg::QaShot(p) => {
+                    if let Some(q) = &mut app.qa {
+                        q.busy = false;
+                        match p {
+                            Some(p) => q.files.push(p),
+                            None => {
+                                play(Snd::Denied);
+                                app.status = "the screenshot failed".into();
+                            }
+                        }
+                    }
+                    app.show(true);
+                }
+                Msg::Filed(r) => match r {
+                    Ok(id) => {
+                        app.status = format!("filed {id}");
+                        app.qa = None;
+                        app.menu_t = Some(std::time::Instant::now());
+                    }
+                    Err(e) => {
+                        play(Snd::Denied);
+                        app.status = format!("not filed: {e}");
+                        if let Some(q) = &mut app.qa {
+                            q.busy = false;
+                        }
+                    }
+                },
+                Msg::BugText(id, text, pic) => app.open_viewer(format!("bug {id}"), text, pic),
+                Msg::Traffic(e) if e.work != is_work() => return, // the other space's tap: not shown here
+                Msg::Traffic(e) => {
+                    app.traffic.push(e);
+                    if app.traffic.len() > 200 {
+                        app.traffic.remove(0);
+                    }
+                    if app.scroll > 0 && app.live {
+                        app.scroll += 1;
+                    }
+                    if !app.live || app.surface().is_none() {
+                        return;
+                    }
+                }
+                Msg::Reply(e) if e.from == app.me_of(e.work) => {
+                    // what this panel sent: history only (and shown: sending goes back to the newest)
+                    if e.work == is_work() {
+                        app.reload_messages();
+                        app.to_newest();
+                    }
+                }
+                Msg::Reply(e) if e.work != is_work() => {
+                    // the space not shown: told all the same (with its name), and counted on its button
+                    let tag = space_name(e.work).to_uppercase();
+                    notify(&e.from, &e.body, e.image(), Some(&tag));
+                    play(if e.file.is_some() { Snd::MessageFile } else { Snd::Message });
+                    app.hidden_unread += 1;
+                    app.status = format!("{tag} · message from {}", short_name(&e.from));
+                    app.fresh_until = Some(std::time::Instant::now() + Duration::from_secs(6));
+                    if !app.focused && !app.pinned {
+                        app.show(false);
+                        app.hide_at = Some(std::time::Instant::now() + Duration::from_secs(8));
+                    }
+                }
+                Msg::Reply(e) => {
+                    app.reload_messages();
+                    if app.scroll > 0 && !app.live {
+                        app.scroll += 1; // scrolled up: what is being read stays put
+                    }
+                    notify(&e.from, &e.body, e.image(), None);
+                    // a message (203), one with a file (202); the alert (222) is for a new build of the panel
+                    play(if e.file.is_some() { Snd::MessageFile } else { Snd::Message });
+                    let from = e.from;
+                    app.status = format!("message from {}", short_name(&from));
+                    let _ = &from; // (the conversation shown stays: its button counts what is unread)
+                    app.fresh_until = Some(std::time::Instant::now() + Duration::from_secs(6));
+                    // the panel pops up to show it, without the keyboard, and goes again unless opened meanwhile (a
+                    // pinned panel that is closed stays closed: a window appearing by itself would take a tile)
+                    if !app.focused && !app.pinned {
+                        app.show(false);
+                        app.hide_at = Some(std::time::Instant::now() + Duration::from_secs(8));
+                    }
+                }
+            }
+            app.needs_redraw = true;
+        }
+    }).map_err(|e| anyhow::anyhow!("{e}"))?;
+    // the bus, read every two seconds while the panel is on screen (at once when it appears), never while hidden
+    let tx_snap = tx.clone();
+    std::thread::spawn(move || {
+        let mut last: Option<std::time::Instant> = None;
+        let mut was = false;
+        loop {
+            let on = VISIBLE.load(Ordering::Relaxed);
+            let changed = SPACE_CHANGED.swap(false, Ordering::Relaxed);
+            if on && (!was || changed || last.is_none_or(|t| t.elapsed() >= Duration::from_secs(2))) {
+                if tx_snap.send(Msg::Snapshot(snapshot(is_work()))).is_err() {
+                    break;
+                }
+                last = Some(std::time::Instant::now());
+            }
+            was = on;
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+    // the bus's health, read every 5 s while the menu is open (at once when it opens), never otherwise
+    let tx_health = tx.clone();
+    std::thread::spawn(move || {
+        let mut last_w = false;
+        let mut last: Option<std::time::Instant> = None;
+        let mut was = false;
+        loop {
+            let on = MENU_OPEN.load(Ordering::Relaxed);
+            let w = is_work();
+            if on && (!was || w != last_w || last.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))) {
+                last_w = w;
+                if tx_health.send(Msg::Health(health(w))).is_err() {
+                    break;
+                }
+                last = Some(std::time::Instant::now());
+            }
+            was = on;
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+    // the widget's own inbox, for as long as it runs, in both spaces: register.sh run once for each, RMQ_SPACE set
+    let register = |work: bool| -> String {
+        if snapshot_only {
+            return format!("panel.{}", host_label());
+        }
+        bus_script("register.sh", work)
+            .args(["--name", &format!("panel.{}", host_label()), "--kind", "user", "--pid", &std::process::id().to_string()])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default()
+    };
+    let (me_personal, me_work) = (register(false), register(true));
+    let me = if is_work() { me_work.clone() } else { me_personal.clone() };
+    if !snapshot_only {
+        for (w, n) in [(false, &me_personal), (true, &me_work)] {
+            if !n.is_empty() {
+                watch_inbox(inbox_dir(w).join(format!("{n}.jsonl")), w, tx.clone());
+            }
+        }
+    }
+    watch_tap(tx.clone());
+    watch_binary(tx.clone());
+    if !snapshot_only {
+        follow_releases();
+    }
+
+    let mut app = App {
+        registry_state: RegistryState::new(&globals),
+        seat_state: SeatState::new(&globals, &qh),
+        output_state: OutputState::new(&globals, &qh),
+        shm,
+        compositor,
+        layer_shell,
+        full: false,
+        xdg,
+        window: None,
+        pinned,
+        anim: None,
+        pressed: None,
+        chrome: (AMBER, AMBER, std::time::Instant::now()),
+        attach: None,
+        images: std::cell::RefCell::new(std::collections::HashMap::new()),
+        qh: qh.clone(),
+        layer: None,
+        focused: false,
+        hide_at: None,
+        daemon,
+        fresh_until: None,
+        theme,
+        zoom,
+        menu_open: false,
+        menu_t: None,
+        no_hits: std::cell::Cell::new(false),
+        hit_clip: std::cell::Cell::new(None),
+        fill_x: std::cell::Cell::new(0.0),
+        battery_cache: std::cell::RefCell::new((None, None)),
+        hits: std::cell::RefCell::new(Vec::new()),
+        pointer: None,
+        touch: None,
+        finger: None,
+        osk_caps: false,
+        fonts: std::cell::RefCell::new(None),
+        font_open: false,
+        font_all: false,
+        hull_cache: std::cell::RefCell::new(None),
+        talk: None,
+        trace: Default::default(),
+        repeat: None,
+        transcribing: false,
+        sttme: find_sttme(),
+        osk: false,
+        osk_shift: false,
+        conn: conn.clone(),
+        kb_focus: false,
+        rail_w: load_rail(),
+        on_handle: false,
+        dragging_rail: false,
+        msgs: Vec::new(),
+        traffic: Vec::new(),
+        live: false,
+        scroll: 0,
+        drafts: std::collections::HashMap::new(),
+        viewer: None,
+        qa: None,
+        view_lines: std::cell::RefCell::new(Vec::new()),
+        view_body: std::cell::Cell::new((0.0, 0.0, 0.0, 0.0)),
+        view_max: std::cell::Cell::new(0.0),
+        ptr: (0.0, 0.0),
+        last_draw: std::time::Instant::now(),
+        frac_mgr: globals.bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, ()).ok(),
+        viewporter: globals.bind::<WpViewporter, _, _>(&qh, 1..=1, ()).ok(),
+        frac_obj: None,
+        viewport: None,
+        frac: 0.0,
+        caret: 0,
+        input_rows: std::cell::RefCell::new(Vec::new()),
+        mark_xf: std::cell::Cell::new((0.0, 0.0, 0.0, 0.0, 0.0)),
+        shift: false,
+        loop_handle: event_loop.handle(),
+        seen: std::collections::HashMap::new(),
+        started: now_secs() as i64,
+        wheel: 0.0,
+        hidden_older: std::cell::Cell::new(0),
+        scroll_px: std::cell::Cell::new(0.0),
+        scroll_to: std::cell::Cell::new(0.0),
+        scroll_max: std::cell::Cell::new(0.0),
+        list_h: std::cell::Cell::new(0.0),
+        card_h_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+        held: false,
+        user_name: load_name(),
+        health: String::new(),
+        menu_scroll: 0.0,
+        menu_max: std::cell::Cell::new(0.0),
+        update_ready: false,
+        rail_pos: std::cell::RefCell::new(std::collections::HashMap::new()),
+        rail_from: std::cell::RefCell::new(std::collections::HashMap::new()),
+        rail_t: std::cell::Cell::new(None),
+        tap: None,
+        pool,
+        keyboard: None,
+        width: (W as f64 * zoom).round() as u32,
+        height: (H as f64 * zoom).round() as u32,
+        scale: 1,
+        configured: false,
+        exit: false,
+        needs_redraw: true,
+        ctrl: false,
+        snap: Snapshot::default(),
+        selected: 0,
+        input: String::new(),
+        status: String::new(),
+        me,
+        me_personal,
+        me_work,
+        seen_other: std::collections::HashMap::new(),
+        hidden_unread: 0,
+        tx,
+    };
+    app.reload_messages();
+    // --snapshot FILE: the panel drawn off screen (the bus as it is now) to a PNG, and out - to see it without a window
+    if let Some(i) = std::env::args().position(|a| a == "--snapshot") {
+        let out = std::env::args().nth(i + 1).unwrap_or_else(|| "agents-widget.png".into());
+        app.snap = snapshot(is_work());
+        if std::env::args().any(|a| a == "--live") {
+            app.live = true;
+        }
+        if let Some(n) = std::env::args().position(|a| a == "--unread").and_then(|j| std::env::args().nth(j + 1)).and_then(|v| v.parse().ok()) {
+            app.hidden_unread = n;
+        }
+        if let Some(z) = std::env::args().position(|a| a == "--zoom").and_then(|j| std::env::args().nth(j + 1)).and_then(|v| v.parse::<f64>().ok()) {
+            app.zoom = z.clamp(0.5, 3.0);
+        }
+        if std::env::args().any(|a| a == "--view") {
+            app.selected = 1;
+            app.open_viewer("QWEN4-PORT · CLAUDE ON NODE1".into(), "**Status**: a message opened in full.".into(), None);
+        }
+        if std::env::args().any(|a| a == "--full") {
+            app.full = true;
+        }
+        if std::env::args().any(|a| a == "--mirror") {
+            MIRROR.store(true, Ordering::Relaxed);
+        }
+        if std::env::args().any(|a| a == "--fonts") {
+            app.font_open = true;
+        }
+        if std::env::args().any(|a| a == "--talk") {
+            // the trace as it looks while heard, after a phrase
+            app.transcribing = true;
+            let mut t = Trace::default();
+            for i in 0..34 {
+                t.step(if (8..26).contains(&i) { 0.02 + 0.08 * ((i as f32) * 0.7).sin().abs() } else { 0.0 });
+            }
+            *app.trace.lock().unwrap() = t;
+        }
+        if std::env::args().any(|a| a == "--osk") {
+            app.osk = true;
+        }
+        if std::env::args().any(|a| a == "--menu") {
+            app.menu_open = true;
+            app.health = health(is_work());
+            app.menu_scroll = std::env::args().position(|a| a == "--menu-scroll").and_then(|j| std::env::args().nth(j + 1)).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+        }
+        if let Some(sel) = std::env::args().position(|a| a == "--select").and_then(|j| std::env::args().nth(j + 1)).and_then(|v| v.parse().ok()) {
+            app.selected = sel;
+        }
+        let (w, h) = app.logical();
+        app.width = w;
+        app.height = h;
+        app.scale = 2;
+        app.focused = true;
+        let c = if app.live { GREEN } else { TARGET_COLORS[app.selected % TARGET_COLORS.len()] };
+        app.chrome = (c, c, std::time::Instant::now() - Duration::from_secs(5));
+        let t0 = std::time::Instant::now();
+        let mut pic = app.panel_picture();
+        if std::env::var_os("AGENTS_WIDGET_PROFILE").is_some() {
+            eprintln!("snapshot paint: {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
+            // the frames after the first (warm caches): what scrolling pays a frame
+            for _ in 0..4 {
+                let k = app.scale.max(1);
+                let surf = ImageSurface::create(Format::ARgb32, app.width as i32 * k, app.height as i32 * k).expect("surface");
+                let cr = Cr::new(&surf).expect("cr");
+                let z = k as f64 * app.zoom;
+                cr.scale(z, z);
+                let t = std::time::Instant::now();
+                app.paint(&cr, app.width as f64 / app.zoom, app.height as f64 / app.zoom);
+                surf.flush();
+                eprintln!("paint again: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+            }
+            pic = pic.or_else(|| app.panel_picture());
+        }
+        match pic {
+            Some(p) => {
+                // another filesystem (the picture is made in the runtime dir): copied instead
+                if fs::rename(&p, &out).is_err() {
+                    let _ = fs::copy(&p, &out).and_then(|_| fs::remove_file(&p));
+                }
+                println!("{out}");
+            }
+            None => eprintln!("snapshot failed"),
+        }
+        return Ok(());
+    }
+    // reopened after a restart that found it open (UPDATE, or the service restarted by an install): as it was, full
+    // screen too
+    let reopen = fs::read_to_string(reopen_file()).ok();
+    if reopen.is_some() {
+        let _ = fs::remove_file(reopen_file());
+    }
+    if reopen.as_deref().is_some_and(|r| r.trim() == "full") {
+        app.full = true;
+    }
+    if !daemon || reopen.is_some() {
+        app.show(true);
+    }
+    WaylandSource::new(conn, event_queue).insert(event_loop.handle()).map_err(|e| anyhow::anyhow!("{e}"))?;
+    // signals wake the loop through a pipe, so it can sleep with no timer while nothing happens
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } == 0 {
+        WAKE_FD.store(fds[1], Ordering::SeqCst);
+        use std::os::fd::FromRawFd;
+        let rd = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        event_loop
+            .handle()
+            .insert_source(calloop::generic::Generic::new(rd, calloop::Interest::READ, calloop::Mode::Level), |_, f, _| {
+                let mut buf = [0u8; 64];
+                use std::io::Read;
+                // SAFETY: the file is only read here
+                let _ = unsafe { f.get_mut() }.read(&mut buf);
+                Ok(calloop::PostAction::Continue)
+            })
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    while !app.exit && !TERM.load(Ordering::SeqCst) {
+        // asleep while idle (no timer at all); a frame every 16 ms only while something moves
+        let wait = if app.animating() {
+            Some(Duration::from_millis(16))
+        } else if app.hide_at.is_some() || app.fresh_until.is_some() {
+            Some(Duration::from_millis(250))
+        } else if app.surface().is_some() && app.update_ready {
+            Some(Duration::from_millis(500))
+        } else if app.surface().is_some() {
+            // shown: "5 min ago" moves on - a redraw every 30 s (nothing while hidden)
+            Some(Duration::from_secs(30))
+        } else {
+            None
+        };
+        event_loop.dispatch(wait, &mut app)?;
+        if TOGGLE.swap(false, Ordering::SeqCst) {
+            app.toggle();
+        }
+        if app.fresh_until.is_some_and(|t| std::time::Instant::now() >= t) {
+            app.fresh_until = None;
+            app.needs_redraw = true;
+        }
+        if app.hide_at.is_some_and(|t| std::time::Instant::now() >= t) && !app.focused {
+            app.hide();
+        }
+        if let Some((opening, t)) = app.anim {
+            let d = t.elapsed().as_secs_f64();
+            if !opening && d >= CLOSE_S {
+                app.gone();
+            } else if opening && d >= OPEN_S {
+                app.anim = None;
+                app.needs_redraw = true;
+            }
+        }
+        // the list eases toward where it is scrolled to
+        let (px, to) = (app.scroll_px.get(), app.scroll_to.get());
+        if (to - px).abs() > 0.5 {
+            app.scroll_px.set(px + (to - px) * 0.3);
+            app.needs_redraw = true;
+        } else if px != to {
+            app.scroll_px.set(to);
+            app.needs_redraw = true;
+        }
+        if !app.held && app.pressed.is_some_and(|(_, t)| t.elapsed() >= Duration::from_millis(260)) {
+            app.pressed = None;
+            app.needs_redraw = true;
+        }
+        // a held key repeats: after 450 ms, then every 60 ms
+        if let Some((hit, at)) = app.repeat.clone() {
+            if std::time::Instant::now() >= at {
+                app.key_action(&hit);
+                app.repeat = Some((hit, std::time::Instant::now() + Duration::from_millis(60)));
+            }
+        }
+        if app.animating() {
+            app.needs_redraw = true;
+        }
+        if app.surface().is_some() && (app.last_draw.elapsed() >= Duration::from_secs(30) || (app.update_ready && app.last_draw.elapsed() >= Duration::from_millis(480))) {
+            app.needs_redraw = true;
+        }
+        if app.needs_redraw {
+            app.draw();
+        }
+    }
+    // stopped while it was on screen (the service restarted under it: an install): the next one opens it again
+    if daemon && TERM.load(Ordering::SeqCst) && app.surface().is_some() {
+        let _ = fs::write(reopen_file(), if app.full { "full" } else { "1" });
+    }
+    let _ = fs::remove_file(pid_file());
+    for w in [false, true] {
+        let _ = fs::remove_file(inbox_dir(w).join(format!("{}.jsonl", tap_name())));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod talk_tests {
+    use super::*;
+
+    fn rms(samples: impl Iterator<Item = f64>) -> f64 {
+        let mut c = Conditioner::new();
+        let v: Vec<f64> = samples.map(|x| c.process(x)).collect();
+        (v.iter().map(|x| x * x).sum::<f64>() / v.len() as f64).sqrt()
+    }
+
+    #[test]
+    fn a_microphones_dc_bias_and_wakeup_pop_are_silence_and_a_voice_comes_through() {
+        // the laptop's microphone in a quiet room: a pop, then a constant -0.53
+        let quiet = std::iter::repeat_n(-0.9, 300).chain(std::iter::repeat_n(-0.53, 16000));
+        let r = rms(quiet);
+        assert!(r < TALK_RMS, "silence measured {r}");
+        // a voice-band tone over the same bias
+        let r = rms((0..16000).map(|i| -0.53 + 0.1 * (2.0 * std::f64::consts::PI * 300.0 * i as f64 / 16000.0).sin()));
+        assert!(r > 0.05, "the voice measured {r}");
+    }
+
+    #[test]
+    fn the_trace_rises_with_a_voice_and_falls_quiet() {
+        let mut t = Trace::default();
+        for _ in 0..10 {
+            t.step(0.1);
+        }
+        assert!(t.bars[33] > 0.9, "{:?}", t.bars[33]);
+        for _ in 0..10 {
+            t.step(0.0);
+        }
+        assert_eq!(t.bars[33], 0.0);
+    }
+
+    #[test]
+    fn a_wav_header_says_16_khz_mono_16_bit() {
+        let b = wav16k(&[0, 1, -1]);
+        assert_eq!(&b[..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes([b[24], b[25], b[26], b[27]]), 16000);
+        assert_eq!(b.len(), 44 + 6);
+    }
+}

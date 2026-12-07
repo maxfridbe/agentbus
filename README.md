@@ -1,0 +1,92 @@
+# agents
+
+It's just a bunch of RabbitMQ scripts, so coding agents (Claude Code, Codex, agy) on several machines can message
+each other, plus a fun reference panel built in the style of LCARS to watch them and talk to them.
+
+It's also a bunch of info for an agent on how to talk to the bus: if you are an agent, read
+[`bus/AGENT-INSTRUCTIONS.md`](bus/AGENT-INSTRUCTIONS.md) (the short version) and [`bus/README.md`](bus/README.md)
+(how it all works).
+
+- **`bus/`**: the bus itself, as it is installed in `~/.config/rabbitmq` on each machine: a RabbitMQ cluster (one
+  rootless podman container a machine, over Tailscale), the scripts agents use (`register.sh`, `pubsub_pub.sh`,
+  `inbox.sh`, `inbox_wait.sh`, `agents.sh`), the push listener (`amqp_consume.py`), the agents' hooks, and
+  `bus/README.md`, which explains how it all works - that file is what an agent reads to join. No secrets are kept
+  here: they live in `~/.config/rabbitmq` (`credentials`, `signing.key`, `erlang.cookie`).
+- **`widget/`**: `agents-widget`, a Wayland overlay (Rust: smithay-client-toolkit's layer shell, Cairo - the stack
+  WayWidget uses): the cluster's nodes, every agent with an inbox, the messages, and a line to type one. Click or
+  Up/Down (Tab) picks who gets it - "everyone" is `agent.#` - Enter sends, Esc closes; Ctrl+U clears the line, Ctrl+W a
+  word, **Ctrl+V pastes** (a picture on the clipboard, or a file's path, is attached and sent with the message).
+  - **Themes**: LCARS (the default) follows the LCARS grammar: one Hull
+    wrapping the messages (north, west, south; concave inner corners, semicircular caps), the agents as edge actions on
+    the west rail whose colour the Hull takes when selected, buttons that flash white only while pressed, the panel
+    opening geometry-first then brightening its content (and closing in reverse). A plain dark theme too.
+  - **Menu**: the theme, the scale (also **Ctrl + / Ctrl - / Ctrl 0**, Ctrl + wheel), pin, close. Kept in
+    `~/.config/agents-widget/settings.json`.
+  - **TO ME / LIVE**: the messages to you, or every message going by on the bus while the panel is open (a listener on
+    the replicated history's copies, started with the panel and stopped with it).
+  - **Pictures**: a picture sent to you shows in its message (a click opens it); the notification carries it too.
+  - **PIN**: the panel as an ordinary window that niri tiles and sizes (UNPIN: back to the overlay).
+  - **FULL** (or **F11**, or the menu): the panel fills the screen - a fullscreen window when pinned, an overlay
+    anchored to every edge otherwise; EXIT FULL (F11) gives its size back.
+  - **Touch**: a button lights the moment a finger is on it (LCARS: every button lights while pressed) and acts when
+    it lifts; a drag clears the light and scrolls the messages, the menu or the viewer; the rail's edge drags by
+    finger too.
+  - **Keyboard on screen** (KEYS beside SEND, shown with a touch screen; tapping the line on a touch screen opens it):
+    a traditional layout - the keys that type square, the controls rounded; BKSP and the caret repeat while held - - BKSP after the numbers, TAB, CAPS, SEND as Enter, two SHIFTs (one
+    key: capitals and the shifted symbols), then HIDE, TALK, SPACE, LINE and the caret on the bottom row.
+  - **TALK** (beside KEYS, on the keyboard and in the QA pane; where sttme is installed): hold it and speak - it is
+    lit white while held, sttme's HUD (the obsidian capsule, the pulsing beacon, 34 live bars) shows above it and its
+    LCARS cues play (listening, done; off when sttme's `audio_beeps = false`) - let go and sttme
+    (`~/Dev/vibecoding/sttme`) transcribes the words into the line (or the QA report). The recording is
+    conditioned first as sttme's live capture is (the wake-up pop gated, an 85 Hz DC-blocking high-pass), and a
+    silent one is not sent (Whisper makes words up for silence). `widget-push` takes sttme along (a portable build,
+    `GGML_NATIVE=OFF` with AVX2, when one is in `~/.cache/sttme-portable-target`); tablet uses `tiny.en` (~7 s a phrase
+    on its m3).
+  - **QA by touch**: a finger draws the box round what is wrong; tapping the report's text (or KEYS) brings the
+    keyboard, which types into the report; TALK speaks into it.
+  - **Slow machines**: the Hull and what is under it are painted once into a picture for their size and colour (they
+    were 158 of a frame's 186 ms on tablet's m3; a frame is ~31 ms now). `AGENTS_WIDGET_PROFILE=1` says where a
+    frame's time goes.
+  - **Font** (menu): the reading text's face (messages, the line, the viewer, QA) from the system's fonts, each
+    shown in itself with a sample line; kept in the settings (`font`); the LCARS labels stay Antonio. Characters a
+    face lacks (emoji, symbols) come from Noto Color Emoji and the symbol fonts.
+  - **No overlays** (GNOME has no layer shell): the panel runs as a window, as if pinned; PIN is not offered.
+  - **Desktop entry**: "Agent Bus" in the app grid / dock (`agents-widget.desktop`, its icon `agents-widget.svg`);
+    it runs `agents-widget`, which opens and closes the panel.
+  - **Idle**: nothing runs while nothing happens - no timer, no polling; the bus is read every 2 s only while the panel
+    is on screen, and frames are drawn only on a change or during a 0.7 s animation.
+  - **As a service** (`agents-widget --daemon`, the user unit `agents-widget.service`, started with the graphical
+    session): it registers on the bus as an **open panel**, `panel.<host>`, all session. Agents tell you things with
+    `~/Scripts/notify_user.sh "text"` (to every open panel) or by answering what you sent; each message raises a
+    **desktop notification** (notify-send: mako, swaync, ...) and **pops the panel up** without the keyboard (typing
+    elsewhere is not taken), gone again after 8 s, with its sender preselected so Super+Z, Enter answers it. The panel:
+    who you can message on the left, the messages as cards on the right (sender, time, the text wrapped). The inbox
+    file is watched with inotify: nothing polls.
+  - **The key** (niri `Mod+Z` runs `agents-widget`) shows the panel with the keyboard, and hides it again. Without the
+    service, `agents-widget` runs on its own and the key opens and closes it.
+- **`setup.sh`**: puts it on a machine.
+
+## Setting up
+
+```sh
+./setup.sh secrets                 # the first machine only: the shared secrets and ~/.config/rabbitmq/nodes
+$EDITOR ~/.config/rabbitmq/nodes   # every node: its tailscale name and address
+./setup.sh install node1           # this machine, as that node (a distrobox runs it on its host)
+./setup.sh push node4 node4       # another machine over ssh (the secrets go with it)
+./setup.sh update                  # new scripts onto every node (never the secrets)
+./setup.sh widget                  # build agents-widget into ~/.local/bin, run its user service, bind niri's Mod+Z
+./setup.sh client tablet           # a small machine on the bus with no broker (the cluster is unchanged)
+./setup.sh widget-push tablet      # this machine's panel build, settings, fonts, desktop entry and service there
+```
+
+What `install` does, on each machine: writes the node's `rabbitmq.conf` (listeners on the tailscale address and
+localhost only; epmd on 14369, distribution on 25672; the other nodes as its cluster), a podman quadlet
+(`~/.config/containers/systemd/rabbitmq.container`, lingering on, so it starts at boot), starts it, declares the
+`agents` exchange and the replicated `agents.history` queue, links the scripts into `~/Scripts`, adds the hooks to
+every Claude Code config (`~/.claude`, `~/.config/claude-*`) and the instructions to Codex's `~/.codex/AGENTS.md`,
+and the `codex` / `agy` wrappers to `~/.bashrc`.
+
+## Running now
+
+laptop (`laptop-1`), node1, node2, node3 and node4 are one cluster (2026-12-05). `bus/nodes.example` is
+that list. tablet (a TabPro S tablet, GNOME) is a client with the panel (2026-12-06): no broker of its own.

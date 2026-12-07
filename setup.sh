@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# setup.sh - the agent bus from this repository (README.md):
+#
+#   ./setup.sh secrets              on the first machine only: make ~/.config/rabbitmq's secrets (the broker's
+#                                   credentials, the signing key, the Erlang cookie) and its nodes list (from
+#                                   bus/nodes.example). Never overwrites ones that exist.
+#   ./setup.sh install NODE         this machine as NODE (a name in ~/.config/rabbitmq/nodes): the scripts into
+#                                   ~/.config/rabbitmq, then bin/install.sh (the podman quadlet, the cluster, the
+#                                   agents' hooks). Inside a distrobox it runs on the host.
+#   ./setup.sh push SSH-HOST NODE   another machine: the scripts and this machine's secrets and nodes over ssh, then
+#                                   install there.
+#   ./setup.sh update               the scripts (never the secrets) onto this machine and every node in nodes that
+#                                   ssh reaches by its name, and the agents' hooks refreshed.
+#   ./setup.sh widget               build agents-widget (Rust) into ~/.local/bin, run it as a user service (its inbox
+#                                   held, replies notified), bind niri's Mod+Z to show and hide it.
+#   ./setup.sh client SSH-HOST      another machine on the bus with no broker of its own (a small one: a tablet): the
+#                                   scripts, this machine's secrets and nodes, ~/Scripts and the agents' hooks; its
+#                                   scripts use the first node that answers. The cluster is not changed.
+#   ./setup.sh widget-push SSH-HOST this machine's agents-widget build onto another machine, with this machine's
+#                                   panel settings and the LCARS fonts, its desktop entry and icon, and its service.
+set -euo pipefail
+REPO="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+D="$HOME/.config/rabbitmq"
+SECRETS=(credentials signing.key erlang.cookie)
+
+in_box() { [ -f /run/.containerenv ] || [ -n "${DISTROBOX_ENTER_PATH:-}" ]; }
+on_host() { if in_box && command -v host-spawn >/dev/null 2>&1; then host-spawn "$@"; else "$@"; fi; }
+
+sync_scripts() { # into ~/.config/rabbitmq: everything but the secrets and the nodes list
+  mkdir -p "$D/bin"; chmod 700 "$D"
+  cp -p "$REPO"/bus/bin/* "$D/bin/"
+  cp -p "$REPO/bus/README.md" "$REPO/bus/AGENT-INSTRUCTIONS.md" "$REPO/bus/agent-wrappers.sh" "$D/"
+  chmod +x "$D"/bin/*.sh
+  mkdir -p "$HOME/Scripts"
+  for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh; do ln -sfn "$D/bin/$s" "$HOME/Scripts/$s"; done
+}
+
+case "${1:-}" in
+  secrets)
+    mkdir -p "$D"; chmod 700 "$D"; umask 077
+    [ -f "$D/erlang.cookie" ] || openssl rand -hex 32 | tr -d '\n' > "$D/erlang.cookie"
+    [ -f "$D/signing.key" ] || openssl rand -hex 32 | tr -d '\n' > "$D/signing.key"
+    [ -f "$D/credentials" ] || printf 'RMQ_USER=agents\nRMQ_PASS=%s\n' "$(openssl rand -hex 24)" > "$D/credentials"
+    [ -f "$D/nodes" ] || { cp "$REPO/bus/nodes.example" "$D/nodes"; chmod 644 "$D/nodes"; echo "edit $D/nodes: each node's tailscale name and address"; }
+    echo "secrets in $D (copy them to every node with: ./setup.sh push SSH-HOST NODE)"
+    ;;
+  install)
+    node="${2:?./setup.sh install NODE}"
+    for s in "${SECRETS[@]}" nodes; do [ -f "$D/$s" ] || { echo "no $D/$s: ./setup.sh secrets on the first machine, push from there to the rest" >&2; exit 1; }; done
+    sync_scripts
+    on_host "$D/bin/install.sh" "$node"
+    ;;
+  push)
+    host="${2:?./setup.sh push SSH-HOST NODE}"; node="${3:?./setup.sh push SSH-HOST NODE}"
+    tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+    mkdir -p "$tmp/rabbitmq/bin"
+    cp -p "$REPO"/bus/bin/* "$tmp/rabbitmq/bin/"
+    cp -p "$REPO/bus/README.md" "$REPO/bus/AGENT-INSTRUCTIONS.md" "$REPO/bus/agent-wrappers.sh" "$tmp/rabbitmq/"
+    for s in "${SECRETS[@]}" nodes; do cp -p "$D/$s" "$tmp/rabbitmq/"; done
+    chmod 700 "$tmp/rabbitmq"
+    tar -C "$tmp" -cpf - rabbitmq | ssh "$host" 'mkdir -p ~/.config && cd ~/.config && tar -xpf - && chmod 700 rabbitmq'
+    ssh "$host" "\$HOME/.config/rabbitmq/bin/install.sh '$node'"
+    ;;
+  update)
+    sync_scripts
+    "$D/bin/hooks_install.sh" >/dev/null || true
+    me="$(cat "$D/host-label" 2>/dev/null || hostname -s 2>/dev/null || hostname)"
+    grep -v '^\s*#' "$D/nodes" | awk 'NF==2 {print $1}' | while read -r n; do
+      case "$n" in "$me" | "$me"-1) continue ;; esac
+      if tar -C "$REPO/bus" -cpf - bin README.md AGENT-INSTRUCTIONS.md agent-wrappers.sh |
+        ssh -o ConnectTimeout=8 -o BatchMode=yes "$n" 'mkdir -p ~/.config/rabbitmq && cd ~/.config/rabbitmq && tar -xpf - && chmod +x bin/*.sh && bin/hooks_install.sh >/dev/null 2>&1; true' </dev/null; then
+        echo "updated $n"
+      else
+        echo "could not reach $n by ssh" >&2
+      fi
+    done
+    ;;
+  widget)
+    (cd "$REPO/widget" && cargo build --release)
+    mkdir -p "$HOME/.local/bin"
+    install -m 755 "$REPO/widget/target/release/agents-widget" "$HOME/.local/bin/agents-widget"
+    cfg="$HOME/.config/niri/config.kdl"
+    if [ -f "$cfg" ] && ! grep -q 'agents-widget' "$cfg"; then
+      if grep -qE '^\s*Mod\+Z[ {]' "$cfg"; then
+        echo "niri: Mod+Z is bound to something else; bind agents-widget yourself" >&2
+      else
+        cp "$cfg" "$cfg.bak-agents-widget"
+        python3 - "$cfg" "$HOME/.local/bin/agents-widget" <<'PY'
+import sys, re
+path, binary = sys.argv[1], sys.argv[2]
+s = open(path).read()
+line = f'    Mod+Z hotkey-overlay-title="Agent bus: who is registered, send a message" {{ spawn "{binary}"; }}\n'
+m = re.search(r"^binds\s*\{\n", s, re.M)
+if not m:
+    sys.exit("no binds block in " + path)
+s = s[:m.end()] + line + s[m.end():]
+open(path, "w").write(s)
+PY
+        echo "niri: Mod+Z opens agents-widget ($cfg; backup .bak-agents-widget)"
+      fi
+    fi
+    # pinned as a window, it has no border or focus ring in niri (its LCARS hull is its frame)
+    if [ -f "$cfg" ] && ! grep -q 'app-id="^agents-widget$"' "$cfg"; then
+      printf '\n// agents-widget pinned as a window: no border, no focus ring\nwindow-rule {\n    match app-id="^agents-widget$"\n    border { off; }\n    focus-ring { off; }\n    shadow { off; }\n}\n' >> "$cfg"
+    fi
+    # the desktop entry (the app grid, a dock) and its icon: it runs `agents-widget`, which opens and closes the panel
+    mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/scalable/apps"
+    install -m 644 "$REPO/widget/agents-widget.desktop" "$HOME/.local/share/applications/agents-widget.desktop"
+    install -m 644 "$REPO/widget/agents-widget.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/agents-widget.svg"
+    on_host update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
+    # the service: the widget's inbox held for the whole session, replies notified (on the host, outside a distrobox)
+    mkdir -p "$HOME/.config/systemd/user"
+    cp "$REPO/widget/agents-widget.service" "$HOME/.config/systemd/user/agents-widget.service"
+    on_host systemctl --user daemon-reload
+    on_host systemctl --user enable agents-widget.service >/dev/null 2>&1 || true
+    on_host systemctl --user restart agents-widget.service
+    echo "agents-widget in ~/.local/bin; its service: systemctl --user status agents-widget"
+    ;;
+  client)
+    host="${2:?./setup.sh client SSH-HOST}"
+    tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+    mkdir -p "$tmp/rabbitmq/bin"
+    cp -p "$REPO"/bus/bin/* "$tmp/rabbitmq/bin/"
+    cp -p "$REPO/bus/README.md" "$REPO/bus/AGENT-INSTRUCTIONS.md" "$REPO/bus/agent-wrappers.sh" "$tmp/rabbitmq/"
+    for s in "${SECRETS[@]}" nodes; do cp -p "$D/$s" "$tmp/rabbitmq/"; done
+    chmod 700 "$tmp/rabbitmq"
+    tar -C "$tmp" -cpf - rabbitmq | ssh "$host" 'mkdir -p ~/.config && cd ~/.config && tar -xpf - && chmod 700 rabbitmq && chmod +x rabbitmq/bin/*.sh'
+    ssh "$host" 'mkdir -p ~/Scripts && for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh; do ln -sfn ~/.config/rabbitmq/bin/$s ~/Scripts/$s; done; ~/.config/rabbitmq/bin/hooks_install.sh >/dev/null 2>&1 || true; . ~/.config/rabbitmq/bin/rmq_lib.sh && echo "the bus answers at $(rmq_base)"'
+    ;;
+  widget-push)
+    host="${2:?./setup.sh widget-push SSH-HOST}"
+    bin="$HOME/.local/bin/agents-widget"; [ -x "$bin" ] || bin="$REPO/widget/target/release/agents-widget"
+    [ -x "$bin" ] || { echo "no agents-widget build: ./setup.sh widget first" >&2; exit 1; }
+    tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+    mkdir -p "$tmp/.local/bin" "$tmp/.local/share/applications" "$tmp/.local/share/icons/hicolor/scalable/apps" "$tmp/.local/share/fonts" "$tmp/.config/systemd/user" "$tmp/.config/agents-widget"
+    install -m 755 "$bin" "$tmp/.local/bin/agents-widget"
+    install -m 644 "$REPO/widget/agents-widget.desktop" "$tmp/.local/share/applications/"
+    install -m 644 "$REPO/widget/agents-widget.svg" "$tmp/.local/share/icons/hicolor/scalable/apps/"
+    install -m 644 "$REPO/widget/agents-widget.service" "$tmp/.config/systemd/user/"
+    # the LCARS faces (Antonio, Oswald) where this machine has them
+    find "$HOME/.local/share/fonts" -maxdepth 1 \( -iname 'antonio*' -o -iname 'oswald*' \) -exec cp -p {} "$tmp/.local/share/fonts/" \; 2>/dev/null || true
+    # the panel's settings (theme, scale, name, rail), not where a window was pinned on this desktop
+    # (only where the other has none: its own scale and rail are kept - pushes overwrote them, "zoom not persisted")
+    [ -f "$HOME/.config/agents-widget/settings.json" ] && cp -p "$HOME/.config/agents-widget/settings.json" "$tmp/.config/agents-widget/settings.json.new"
+    # TALK's speech to text: sttme - a portable build (no host-CPU tuning: AVX2, built with GGML_NATIVE=OFF into
+    # ~/.cache/sttme-portable-target) before this machine's own - and, where the other has none, this config; the
+    # other machine fetches the model its config names
+    stt="$HOME/.cache/sttme-portable-target/release/sttme"; [ -x "$stt" ] || stt="$HOME/.local/bin/sttme"
+    if [ -x "$stt" ]; then
+      install -m 755 "$stt" "$tmp/.local/bin/sttme"
+      [ -f "$HOME/.config/sttme/config.toml" ] && { mkdir -p "$tmp/.config/sttme"; cp -p "$HOME/.config/sttme/config.toml" "$tmp/.config/sttme/config.toml.new"; }
+    fi
+    tar -C "$tmp" -cpf - .local .config | ssh "$host" 'tar -C "$HOME" -xpf -; w=~/.config/agents-widget/settings.json; if [ -f $w.new ]; then [ -f $w ] || mv $w.new $w; rm -f $w.new; fi; c=~/.config/sttme/config.toml; if [ -f $c.new ]; then [ -f $c ] || mv $c.new $c; rm -f $c.new; fi; if [ -x ~/.local/bin/sttme ]; then m=$(grep -m1 "^model" $c 2>/dev/null | cut -d\" -f2); [ -f ~/.cache/sttme/models/ggml-${m:-base}.bin ] || RUST_LOG=error ~/.local/bin/sttme download-model ${m:-base} >/dev/null 2>&1; fi'
+    ssh "$host" 'fc-cache -f ~/.local/share/fonts >/dev/null 2>&1; update-desktop-database ~/.local/share/applications >/dev/null 2>&1; systemctl --user daemon-reload && systemctl --user enable agents-widget.service >/dev/null 2>&1; if systemctl --user is-active -q graphical-session.target; then systemctl --user restart agents-widget.service; echo "agents-widget running: $(systemctl --user is-active agents-widget.service)"; else echo "agents-widget installed; it starts with the next graphical login"; fi'
+    ;;
+  *)
+    sed -n '2,/^set -euo/p' "$0" | grep -v '^set ' | sed 's/^# \{0,1\}//'
+    exit 2
+    ;;
+esac

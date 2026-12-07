@@ -1,0 +1,7 @@
+# the bus's secrets never live here (they are in ~/.config/rabbitmq), but in case one is copied in by mistake
+credentials
+signing.key
+erlang.cookie
+*.cookie
+widget/target/
+__pycache__/

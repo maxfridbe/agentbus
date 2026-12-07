@@ -1,0 +1,6 @@
+# node (tailscale name)  tailscale ip
+node1      100.64.0.1
+node2      100.64.0.2
+laptop-1   100.64.0.3
+node3      100.64.0.4
+node4      100.64.0.5
