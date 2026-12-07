@@ -90,6 +90,11 @@ only, as a window onto a bus running on Linux).
 
 Versions are `yy.mmdd.##`: the date and the day's release number. Pushing such a tag builds and publishes it.
 
+## Android
+
+The panel for a phone is in [`android/`](android/README.md): build the APK with podman or docker, then give it a bus
+file made by `./setup.sh phone`.
+
 ## Setting up
 
 ```sh

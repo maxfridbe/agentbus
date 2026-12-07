@@ -19,6 +19,8 @@
 #   ./setup.sh work-only SSH-HOST   another machine on the WORK side alone: a login that reaches only the work vhost
 #                                   and work's own signing key (made here on first use and given to every node), never
 #                                   the personal secrets; its agents register on work.
+#   ./setup.sh phone [work-only]    the bus file the Android app imports (android/README.md), into ~/Downloads: it
+#                                   holds secrets. work-only: the work login and key alone (after setup.sh work-only).
 #   ./setup.sh widget-push SSH-HOST this machine's agents-widget build onto another machine, with this machine's
 #                                   panel settings and the LCARS fonts, its desktop entry and icon, and its service.
 set -euo pipefail
@@ -172,6 +174,21 @@ PY
     tar -C "$tmp" -cpf - rabbitmq | ssh "$host" 'mkdir -p ~/.config && cd ~/.config && tar -xpf - && chmod 700 rabbitmq && chmod 600 rabbitmq/credentials rabbitmq/signing.work.key && chmod +x rabbitmq/bin/*.sh && rm -f rabbitmq/signing.key rabbitmq/erlang.cookie'
     # (~/.claude made if it is not there yet, so the hooks are in place when Claude Code first runs)
     ssh "$host" 'mkdir -p ~/Scripts ~/.claude && for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh; do ln -sfn ~/.config/rabbitmq/bin/$s ~/Scripts/$s; done; ~/.config/rabbitmq/bin/hooks_install.sh && . ~/.config/rabbitmq/bin/rmq_lib.sh && echo "$RMQ_SPACE space; the bus answers at $(rmq_base)"'
+    ;;
+  phone)
+    out="$HOME/Downloads/agentbus-phone-PRIVATE.json"
+    cred="$D/credentials"; only=""
+    if [ "${2:-}" = work-only ]; then
+      cred="$D/credentials.work"; only=work; out="$HOME/Downloads/agentbus-phone-work-PRIVATE.json"
+      [ -f "$cred" ] || { echo "no work login yet: ./setup.sh work-only SSH-HOST makes it" >&2; exit 1; }
+    fi
+    umask 077; mkdir -p "$HOME/Downloads"; rm -f "$out"
+    # (the secrets go to jq through the environment, not its arguments)
+    BUS_USER="$(sed -n 's/^RMQ_USER=//p' "$cred")" BUS_PASS="$(sed -n 's/^RMQ_PASS=//p' "$cred")" \
+    BUS_KEY="$([ -n "$only" ] || cat "$D/signing.key")" BUS_WORK="$(cat "$D/signing.work.key" 2>/dev/null || true)" ONLY="$only" \
+      jq -n --rawfile nodes "$D/nodes" '{nodes: [$nodes | split("\n")[] | select(test("^\\s*(#|$)") | not) | [splits("\\s+")] | map(select(. != "")) | last],
+        user: env.BUS_USER, pass: env.BUS_PASS, key: env.BUS_KEY, work_key: env.BUS_WORK, space_only: env.ONLY}' > "$out"
+    echo "$out (secrets: move it to the phone privately, delete it after importing)"
     ;;
   widget-push)
     host="${2:?./setup.sh widget-push SSH-HOST}"
