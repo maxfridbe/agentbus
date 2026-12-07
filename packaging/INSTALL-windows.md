@@ -6,6 +6,21 @@ first with the Linux download, on at least one machine. The panel on Windows is 
 This folder has `agents-widget.exe`, the DLLs it needs, and the LCARS font (`fonts\`, loaded by the panel itself).
 Nothing needs installing.
 
+## The short way
+
+Unzip the whole download and double-click `setup.cmd`. It installs the panel for you (in `%LOCALAPPDATA%\agentbus`,
+with a desktop shortcut), asks for the ssh login of a machine already on the bus to copy its three files, checks a
+broker answers, and starts the panel. In PowerShell, with the choices up front:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup.ps1 -From me@node1 -Space work
+```
+
+No ssh from this PC? Copy `credentials`, `signing.key` and `nodes` (from `~/.config/rabbitmq` on a bus machine) into a
+folder named `config` beside `setup.cmd`, then double-click it.
+
+The steps below are the same by hand.
+
 ## 1. Reach the bus
 
 The Windows machine has to reach a broker machine on port 15672. On the same LAN that is enough; otherwise install

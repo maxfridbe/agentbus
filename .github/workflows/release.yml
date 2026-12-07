@@ -80,6 +80,7 @@ jobs:
             done
           done
           cp packaging/INSTALL-windows.md "$d/INSTALL.md"
+          cp packaging/setup.ps1 packaging/setup.cmd "$d/"
           curl -fsSL -o "$d/fonts/Antonio.ttf" "https://github.com/google/fonts/raw/main/ofl/antonio/Antonio%5Bwght%5D.ttf"
           curl -fsSL -o "$d/fonts/OFL.txt" "https://github.com/google/fonts/raw/main/ofl/antonio/OFL.txt"
       - name: Check the packaged program runs with nothing else on the PATH, then zip it
@@ -91,6 +92,21 @@ jobs:
           if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "the panel did not finish" }
           if (-not (Test-Path "$PWD\check-windows.png")) { throw "no snapshot (exit $($p.ExitCode))" }
           Compress-Archive -Path $d -DestinationPath "$PWD\dist\agentbus-panel-windows-x86_64.zip"
+      - name: Check setup.ps1 (Windows PowerShell, made-up bus files, no run)
+        shell: powershell
+        run: |
+          $t = "$env:RUNNER_TEMP\setup-check"
+          Expand-Archive dist\agentbus-panel-windows-x86_64.zip $t
+          $d = "$t\agentbus-panel-windows-x86_64"
+          mkdir "$d\config" | Out-Null
+          Set-Content "$d\config\credentials" "RMQ_USER=u`nRMQ_PASS=p"
+          Set-Content "$d\config\signing.key" "k"
+          Set-Content "$d\config\nodes" "node1 127.0.0.1"
+          & "$d\setup.ps1" -Space work -Name CiPc -NoRun
+          foreach ($f in "$env:LOCALAPPDATA\agentbus\agents-widget.exe", "$env:LOCALAPPDATA\agentbus\fonts\Antonio.ttf", "$env:USERPROFILE\.config\rabbitmq\signing.key", "$([Environment]::GetFolderPath('Desktop'))\Agent bus.lnk") { if (-not (Test-Path $f)) { throw "missing $f" } }
+          $s = [IO.File]::ReadAllBytes("$env:USERPROFILE\.config\agents-widget\settings.json")
+          if ($s[0] -ne 123 -or ([Text.Encoding]::UTF8.GetString($s) | ConvertFrom-Json).space -ne 'work') { throw "settings.json wrong" }
+          if ((Get-Content "$env:USERPROFILE\.config\rabbitmq\host-label") -ne 'cipc') { throw "host-label wrong" }
       - uses: actions/upload-artifact@v4
         with:
           name: agentbus-panel-windows-x86_64
