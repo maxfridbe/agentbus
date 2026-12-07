@@ -134,8 +134,44 @@ jobs:
           name: check-windows
           path: check-windows.png
 
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      # the whole history: the app's versionCode is the commit count (android/build.sh)
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # The signing key is in the repository's secrets, never in the repository. Without it the build fails: an APK
+      # signed with a key made on the spot could not update an installed one.
+      - name: Signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PROPERTIES: ${{ secrets.ANDROID_KEYSTORE_PROPERTIES }}
+        run: |
+          [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PROPERTIES" ] || { echo "::error::the ANDROID_KEYSTORE secrets are not set"; exit 1; }
+          umask 077
+          mkdir -p "$RUNNER_TEMP/keys"
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/keys/release.keystore"
+          printf '%s\n' "$KEYSTORE_PROPERTIES" > "$RUNNER_TEMP/keys/keystore.properties"
+      - name: Test and build
+        run: |
+          export CONTAINER_ENGINE=docker KEYSTORE_DIR="$RUNNER_TEMP/keys"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then export VERSION_NAME="$GITHUB_REF_NAME"; fi
+          # (the container writes the app's build folder as its own user)
+          chmod -R a+rwX android/apps
+          BUILD_TASK="testReleaseUnitTest assembleRelease" android/build.sh agentbus
+          mkdir -p dist
+          cp android/output/agentbus/*-release.apk dist/agentbus-android.apk
+      - name: The APK is signed
+        run: docker run --rm -v "$PWD/dist:/d:ro" androidbase-builder /opt/android-sdk/build-tools/34.0.0/apksigner verify --print-certs /d/agentbus-android.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agentbus-android
+          path: dist/agentbus-android.apk
+          if-no-files-found: error
+
   publish:
-    needs: [linux, windows]
+    needs: [linux, windows, android]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:

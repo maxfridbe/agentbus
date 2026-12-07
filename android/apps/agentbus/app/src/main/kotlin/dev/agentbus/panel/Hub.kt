@@ -2,6 +2,7 @@ package dev.agentbus.panel
 
 import android.content.Context
 import android.os.Build
+import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
@@ -19,6 +20,13 @@ object Hub {
         Config.parse(configFile(c).readText())
     } catch (e: Exception) {
         null
+    }
+
+    /** the bus file's fields, "" where there is none yet */
+    fun fields(c: Context): JSONObject = try {
+        JSONObject(configFile(c).readText())
+    } catch (e: Exception) {
+        JSONObject()
     }
 
     fun import(c: Context, text: String) {

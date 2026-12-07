@@ -22,6 +22,14 @@ class BusTest {
     }
 
     @Test
+    fun serversAsTyped() {
+        assertEquals("http://100.1.2.3:15672/api", apiBase("100.1.2.3"))
+        assertEquals("http://node1:8080/api", apiBase("node1:8080"))
+        assertEquals("https://bus.example.org/api", apiBase("https://bus.example.org/"))
+        assertEquals("http://[fd7a::1]:15672/api", apiBase("fd7a::1"))
+    }
+
+    @Test
     fun workOnlyBusFile() {
         val c = Config.parse("""{"nodes":["10.0.0.1"],"user":"agents-work","pass":"p","work_key":"w","space_only":"work"}""")
         assertEquals(listOf(true), c.spaces)
@@ -36,6 +44,8 @@ class BusTest {
         val config = Config.parse("""{"nodes":["$node"],"user":"guest","pass":"guest","key":"testkey"}""")
         val a = Bus(config, "phone-a")
         val b = Bus(config, "phone-b")
+        // (the test broker has no work vhost)
+        assertTrue(runCatching { a.check() }.exceptionOrNull()?.message?.startsWith("work space") == true)
         a.declare(false)
         b.declare(false)
         assertEquals(listOf("panel.phone-b"), a.inboxes(false))

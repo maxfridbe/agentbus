@@ -80,6 +80,17 @@ fun matches(pattern: List<String>, name: List<String>): Boolean {
     return name.isNotEmpty() && (pattern[0] == "*" || pattern[0] == name[0]) && matches(rest, name.drop(1))
 }
 
+/** A node as typed: a name or address (port 15672), name:port, or a whole http(s) address */
+fun apiBase(node: String): String {
+    val n = node.trim().trimEnd('/')
+    return when {
+        "://" in n -> "$n/api"
+        n.count { it == ':' } == 1 -> "http://$n/api"
+        ':' in n -> "http://[${n.trim('[', ']')}]:15672/api" // IPv6
+        else -> "http://$n:15672/api"
+    }
+}
+
 /** The bus over the RabbitMQ management API (the Windows panel does the same: winbus.rs). */
 class Bus(val config: Config, private val host: String) {
     @Volatile private var last = 0
@@ -91,7 +102,7 @@ class Bus(val config: Config, private val host: String) {
         var why: Exception = Exception("no nodes")
         for (i in config.nodes.indices) {
             val n = (last + i) % config.nodes.size
-            val c = URL("http://${config.nodes[n]}:15672/api$path").openConnection() as HttpURLConnection
+            val c = URL(apiBase(config.nodes[n]) + path).openConnection() as HttpURLConnection
             try {
                 c.requestMethod = method
                 c.connectTimeout = 3000
@@ -116,6 +127,18 @@ class Bus(val config: Config, private val host: String) {
             }
         }
         throw why
+    }
+
+    /** Does a node answer and take the login, in each space? Throws with the reason if not. */
+    fun check() {
+        for (work in config.spaces) {
+            try {
+                api("GET", "/queues/${vhost(work)}?columns=name")
+            } catch (e: HttpError) {
+                val space = if (work) "work" else "personal"
+                throw Exception(if (e.code == 401) "the user or password is refused" else "$space space: ${e.message}")
+            }
+        }
     }
 
     /** This phone's inbox. The broker keeps it an hour unread, so a phone that dozes does not lose its messages. */

@@ -6,6 +6,10 @@ app is in the background. Text and files are shown as plain text, pictures inlin
 
 The phone must reach the nodes' management port (15672): the same LAN, or Tailscale.
 
+## Download
+
+Each [release](https://github.com/maxfridbe/agentbus/releases) has `agentbus-android.apk`.
+
 ## Build
 
 Needs only podman or docker (this is [AndroidBase](https://github.com/maxfridbe/AndroidBase)'s build system):
@@ -21,10 +25,15 @@ update an installed app (uninstall first). It is not in the repository.
 ## Set up
 
 1. Install the APK (copy it to the phone and open it, or `adb install`).
-2. On a machine of the bus: `./setup.sh phone` (or `./setup.sh phone work-only`). It writes the **bus file** into
-   `~/Downloads`. It holds the bus's password and signing key: move it to the phone privately (cable, Taildrop), not
-   through mail or a chat.
-3. In the app: give the phone a name, IMPORT BUS FILE, then delete the file.
+2. Name the phone, then give it the bus in one of these ways (MENU in the app):
+   - **Server and keys**: type or paste the node addresses, the user and password (`~/.config/rabbitmq/credentials`) and
+     the signing keys (`signing.key`, `signing.work.key`). TEST AND SAVE tries them first.
+   - **A bus file**: `./setup.sh phone` (or `./setup.sh phone work-only`) on a machine of the bus writes it into
+     `~/Downloads`. Move it to the phone privately (cable, Taildrop), then IMPORT BUS FILE, or copy its text and PASTE BUS
+     FILE. Delete the file after.
+
+Under a conversation's line: **KEYS** (the panel's own keyboard), **ANDROID** (the phone's), **PASTE**, and **VOICE**
+(the phone's speech recognition, which may send the audio to its maker; the text waits on the line until you SEND).
 
 The app keeps the connection with a quiet notification; its *Disconnect* takes the phone off the bus. Android may still
 delay it in deep sleep: the broker holds the phone's messages for an hour, and allowing the app unrestricted battery use
