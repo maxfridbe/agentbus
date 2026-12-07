@@ -82,6 +82,12 @@ why the docs say "tailscale address" everywhere.
 Also: podman (each node's broker is a rootless container), python3, jq, curl and openssl, plus ssh between the
 machines for `setup.sh push` and `update`.
 
+## Downloads
+
+[Releases](https://github.com/maxfridbe/agentbus/releases) has prebuilt downloads, each with an `INSTALL.md`:
+`agentbus-linux-x86_64.tar.gz` (the bus, its scripts and the panel) and `agentbus-panel-windows-x86_64.zip` (the panel
+only, as a window onto a bus running on Linux).
+
 ## Setting up
 
 ```sh

@@ -1,4 +1,5 @@
-//! agents-widget: a Wayland overlay of the agent bus (README.md beside this crate). It lists every agent with an inbox
+//! agents-widget: a Wayland overlay (wl.rs; a window on Windows: win.rs, winbus.rs) of the agent bus (README.md
+//! beside this crate). It lists every agent with an inbox
 //! now - its name, folder, node and the messages waiting - with the cluster's nodes along the top, and has a line to
 //! type a message: Up/Down picks who gets it ("everyone" is `agent.#`), Enter sends it (through
 //! ~/Scripts/pubsub_pub.sh, which signs it), Esc closes. While open it has an inbox of its own
@@ -6,6 +7,8 @@
 //!
 //! Run it again while it is open and it closes (a toggle): bind it to a key, e.g. niri's `Mod+Z { spawn
 //! "agents-widget"; }`. The same stack as WayWidget: smithay-client-toolkit's layer shell, Cairo onto a shm buffer.
+
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod md;
 
@@ -16,76 +19,59 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use cairo::{Context as Cr, FontSlant, FontWeight, Format, ImageSurface};
-use calloop::channel::{channel, Event as ChanEvent, Sender};
-use calloop::EventLoop;
-use calloop_wayland_source::WaylandSource;
-use smithay_client_toolkit::{
-    compositor::{CompositorHandler, CompositorState},
-    delegate_compositor, delegate_keyboard, delegate_layer, delegate_xdg_shell, delegate_xdg_window, delegate_output, delegate_registry, delegate_seat, delegate_shm,
-    output::{OutputHandler, OutputState},
-    registry::{ProvidesRegistryState, RegistryState},
-    registry_handlers,
-    delegate_pointer, delegate_touch,
-    seat::{
-        touch::TouchHandler,
-        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
-        pointer::{CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer},
-        Capability, SeatHandler, SeatState,
-    },
-    shell::{
-        wlr_layer::{Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure},
-        xdg::{
-            window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
-            XdgShell,
-        },
-        WaylandSurface,
-    },
-    shm::{slot::SlotPool, Shm, ShmHandler},
-};
-use wayland_protocols::wp::{
-    fractional_scale::v1::client::{wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, wp_fractional_scale_v1},
-    viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
-};
-use wayland_client::{
-    globals::registry_queue_init,
-    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface, wl_touch},
-    Connection, QueueHandle,
-};
+#[cfg(unix)]
+mod wl;
+#[cfg(unix)]
+use wl::{on_term, on_toggle, plat_main, wake, KeyEvent, Plat, Sender};
+#[cfg(windows)]
+mod win;
+#[cfg(windows)]
+mod winbus;
+#[cfg(windows)]
+use win::{plat_main, wake, KeyEvent, Plat, Sender};
+use xkeysym::Keysym;
 
 const W: u32 = 1040;
 const H: u32 = 660;
 const EVERYONE: &str = "agent.#";
 
+/// The local calendar time of a Unix time
+fn local_tm(t: i64) -> libc::tm {
+    let t = t as libc::time_t;
+    // SAFETY: localtime into a zeroed struct of ours
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        #[cfg(unix)]
+        libc::localtime_r(&t, &mut tm);
+        #[cfg(windows)]
+        libc::localtime_s(&mut tm, &t);
+        tm
+    }
+}
+
 /// A message's local time, HH:MM
 fn clock(ts: i64) -> String {
-    // SAFETY: localtime_r into a zeroed struct of ours
-    unsafe {
-        let t: libc::time_t = ts as libc::time_t;
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&t, &mut tm);
-        // under 20 minutes old: how long ago; else the time of day in 12 hours (a date when not today)
-        let age = now_secs() as i64 - ts;
-        if (0..60).contains(&age) {
-            return "just now".into();
-        }
-        if (60..20 * 60).contains(&age) {
-            return format!("{} min ago", age / 60);
-        }
-        let (h, ampm) = match tm.tm_hour {
-            0 => (12, "AM"),
-            1..=11 => (tm.tm_hour, "AM"),
-            12 => (12, "PM"),
-            _ => (tm.tm_hour - 12, "PM"),
-        };
-        let mut today: libc::tm = std::mem::zeroed();
-        let now: libc::time_t = now_secs() as libc::time_t;
-        libc::localtime_r(&now, &mut today);
-        if today.tm_yday != tm.tm_yday || today.tm_year != tm.tm_year {
-            const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-            format!("{} {} {}:{:02} {ampm}", MONTHS[tm.tm_mon.clamp(0, 11) as usize], tm.tm_mday, h, tm.tm_min)
-        } else {
-            format!("{}:{:02} {ampm}", h, tm.tm_min)
-        }
+    let tm = local_tm(ts);
+    // under 20 minutes old: how long ago; else the time of day in 12 hours (a date when not today)
+    let age = now_secs() as i64 - ts;
+    if (0..60).contains(&age) {
+        return "just now".into();
+    }
+    if (60..20 * 60).contains(&age) {
+        return format!("{} min ago", age / 60);
+    }
+    let (h, ampm) = match tm.tm_hour {
+        0 => (12, "AM"),
+        1..=11 => (tm.tm_hour, "AM"),
+        12 => (12, "PM"),
+        _ => (tm.tm_hour - 12, "PM"),
+    };
+    let today = local_tm(now_secs() as i64);
+    if today.tm_yday != tm.tm_yday || today.tm_year != tm.tm_year {
+        const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        format!("{} {} {}:{:02} {ampm}", MONTHS[tm.tm_mon.clamp(0, 11) as usize], tm.tm_mday, h, tm.tm_min)
+    } else {
+        format!("{}:{:02} {ampm}", h, tm.tm_min)
     }
 }
 
@@ -107,7 +93,7 @@ struct Snapshot {
 }
 
 fn home() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()))
+    PathBuf::from(std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_else(|_| "/".into()))
 }
 
 fn bus_dir() -> PathBuf {
@@ -167,7 +153,10 @@ fn host_label() -> String {
     if !label.is_empty() {
         return label;
     }
+    #[cfg(unix)]
     let h = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string();
+    #[cfg(windows)]
+    let h = std::env::var("COMPUTERNAME").unwrap_or_default().to_lowercase();
     h.split('.').next().unwrap_or("host").to_string()
 }
 
@@ -763,9 +752,7 @@ fn play(s: Snd) {
         if fs::metadata(&path).map(|m| m.len() as usize).ok() != Some(bytes.len()) && fs::write(&path, bytes).is_err() {
             return;
         }
-        if let Ok(mut c) = Command::new("pw-play").arg("--volume").arg(vol).arg(&path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-            let _ = c.wait();
-        }
+        play_file(&path, &vol);
     });
 }
 
@@ -794,7 +781,20 @@ fn beep(which: &'static [u8], name: &str) {
     if !path.is_file() {
         let _ = fs::write(&path, which);
     }
-    let _ = Command::new("pw-play").arg("--volume").arg(sfx_volume_arg()).arg(&path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let vol = sfx_volume_arg();
+    std::thread::spawn(move || play_file(&path, &vol));
+}
+
+/// A WAV played at a volume (0.00-1.00), waited for: pw-play (Linux), the system's PlaySound (Windows)
+#[cfg(unix)]
+fn play_file(path: &std::path::Path, vol: &str) {
+    if let Ok(mut c) = Command::new("pw-play").arg("--volume").arg(vol).arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        let _ = c.wait();
+    }
+}
+#[cfg(windows)]
+fn play_file(path: &std::path::Path, vol: &str) {
+    win::play_file(path, vol.parse().unwrap_or(1.0));
 }
 
 /// sttme's binary (speech to text, ~/Dev/vibecoding/sttme): on the PATH or in ~/.local/bin; "" when not installed
@@ -807,11 +807,14 @@ fn find_sttme() -> String {
 }
 
 fn runtime_dir() -> PathBuf {
+    if cfg!(windows) {
+        return std::env::temp_dir();
+    }
     PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into()))
 }
 
 fn dirs_home() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_default())
+    home()
 }
 
 /// Below this loudness (RMS of the recording, as sttme's energy_threshold) TALK heard nothing
@@ -1010,6 +1013,7 @@ enum Msg {
     /// a message went by on the bus (the live tap)
     Traffic(Entry),
     /// a new build of the panel was installed
+    #[cfg_attr(windows, allow(dead_code))]
     Updated,
     /// the bus's health, read for the menu
     Health(String),
@@ -1099,20 +1103,27 @@ struct Viewer {
     dragging: bool,
 }
 
+/// The live tap's reader: amqp_consume.py (Linux); a poller of the management API (Windows)
+#[cfg(unix)]
+type TapProc = std::process::Child;
+#[cfg(windows)]
+type TapProc = winbus::Poller;
+
+#[cfg(unix)]
+fn stop_tap(mut t: TapProc) {
+    let _ = t.kill();
+    let _ = t.wait();
+}
+#[cfg(windows)]
+fn stop_tap(t: TapProc) {
+    t.stop();
+}
+
 struct App {
-    registry_state: RegistryState,
-    seat_state: SeatState,
-    output_state: OutputState,
-    shm: Shm,
-    compositor: CompositorState,
-    /// the overlay protocol (wlr layer shell); None on a desktop without it (GNOME): the panel is a window there
-    layer_shell: Option<LayerShell>,
+    /// the window system's objects (Wayland: wl.rs; Windows: win.rs)
+    plat: Plat,
     /// the panel fills the screen (FULL, F11): a fullscreen window, or an overlay anchored to every edge
     full: bool,
-    xdg: XdgShell,
-    qh: QueueHandle<App>,
-    /// the panel pinned as an ordinary window (the window manager places and sizes it), instead of the overlay
-    window: Option<Window>,
     pinned: bool,
     /// opening (true) or closing (false) since then: the hull grows, then the content brightens; closing reverses it
     anim: Option<(bool, std::time::Instant)>,
@@ -1124,8 +1135,6 @@ struct App {
     attach: Option<PathBuf>,
     /// pictures, decoded once
     images: std::cell::RefCell<std::collections::HashMap<PathBuf, Option<ImageSurface>>>,
-    /// the panel while it is shown (the daemon hides it by destroying it)
-    layer: Option<LayerSurface>,
     /// shown with the keyboard (opened by the key) or without it (popped up by a reply)
     focused: bool,
     /// a reply's pop-up hides itself then, unless the key opened it meanwhile
@@ -1151,9 +1160,6 @@ struct App {
     battery_cache: std::cell::RefCell<(Option<std::time::Instant>, Option<String>)>,
     /// where each clickable part was drawn last (in the panel's own coordinates, before the zoom)
     hits: std::cell::RefCell<Vec<(f64, f64, f64, f64, Hit)>>,
-    pointer: Option<ThemedPointer>,
-    /// a touch screen (a tablet): taps are clicks, a drag scrolls
-    touch: Option<wl_touch::WlTouch>,
     /// the finger down: its id, where it went down, where it is, and what it is doing
     finger: Option<(i32, (f64, f64), (f64, f64), Finger)>,
     /// caps lock on the on-screen keyboard
@@ -1178,7 +1184,6 @@ struct App {
     /// letter), the symbols page
     osk: bool,
     osk_shift: bool,
-    conn: Connection,
     /// the keyboard is on the panel (the caret shows, the placeholder goes)
     kb_focus: bool,
     /// LCARS: the west rail's width (the drag handle between it and the messages moves it); kept in the settings
@@ -1209,21 +1214,14 @@ struct App {
     caret: usize,
     /// the typed rows as last drawn: top, bottom, and each character boundary's offset and x (for clicks, Up/Down)
     input_rows: std::cell::RefCell<Vec<(f64, f64, Vec<(usize, f64)>)>>,
-    /// fractional scaling (niri at 1.5): drawn at exactly the output's scale and shown through a viewport, instead of
-    /// at 2 and shrunk by the compositor (which blurred the text)
-    frac_mgr: Option<WpFractionalScaleManagerV1>,
-    viewporter: Option<WpViewporter>,
-    frac_obj: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
-    viewport: Option<WpViewport>,
     /// the scale the compositor prefers for the panel (0: not said yet)
+    #[cfg_attr(windows, allow(dead_code))]
     frac: f64,
     /// when the panel was last drawn (relative times are redrawn every 30 s)
     last_draw: std::time::Instant,
     /// the pointer, where it is (surface coordinates)
     ptr: (f64, f64),
     shift: bool,
-    /// the loop, for the keyboard's key repeat
-    loop_handle: calloop::LoopHandle<'static, App>,
     /// each conversation read up to then (unix seconds): what came after is unread (its count on the target's button)
     seen: std::collections::HashMap<String, i64>,
     /// the other space's `seen` (swapped in when the space changes)
@@ -1265,9 +1263,7 @@ struct App {
     /// the button held down (it glows white until let go, then fades)
     held: bool,
     /// the tap: a listener on every message's history copy, alive while the panel is shown
-    tap: Option<std::process::Child>,
-    pool: SlotPool,
-    keyboard: Option<wl_keyboard::WlKeyboard>,
+    tap: Option<TapProc>,
     width: u32,
     height: u32,
     /// the output's scale (the compositor's preferred buffer scale): drawn at it, so text is sharp on HiDPI
@@ -1286,70 +1282,6 @@ struct App {
 }
 
 impl App {
-    /// Show the panel: with the keyboard (the key opened it) or without (a reply popped it up, so typing elsewhere
-    /// is not taken).
-    fn show(&mut self, focus: bool) {
-        if matches!(self.anim, Some((false, _))) {
-            self.anim = Some((true, std::time::Instant::now())); // reopened while closing
-        }
-        if self.pinned || self.layer_shell.is_none() {
-            if self.window.is_none() {
-                let surface = self.compositor.create_surface(&self.qh);
-                let window = self.xdg.create_window(surface, WindowDecorations::RequestServer, &self.qh);
-                window.set_title("Agent bus");
-                window.set_app_id("agents-widget");
-                window.set_min_size(Some((420, 300)));
-                if self.full {
-                    window.set_fullscreen(None);
-                }
-                self.attach_scaling(&window.wl_surface().clone());
-                if self.scale > 1 && self.viewport.is_none() {
-                    window.wl_surface().set_buffer_scale(self.scale);
-                }
-                window.commit();
-                self.window = Some(window);
-                self.configured = false;
-                self.anim = Some((true, std::time::Instant::now()));
-            }
-            self.focused = true;
-            self.hide_at = None;
-            self.after_show();
-            return;
-        }
-        match &self.layer {
-            None => {
-                self.anim = Some((true, std::time::Instant::now()));
-                let surface = self.compositor.create_surface(&self.qh);
-                let Some(shell) = &self.layer_shell else { return };
-                let layer = shell.create_layer_surface(&self.qh, surface, Layer::Overlay, Some("agents-widget".to_string()), None);
-                if self.full {
-                    layer.set_size(0, 0);
-                    layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
-                } else {
-                    layer.set_size(self.logical().0, self.logical().1);
-                    layer.set_anchor(Anchor::empty());
-                }
-                layer.set_keyboard_interactivity(if focus { KeyboardInteractivity::Exclusive } else { KeyboardInteractivity::None });
-                self.attach_scaling(&layer.wl_surface().clone());
-                if self.scale > 1 && self.viewport.is_none() {
-                    layer.wl_surface().set_buffer_scale(self.scale);
-                }
-                layer.commit();
-                self.layer = Some(layer);
-                self.configured = false;
-            }
-            Some(layer) if focus && !self.focused => {
-                layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
-                layer.commit();
-            }
-            Some(_) => {}
-        }
-        if focus {
-            self.focused = true;
-            self.hide_at = None;
-        }
-        self.after_show();
-    }
 
     /// Delete the character before the caret (Backspace, the on-screen keyboard's BKSP); with nothing typed, drop what
     /// is attached
@@ -1567,7 +1499,12 @@ impl App {
             self.status = "hearing it…".into();
         }
         // SIGINT: pw-record ends its stream; the reader takes it from there
-        unsafe { libc::kill(t.child.id() as i32, libc::SIGINT) };
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(t.child.id() as i32, libc::SIGINT)
+        };
+        #[cfg(windows)]
+        let _ = t.child.kill();
         std::thread::spawn(move || {
             let _ = t.child.wait();
         });
@@ -1658,30 +1595,6 @@ impl App {
         }
     }
 
-    /// Fill the screen, or back to the panel's size: a window asks the compositor for fullscreen; an overlay anchors
-    /// to every edge (size 0: the output's) and back to its own size, unanchored
-    fn toggle_full(&mut self) {
-        self.full = !self.full;
-        if let Some(w) = &self.window {
-            if self.full {
-                w.set_fullscreen(None);
-            } else {
-                w.unset_fullscreen();
-            }
-            w.commit();
-        } else if let Some(l) = &self.layer {
-            if self.full {
-                l.set_size(0, 0);
-                l.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
-            } else {
-                l.set_anchor(Anchor::empty());
-                l.set_size(self.logical().0, self.logical().1);
-            }
-            l.commit();
-        }
-        self.status = if self.full { "full screen: F11 or EXIT FULL to leave".into() } else { "back to its size".into() };
-        self.needs_redraw = true;
-    }
 
     fn after_show(&mut self) {
         VISIBLE.store(true, Ordering::Relaxed);
@@ -1694,6 +1607,12 @@ impl App {
     /// The live tap for the space shown: history.# in that vhost, its lines to that space's folder
     fn start_tap(&mut self) {
         let work = is_work();
+        #[cfg(windows)]
+        {
+            self.tap = winbus::tap(work);
+        }
+        #[cfg(unix)]
+        {
         self.tap = Command::new("python3")
             .arg(bus_dir().join("bin/amqp_consume.py"))
             .arg(tap_name())
@@ -1708,6 +1627,7 @@ impl App {
             .stderr(Stdio::null())
             .spawn()
             .ok();
+        }
     }
 
     /// Show the other space: everything the panel shows and does is that space's from now on.
@@ -1733,9 +1653,8 @@ impl App {
         self.list_h.set(0.0);
         self.card_h_cache.borrow_mut().clear();
         self.reload_messages();
-        if let Some(mut t) = self.tap.take() {
-            let _ = t.kill();
-            let _ = t.wait();
+        if let Some(t) = self.tap.take() {
+            stop_tap(t);
             for w in [false, true] {
                 let _ = fs::write(inbox_dir(w).join(format!("{}.jsonl", tap_name())), b"");
             }
@@ -1745,65 +1664,26 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// Hide the panel (the service) or close the widget (run on its own).
-    fn hide(&mut self) {
-        if !self.daemon {
-            self.exit = true;
-            return;
-        }
-        // the overlay closes in reverse of its opening (the content dims, the hull draws in), then goes
-        if matches!(self.anim, Some((false, _))) {
-            return; // closing already
-        }
-        if self.layer.is_some() && self.theme == Theme::Lcars {
-            self.hide_at = None;
-            self.anim = Some((false, std::time::Instant::now()));
-            self.focused = false;
-            if let Some(l) = &self.layer {
-                l.set_keyboard_interactivity(KeyboardInteractivity::None);
-                l.commit();
-            }
-            self.needs_redraw = true;
-            return;
-        }
-        self.gone();
-    }
 
     /// The panel off the screen, at once.
     fn gone(&mut self) {
         MENU_OPEN.store(false, Ordering::Relaxed);
-        if let Some(v) = self.viewport.take() {
-            v.destroy();
-        }
-        if let Some(f) = self.frac_obj.take() {
-            f.destroy();
-        }
+        self.unmap();
         self.anim = None;
-        self.window = None;
-        self.layer = None;
         self.configured = false;
         self.focused = false;
         self.hide_at = None;
         self.menu_open = false;
         // (what is typed stays: it is the conversation's draft)
         VISIBLE.store(false, Ordering::Relaxed);
-        if let Some(mut t) = self.tap.take() {
-            let _ = t.kill();
-            let _ = t.wait();
+        if let Some(t) = self.tap.take() {
+            stop_tap(t);
         }
         for w in [false, true] {
             let _ = fs::remove_file(inbox_dir(w).join(format!("{}.jsonl", tap_name())));
         }
     }
 
-    /// The key: open the panel with the keyboard, or close it when it is open with the keyboard.
-    fn toggle(&mut self) {
-        if self.window.is_some() || (self.layer.is_some() && self.focused && !matches!(self.anim, Some((false, _)))) {
-            self.hide();
-        } else {
-            self.show(true);
-        }
-    }
 
     /// The panel's size on screen at its zoom.
     fn logical(&self) -> (u32, u32) {
@@ -1814,10 +1694,7 @@ impl App {
         let z = (z * 20.0).round() / 20.0;
         self.zoom = z.clamp(0.5, 3.0);
         let (w, h) = self.logical();
-        if let Some(layer) = &self.layer {
-            layer.set_size(w, h);
-            layer.commit();
-        }
+        self.resize_overlay(w, h);
         // (a pinned window keeps the size the window manager gave it; what is in it scales)
         save_settings(self.theme, self.zoom, self.pinned);
         self.status = format!("scale {}%", (self.zoom * 100.0).round());
@@ -1842,7 +1719,7 @@ impl App {
         self.menu_open = false;
         // one sound per click: the refused Pin is the denied cue alone
         if let Some(snd) = hit.as_ref().and_then(click_sound) {
-            if !(matches!(hit, Some(Hit::Pin)) && self.layer_shell.is_none()) && !matches!(hit, Some(Hit::SfxVol(_))) {
+            if !(matches!(hit, Some(Hit::Pin)) && !self.has_overlay()) && !matches!(hit, Some(Hit::SfxVol(_))) {
                 play(snd);
             }
         }
@@ -1977,7 +1854,7 @@ impl App {
             Some(Hit::KeyBack) => self.key_action(&Hit::KeyBack),
             // Enter is only Enter: a new line (sending is the SEND button beside the line)
             Some(Hit::KeyEnter) => self.osk_edit(|a| a.insert("\n")),
-            Some(Hit::Pin) if self.layer_shell.is_none() => {
+            Some(Hit::Pin) if !self.has_overlay() => {
                 play(Snd::Denied);
                 self.status = "this desktop has no overlays: the panel is a window here".into();
             }
@@ -2098,7 +1975,7 @@ impl App {
     fn qa_screenshot(&mut self) {
         let Some(q) = &mut self.qa else { return };
         q.busy = true;
-        let overlay = self.window.is_none();
+        let overlay = !self.is_window();
         if overlay {
             // the overlay steps aside for the picture, and comes back with the pane as it was
             self.gone();
@@ -2401,13 +2278,21 @@ impl App {
             }
             None => v.text.clone().unwrap_or_else(|| v.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()),
         };
-        if let Ok(mut c) = Command::new("wl-copy").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-            use std::io::Write;
-            if let Some(mut i) = c.stdin.take() {
-                let _ = i.write_all(text.as_bytes());
+        #[cfg(windows)]
+        {
+            self.status = if win::copy_text(&text) { "copied".into() } else { "nothing copied (the clipboard is busy)".into() };
+            self.needs_redraw = true;
+        }
+        #[cfg(unix)]
+        {
+            if let Ok(mut c) = Command::new("wl-copy").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+                use std::io::Write;
+                if let Some(mut i) = c.stdin.take() {
+                    let _ = i.write_all(text.as_bytes());
+                }
+                let _ = c.wait();
+                self.status = format!("copied {} characters", text.chars().count());
             }
-            let _ = c.wait();
-            self.status = format!("copied {} characters", text.chars().count());
         }
     }
 
@@ -2712,7 +2597,11 @@ impl App {
         let views: Vec<(&str, bool, (f64, f64, f64))> = vec![(mine.as_str(), false, LILAC), ("ALL PANELS", true, GREEN)];
         // the actions, at the east end of the north arm, before its cap
         let mut actions: Vec<(&str, Hit)> = vec![("QA", Hit::Qa), (if self.full { "EXIT FULL" } else { "FULL" }, Hit::Full)];
-        if self.layer_shell.is_some() {
+        // (bugs are filed by the bus's scripts: no QA on Windows)
+        if cfg!(windows) {
+            actions.remove(0);
+        }
+        if self.has_overlay() {
             actions.push((if self.pinned { "UNPIN" } else { "PIN" }, Hit::Pin));
         }
         actions.push(("MENU", Hit::Menu));
@@ -3017,7 +2906,7 @@ impl App {
             (fx, fy, fw, fh)
         };
         let (mx, mw) = (fx + 28.0, fw - 56.0);
-        let keys_extra = if self.touch.is_some() || self.osk { 80.0 + GUT } else { 0.0 } + if self.sttme.is_empty() { 0.0 } else { 104.0 + GUT };
+        let keys_extra = if self.has_touch() || self.osk { 80.0 + GUT } else { 0.0 } + if self.sttme.is_empty() { 0.0 } else { 104.0 + GUT };
         let (_, input_h) = self.input_layout(cr, fw - 56.0 - 96.0 - GUT - 44.0 - keys_extra);
         let osk_h = self.osk_h();
         let input_y = fy + fh - input_h - 16.0 - osk_h;
@@ -3219,7 +3108,7 @@ impl App {
         // the box to type in: a Fill control (rounded), growing with what is typed (up to 8 lines), KEYS and SEND beside
         // it; the on-screen keyboard under it when shown
         let send_w = 96.0;
-        let keys_w = if self.touch.is_some() || self.osk { 80.0 } else { 0.0 };
+        let keys_w = if self.has_touch() || self.osk { 80.0 } else { 0.0 };
         let talk_w = if self.sttme.is_empty() { 0.0 } else { 104.0 };
         let iw = mw - send_w - GUT - if keys_w > 0.0 { keys_w + GUT } else { 0.0 } - if talk_w > 0.0 { talk_w + GUT } else { 0.0 };
         let (ilines, ih) = self.input_layout(cr, iw - 44.0);
@@ -3920,7 +3809,7 @@ impl App {
         let label_file = if q.busy { "WORKING…" } else { "FILE IT" };
         let mut qbuttons = vec![("CANCEL", Hit::QaCancel, RED), (label_file, Hit::QaSubmit, if ready { ORANGE } else { (0.45, 0.32, 0.24) })];
         // a touch screen: the keyboard and TALK for the report
-        if self.touch.is_some() || self.osk {
+        if self.has_touch() || self.osk {
             qbuttons.insert(1, ("KEYS", Hit::Keys, if self.osk { AMBER } else { LILAC }));
         }
         if !self.sttme.is_empty() {
@@ -4262,7 +4151,6 @@ impl App {
         }
         let targets = self.targets();
         let target = targets.get(self.selected).cloned().unwrap_or_else(|| EVERYONE.into());
-        let script = home().join("Scripts/pubsub_pub.sh");
         let work = is_work();
         let from = if self.me.is_empty() { format!("user.{}", host_label()) } else { self.me.clone() };
         let tx = self.tx.clone();
@@ -4273,10 +4161,10 @@ impl App {
             // the file first (an agent reads the picture, then what is said about it), then the text
             let mut out = Ok(std::process::Output { status: std::process::ExitStatus::default(), stdout: vec![], stderr: vec![] });
             if let Some(f) = &attach {
-                out = Command::new(&script).env("RMQ_SPACE", space_name(work)).arg(&target).arg(f).arg("--from").arg(&from).output();
+                out = publish(work, &target, f.as_os_str(), &from);
             }
             if !text.is_empty() && out.as_ref().is_ok_and(|o| o.status.success()) {
-                out = Command::new(&script).env("RMQ_SPACE", space_name(work)).arg(&target).arg(&text).arg("--from").arg(&from).output();
+                out = publish(work, &target, std::ffi::OsStr::new(&text), &from);
             }
             if out.as_ref().is_ok_and(|o| o.status.success()) && !from.is_empty() {
                 let log = inbox_dir(work).join(format!("{from}.jsonl"));
@@ -4299,7 +4187,7 @@ impl App {
                     let said = String::from_utf8_lossy(if o.status.success() { &o.stdout } else { &o.stderr }).trim().replace('\n', "; ");
                     if o.status.success() { said } else { format!("not sent: {said}") }
                 }
-                Err(e) => format!("not sent: {}: {e}", script.display()),
+                Err(e) => format!("not sent: {e}"),
             };
             let _ = tx.send(Msg::Sent(msg));
         });
@@ -4433,6 +4321,30 @@ impl App {
     }
 
     /// Ctrl+V: a picture on the clipboard is attached; a file's path is attached; text is typed.
+    #[cfg(windows)]
+    fn paste(&mut self) {
+        let dir = inbox_dir(false).join("files");
+        let _ = fs::create_dir_all(&dir);
+        match win::paste(&dir.join(format!("pasted-{}.png", now_secs()))) {
+            Some(win::Pasted::Picture(p)) => {
+                self.attach = Some(p);
+                self.status = "a picture is attached".into();
+            }
+            Some(win::Pasted::Text(t)) => {
+                let path = PathBuf::from(t.trim().trim_matches('"'));
+                if path.is_absolute() && path.is_file() {
+                    self.attach = Some(path);
+                    self.status = "a file is attached".into();
+                } else {
+                    self.insert(&t.replace('\r', ""));
+                }
+            }
+            None => self.status = "the clipboard is empty".into(),
+        }
+        self.needs_redraw = true;
+    }
+
+    #[cfg(unix)]
     fn paste(&mut self) {
         let types = Command::new("wl-paste").arg("--list-types").output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
         let types: Vec<&str> = types.lines().collect();
@@ -4475,18 +4387,7 @@ impl App {
         }
     }
 
-    /// Fractional scaling for a new surface: the compositor says its scale; a viewport maps the buffer onto it.
-    fn attach_scaling(&mut self, surface: &wl_surface::WlSurface) {
-        if let (Some(m), Some(vp)) = (&self.frac_mgr, &self.viewporter) {
-            self.frac_obj = Some(m.get_fractional_scale(surface, &self.qh, ()));
-            self.viewport = Some(vp.get_viewport(surface, &self.qh, ()));
-        }
-    }
 
-    /// The panel's surface, whichever it is now.
-    fn surface(&self) -> Option<wl_surface::WlSurface> {
-        self.window.as_ref().map(|w| w.wl_surface().clone()).or_else(|| self.layer.as_ref().map(|l| l.wl_surface().clone()))
-    }
 
     /// Something is moving: frames are drawn ~60 a second until it settles.
     fn animating(&self) -> bool {
@@ -4513,16 +4414,15 @@ impl App {
         (a.0 + (b.0 - a.0) * e, a.1 + (b.1 - a.1) * e, a.2 + (b.2 - a.2) * e)
     }
 
-    fn draw(&mut self) {
-        if !self.configured {
-            return;
-        }
-        MENU_OPEN.store(self.menu_open && self.surface().is_some(), Ordering::Relaxed);
+
+    /// Before a frame: what is on screen is read, the hull eases to the selection's colour
+    fn frame_begin(&mut self) {
+        MENU_OPEN.store(self.menu_open && self.shown(), Ordering::Relaxed);
         if !self.menu_open {
             self.menu_scroll = 0.0;
         }
         // the conversation on screen is read
-        if !self.live && self.surface().is_some() {
+        if !self.live && self.shown() {
             let chat = self.chat();
             let targets = self.targets();
             if let Some(last) = self.msgs.iter().filter(|e| self.chat_of(e, &targets) == chat).map(|e| e.ts).max() {
@@ -4535,14 +4435,11 @@ impl App {
         if want != self.chrome.1 {
             self.chrome = (self.chrome_now(), want, std::time::Instant::now());
         }
-        let k = self.scale.max(1);
-        let (w, h) = (self.width as i32, self.height as i32);
-        // at the compositor's own (fractional) scale when it says one, through the viewport; else whole-number scale
-        let frac = if self.viewport.is_some() && self.frac > 0.0 { Some(self.frac) } else { None };
-        let f = frac.unwrap_or(k as f64);
-        let (bw, bh) = ((w as f64 * f).round() as i32, (h as f64 * f).round() as i32);
-        let Ok((buffer, canvas)) = self.pool.create_buffer(bw, bh, bw * 4, wl_shm::Format::Argb8888) else { return };
-        // SAFETY: the canvas outlives the cairo surface, which is flushed and dropped before the buffer is attached
+    }
+
+    /// A frame painted into ARGB pixels (bw x bh, at f device pixels a logical one)
+    fn paint_frame(&mut self, canvas: &mut [u8], bw: i32, bh: i32, f: f64) {
+        // SAFETY: the canvas outlives the cairo surface, which is flushed and dropped before this returns
         let canvas: &'static mut [u8] = unsafe { std::mem::transmute(canvas) };
         {
             let surface = ImageSurface::create_for_data(canvas, Format::ARgb32, bw, bh, bw * 4).expect("cairo surface");
@@ -4568,24 +4465,6 @@ impl App {
                 }
             }
         }
-        let Some(s) = self.surface() else { return };
-        if frac.is_some() {
-            s.set_buffer_scale(1);
-            if let Some(vp) = &self.viewport {
-                vp.set_destination(w, h);
-            }
-        } else {
-            s.set_buffer_scale(k);
-        }
-        // attach_to marks the buffer busy until the compositor releases it, so its memory is not drawn over meanwhile
-        // (a plain attach let the next frame reuse the memory on screen: the panel flickered while typing)
-        if buffer.attach_to(&s).is_err() {
-            return;
-        }
-        s.damage_buffer(0, 0, bw, bh);
-        s.commit();
-        self.needs_redraw = false;
-        self.last_draw = std::time::Instant::now();
     }
 
     fn paint_dark(&self, cr: &Cr, w: f64, h: f64) {
@@ -4647,15 +4526,17 @@ impl App {
         cr.move_to(fx + (fw - text_w(cr, fl)) / 2.0, pad + 18.0);
         let _ = show_m(cr, fl);
         self.hit(fx, pad, fw, 26.0, Hit::Full);
-        let (qw, qx) = (48.0, fx - 56.0);
-        rounded(cr, qx, pad, qw, 26.0, 8.0);
-        cr.set_source_rgba(0.95, 0.55, 0.30, 0.55);
-        let _ = cr.fill();
-        font(cr, "Sans", 13.0, true);
-        cr.set_source_rgb(1.0, 1.0, 1.0);
-        cr.move_to(qx + (qw - text_w(cr, "QA")) / 2.0, pad + 18.0);
-        let _ = show_m(cr, "QA");
-        self.hit(qx, pad, qw, 26.0, Hit::Qa);
+        let (qw, qx) = if cfg!(windows) { (0.0, fx) } else { (48.0, fx - 56.0) };
+        if qw > 0.0 {
+            rounded(cr, qx, pad, qw, 26.0, 8.0);
+            cr.set_source_rgba(0.95, 0.55, 0.30, 0.55);
+            let _ = cr.fill();
+            font(cr, "Sans", 13.0, true);
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            cr.move_to(qx + (qw - text_w(cr, "QA")) / 2.0, pad + 18.0);
+            let _ = show_m(cr, "QA");
+            self.hit(qx, pad, qw, 26.0, Hit::Qa);
+        }
         let bx = qx;
         if !self.me.is_empty() {
             font(cr, "Monospace", 11.0, false);
@@ -5194,168 +5075,27 @@ fn rounded(cr: &Cr, x: f64, y: f64, w: f64, h: f64, r: f64) {
 
 // ---- Wayland ---------------------------------------------------------------------------------------------------------
 
-impl CompositorHandler for App {
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, factor: i32) {
-        if factor > 0 && factor != self.scale {
-            self.scale = factor;
-            if self.viewport.is_none() {
-                surface.set_buffer_scale(factor);
-            }
-            self.needs_redraw = true;
-        }
-    }
-    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
-    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
-}
-
-impl OutputHandler for App {
-    fn output_state(&mut self) -> &mut OutputState {
-        &mut self.output_state
-    }
-    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-}
-
-impl ShmHandler for App {
-    fn shm_state(&mut self) -> &mut Shm {
-        &mut self.shm
-    }
-}
-
-impl LayerShellHandler for App {
-    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
-        self.hide();
-    }
-    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface, c: LayerSurfaceConfigure, _: u32) {
-        let (dw, dh) = self.logical();
-        self.width = if c.new_size.0 > 0 { c.new_size.0 } else { dw };
-        self.height = if c.new_size.1 > 0 { c.new_size.1 } else { dh };
-        self.configured = true;
-        self.needs_redraw = true;
-    }
-}
-
-impl SeatHandler for App {
-    fn seat_state(&mut self) -> &mut SeatState {
-        &mut self.seat_state
-    }
-    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
-    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
-        if cap == Capability::Keyboard && self.keyboard.is_none() {
-            // with key repeat (held Backspace keeps deleting), timed on the event loop
-            self.keyboard = self
-                .seat_state
-                .get_keyboard_with_repeat(qh, &seat, None, self.loop_handle.clone(), Box::new(|app: &mut App, _, ev| app.key(ev)))
-                .ok();
-        }
-        if cap == Capability::Touch && self.touch.is_none() {
-            self.touch = self.seat_state.get_touch(qh, &seat).ok();
-        }
-        if cap == Capability::Pointer && self.pointer.is_none() {
-            // a themed pointer: the cursor can show the resize arrows over the drag handle
-            let surface = self.compositor.create_surface(qh);
-            self.pointer = self.seat_state.get_pointer_with_theme(qh, &seat, self.shm.wl_shm(), surface, ThemeSpec::default()).ok();
-        }
-    }
-    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
-        if cap == Capability::Keyboard {
-            self.keyboard = None;
-        }
-        if cap == Capability::Pointer {
-            self.pointer = None;
-        }
-        if cap == Capability::Touch {
-            self.touch = None;
-            self.finger = None;
-        }
-    }
-    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
-}
-
-impl KeyboardHandler for App {
-    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {
-        self.kb_focus = true;
-        self.needs_redraw = true;
-    }
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
-        self.kb_focus = false;
-        // the panel lost the focus: its on-screen keyboard goes with it (and a held key stops repeating)
-        self.osk = false;
-        self.osk_shift = false;
-        self.repeat = None;
-        self.needs_redraw = true;
-    }
-    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, ev: KeyEvent) {
-        self.key(ev);
-    }
-    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, ev: KeyEvent) {
-        self.key(ev);
-    }
-    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
-    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: RawModifiers, _: u32) {
-        self.ctrl = m.ctrl;
-        self.shift = m.shift;
-    }
-}
-
-delegate_compositor!(App);
-delegate_output!(App);
-delegate_shm!(App);
-delegate_seat!(App);
-delegate_keyboard!(App);
-
-impl wayland_client::Dispatch<WpFractionalScaleManagerV1, ()> for App {
-    fn event(_: &mut Self, _: &WpFractionalScaleManagerV1, _: <WpFractionalScaleManagerV1 as wayland_client::Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-impl wayland_client::Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for App {
-    fn event(app: &mut Self, _: &wp_fractional_scale_v1::WpFractionalScaleV1, ev: wp_fractional_scale_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = ev {
-            let f = scale as f64 / 120.0;
-            if (f - app.frac).abs() > 1e-6 {
-                app.frac = f;
-                app.needs_redraw = true;
-            }
-        }
-    }
-}
-
-impl wayland_client::Dispatch<WpViewporter, ()> for App {
-    fn event(_: &mut Self, _: &WpViewporter, _: <WpViewporter as wayland_client::Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-impl wayland_client::Dispatch<WpViewport, ()> for App {
-    fn event(_: &mut Self, _: &WpViewport, _: <WpViewport as wayland_client::Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-delegate_xdg_shell!(App);
-delegate_xdg_window!(App);
-
-impl WindowHandler for App {
-    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
-        self.gone();
-        if !self.daemon {
-            self.exit = true;
-        }
-    }
-    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window, c: WindowConfigure, _: u32) {
-        let (dw, dh) = self.logical();
-        self.width = c.new_size.0.map(|v| v.get()).unwrap_or(dw);
-        self.height = c.new_size.1.map(|v| v.get()).unwrap_or(dh);
-        self.configured = true;
-        self.needs_redraw = true;
-    }
-}
-delegate_pointer!(App);
-delegate_touch!(App);
-
 /// How far a finger moves before a touch is a drag (it scrolls) rather than a tap (a click when it lifts)
 const DRAG_PX: f64 = 14.0;
 
-impl TouchHandler for App {
-    fn down(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, _: u32, _: wl_surface::WlSurface, id: i32, pos: (f64, f64)) {
+/// What the pointer did (the left button only), from either window system
+#[derive(Clone, Copy, Debug)]
+enum Ptr {
+    #[cfg_attr(windows, allow(dead_code))]
+    Enter,
+    Leave,
+    Motion,
+    Press,
+    Release,
+    /// the wheel (value120: notches x 120) or a touchpad (absolute: pixels)
+    Axis { value120: i32, absolute: f64 },
+    /// another button
+    Other,
+}
+
+impl App {
+    /// A finger down at pos (surface coordinates)
+    fn touch_down(&mut self, id: i32, pos: (f64, f64)) {
         if self.finger.is_some() {
             return;
         }
@@ -5403,7 +5143,8 @@ impl TouchHandler for App {
         self.light(hit.map(|(hx, hy, hw, hh, _)| (hx, hy, hw, hh)));
         self.finger = Some((id, pos, pos, Finger::Tap));
     }
-    fn up(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, _: u32, id: i32) {
+
+    fn touch_up(&mut self, id: i32) {
         let Some((fid, start, _, what)) = self.finger else { return };
         if fid != id {
             return;
@@ -5444,7 +5185,8 @@ impl TouchHandler for App {
         }
         self.needs_redraw = true;
     }
-    fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, id: i32, pos: (f64, f64)) {
+
+    fn touch_motion(&mut self, id: i32, pos: (f64, f64)) {
         let Some((fid, start, last, what)) = self.finger else { return };
         if fid != id {
             return;
@@ -5499,198 +5241,193 @@ impl TouchHandler for App {
         };
         self.finger = Some((fid, start, pos, what));
     }
-    fn shape(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64, _: f64) {}
-    fn orientation(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64) {}
-    fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {
-        self.finger = None;
-    }
-}
 
-impl PointerHandler for App {
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
-        for e in events {
-            self.ptr = e.position;
-            let (dx, dy) = (e.position.0 / self.zoom, e.position.1 / self.zoom);
-            // the drag handle: the gap between the west rail and the messages (LCARS, nothing interrupting)
-            if self.theme == Theme::Lcars && !self.interrupted() {
-                let h = self.height as f64 / self.zoom;
-                let near = (dx - self.rail_edge()).abs() <= 9.0 && dy > 76.0 && dy < h - 64.0;
-                match e.kind {
-                    PointerEventKind::Press { button: 0x110, .. } if near => {
-                        self.dragging_rail = true;
-                        self.needs_redraw = true;
-                        continue;
-                    }
-                    PointerEventKind::Motion { .. } if self.dragging_rail => {
-                        let w = self.width as f64 / self.zoom;
-                        let _ = w;
-                        self.rail_w = self.rail_to(dx);
-                        self.card_h_cache.borrow_mut().clear();
-                        self.needs_redraw = true;
-                        continue;
-                    }
-                    PointerEventKind::Release { button: 0x110, .. } if self.dragging_rail => {
-                        self.dragging_rail = false;
-                        save_rail(self.rail_w);
-                        self.needs_redraw = true;
-                        continue;
-                    }
-                    PointerEventKind::Leave { .. } => {
-                        if self.on_handle {
-                            self.on_handle = false;
-                            self.needs_redraw = true;
-                        }
-                    }
-                    PointerEventKind::Motion { .. } | PointerEventKind::Enter { .. } if near != self.on_handle => {
-                        self.on_handle = near;
-                        if let Some(p) = &self.pointer {
-                            let _ = p.set_cursor(&self.conn, if near { CursorIcon::EwResize } else { CursorIcon::Default });
-                        }
-                        self.needs_redraw = true;
-                    }
-                    _ => {}
-                }
-            }
-            let marking = self.viewer.is_none() && self.qa.as_ref().is_some_and(|q| q.marking.is_some());
-            if marking {
-                // the picture is in the Fill: its own layout's x
-                let dx = self.fill_lx(dx);
-                let pt = self.mark_point(dx, dy);
-                let m = self.qa.as_mut().and_then(|q| q.marking.as_mut());
-                match (e.kind.clone(), m, pt) {
-                    (PointerEventKind::Press { button: 0x110, .. }, Some((_, _, drag)), Some((px, py))) => {
-                        *drag = Some([px, py, px, py]);
-                        self.needs_redraw = true;
-                        continue;
-                    }
-                    (PointerEventKind::Motion { .. }, Some((_, _, Some(d))), _) => {
-                        if let Some((px, py)) = pt.or_else(|| {
-                            let (ox, oy, k, iw, ih) = self.mark_xf.get();
-                            Some((((dx - ox) / k).clamp(0.0, iw), ((dy - oy) / k).clamp(0.0, ih)))
-                        }) {
-                            d[2] = px;
-                            d[3] = py;
-                        }
-                        self.needs_redraw = true;
-                        continue;
-                    }
-                    (PointerEventKind::Release { button: 0x110, .. }, Some((_, boxes, drag)), _) => {
-                        if let Some(d) = drag.take() {
-                            let (_, _, k, _, _) = self.mark_xf.get();
-                            // a box, not a stray click: at least 6 design px each way
-                            if (d[2] - d[0]).abs() * k >= 6.0 && (d[3] - d[1]).abs() * k >= 6.0 {
-                                boxes.push(d);
-                            }
-                        }
-                        self.needs_redraw = true;
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            match e.kind {
-                PointerEventKind::Press { button: 0x110, .. } if self.in_view_body(self.fill_lx(dx), dy) => {
-                    // selecting lines of the viewer's text: from here to where the button is let go
-                    let i = self.view_line_at(dy);
-                    if let Some(v) = &mut self.viewer {
-                        v.sel = i.map(|i| (i, i));
-                        v.dragging = true;
-                    }
+    /// The panel lost the keyboard: its on-screen keyboard goes with it (and a held key stops repeating)
+    fn kb_leave(&mut self) {
+        self.kb_focus = false;
+        // the panel lost the focus: its on-screen keyboard goes with it (and a held key stops repeating)
+        self.osk = false;
+        self.osk_shift = false;
+        self.repeat = None;
+        self.needs_redraw = true;
+    }
+
+    /// The pointer at pos (surface coordinates); Some(near) when the cursor should become the resize arrows (true) or
+    /// the plain one (false)
+    fn pointer_event(&mut self, kind: Ptr, pos: (f64, f64)) -> Option<bool> {
+        self.ptr = pos;
+        let mut cursor = None;
+
+        let (dx, dy) = (pos.0 / self.zoom, pos.1 / self.zoom);
+        // the drag handle: the gap between the west rail and the messages (LCARS, nothing interrupting)
+        if self.theme == Theme::Lcars && !self.interrupted() {
+            let h = self.height as f64 / self.zoom;
+            let near = (dx - self.rail_edge()).abs() <= 9.0 && dy > 76.0 && dy < h - 64.0;
+            match kind {
+                Ptr::Press if near => {
+                    self.dragging_rail = true;
                     self.needs_redraw = true;
-                    continue;
+                    return cursor;
                 }
-                PointerEventKind::Press { button: 0x110, .. } if self.hit_at(dx, dy).is_some_and(|h| matches!(h.4, Hit::Talk)) => {
-                    if let Some((hx, hy, hw, hh, _)) = self.hit_at(dx, dy) {
-                        self.start_talk((hx, hy, hw, hh));
-                    }
-                }
-                PointerEventKind::Release { button: 0x110, .. } if self.talk.is_some() => self.stop_talk(),
-                PointerEventKind::Press { button: 0x110, .. } => {
-                    let held = self.hit_at(dx, dy).map(|h| h.4).filter(App::repeats);
-                    self.click(e.position.0, e.position.1);
-                    if let Some(h) = held {
-                        self.repeat = Some((h, std::time::Instant::now() + Duration::from_millis(450)));
-                    }
-                }
-                PointerEventKind::Motion { .. } if self.viewer.as_ref().is_some_and(|v| v.dragging) => {
-                    let i = self.view_line_at(dy);
-                    if let (Some(v), Some(i)) = (&mut self.viewer, i) {
-                        if let Some((a, _)) = v.sel {
-                            v.sel = Some((a, i));
-                        }
-                    }
+                Ptr::Motion if self.dragging_rail => {
+                    let w = self.width as f64 / self.zoom;
+                    let _ = w;
+                    self.rail_w = self.rail_to(dx);
+                    self.card_h_cache.borrow_mut().clear();
                     self.needs_redraw = true;
+                    return cursor;
                 }
-                PointerEventKind::Release { button: 0x110, .. } => {
-                    self.repeat = None;
-                    if let Some(v) = &mut self.viewer {
-                        v.dragging = false;
-                    }
-                    if self.held {
-                        // let go: the glow fades from now
-                        self.held = false;
-                        if let Some((r, _)) = self.pressed {
-                            self.pressed = Some((r, std::time::Instant::now()));
-                        }
+                Ptr::Release if self.dragging_rail => {
+                    self.dragging_rail = false;
+                    save_rail(self.rail_w);
+                    self.needs_redraw = true;
+                    return cursor;
+                }
+                Ptr::Leave => {
+                    if self.on_handle {
+                        self.on_handle = false;
                         self.needs_redraw = true;
                     }
+                }
+                Ptr::Motion | Ptr::Enter if near != self.on_handle => {
+                    self.on_handle = near;
+                    cursor = Some(near);
+                    self.needs_redraw = true;
                 }
                 _ => {}
             }
-            if let PointerEventKind::Axis { vertical, .. } = &e.kind {
-                if self.ctrl && vertical.absolute != 0.0 {
-                    // Ctrl + wheel scales
-                    let z = self.zoom - vertical.absolute.signum() * 0.1;
-                    self.set_zoom(z);
-                } else if self.viewer.is_some() {
-                    let d = if vertical.value120 != 0 { vertical.value120 as f64 / 120.0 * 60.0 } else { vertical.absolute * 2.0 };
-                    self.view_scroll(d);
-                } else if self.menu_open {
-                    let d = if vertical.value120 != 0 { vertical.value120 as f64 / 120.0 * 60.0 } else { vertical.absolute };
-                    self.menu_scroll = (self.menu_scroll + d).clamp(0.0, self.menu_max.get());
+        }
+        let marking = self.viewer.is_none() && self.qa.as_ref().is_some_and(|q| q.marking.is_some());
+        if marking {
+            // the picture is in the Fill: its own layout's x
+            let dx = self.fill_lx(dx);
+            let pt = self.mark_point(dx, dy);
+            let m = self.qa.as_mut().and_then(|q| q.marking.as_mut());
+            match (kind, m, pt) {
+                (Ptr::Press, Some((_, _, drag)), Some((px, py))) => {
+                    *drag = Some([px, py, px, py]);
                     self.needs_redraw = true;
-                } else if self.theme == Theme::Lcars {
-                    // the wheel glides (80 px a notch); a touchpad follows the finger
-                    if vertical.value120 != 0 {
-                        self.scroll_px_by(-(vertical.value120 as f64) / 120.0 * 80.0, true);
-                    } else if vertical.absolute != 0.0 {
-                        self.scroll_px_by(-vertical.absolute, false);
+                    return cursor;
+                }
+                (Ptr::Motion, Some((_, _, Some(d))), _) => {
+                    if let Some((px, py)) = pt.or_else(|| {
+                        let (ox, oy, k, iw, ih) = self.mark_xf.get();
+                        Some((((dx - ox) / k).clamp(0.0, iw), ((dy - oy) / k).clamp(0.0, ih)))
+                    }) {
+                        d[2] = px;
+                        d[3] = py;
                     }
-                } else {
-                    // the wheel scrolls the messages: a notch (120) or 15 px of a touchpad a message
-                    self.wheel += if vertical.value120 != 0 { vertical.value120 as f64 / 120.0 } else { vertical.absolute / 15.0 };
-                    let steps = self.wheel.trunc();
-                    if steps != 0.0 {
-                        self.wheel -= steps;
-                        self.scroll_by(-(steps as i64));
+                    self.needs_redraw = true;
+                    return cursor;
+                }
+                (Ptr::Release, Some((_, boxes, drag)), _) => {
+                    if let Some(d) = drag.take() {
+                        let (_, _, k, _, _) = self.mark_xf.get();
+                        // a box, not a stray click: at least 6 design px each way
+                        if (d[2] - d[0]).abs() * k >= 6.0 && (d[3] - d[1]).abs() * k >= 6.0 {
+                            boxes.push(d);
+                        }
                     }
+                    self.needs_redraw = true;
+                    return cursor;
+                }
+                _ => {}
+            }
+        }
+        match kind {
+            Ptr::Press if self.in_view_body(self.fill_lx(dx), dy) => {
+                // selecting lines of the viewer's text: from here to where the button is let go
+                let i = self.view_line_at(dy);
+                if let Some(v) = &mut self.viewer {
+                    v.sel = i.map(|i| (i, i));
+                    v.dragging = true;
+                }
+                self.needs_redraw = true;
+                return cursor;
+            }
+            Ptr::Press if self.hit_at(dx, dy).is_some_and(|h| matches!(h.4, Hit::Talk)) => {
+                if let Some((hx, hy, hw, hh, _)) = self.hit_at(dx, dy) {
+                    self.start_talk((hx, hy, hw, hh));
+                }
+            }
+            Ptr::Release if self.talk.is_some() => self.stop_talk(),
+            Ptr::Press => {
+                let held = self.hit_at(dx, dy).map(|h| h.4).filter(App::repeats);
+                self.click(pos.0, pos.1);
+                if let Some(h) = held {
+                    self.repeat = Some((h, std::time::Instant::now() + Duration::from_millis(450)));
+                }
+            }
+            Ptr::Motion if self.viewer.as_ref().is_some_and(|v| v.dragging) => {
+                let i = self.view_line_at(dy);
+                if let (Some(v), Some(i)) = (&mut self.viewer, i) {
+                    if let Some((a, _)) = v.sel {
+                        v.sel = Some((a, i));
+                    }
+                }
+                self.needs_redraw = true;
+            }
+            Ptr::Release => {
+                self.repeat = None;
+                if let Some(v) = &mut self.viewer {
+                    v.dragging = false;
+                }
+                if self.held {
+                    // let go: the glow fades from now
+                    self.held = false;
+                    if let Some((r, _)) = self.pressed {
+                        self.pressed = Some((r, std::time::Instant::now()));
+                    }
+                    self.needs_redraw = true;
+                }
+            }
+            _ => {}
+        }
+        if let Ptr::Axis { value120, absolute } = kind {
+            if self.ctrl && absolute != 0.0 {
+                // Ctrl + wheel scales
+                let z = self.zoom - absolute.signum() * 0.1;
+                self.set_zoom(z);
+            } else if self.viewer.is_some() {
+                let d = if value120 != 0 { value120 as f64 / 120.0 * 60.0 } else { absolute * 2.0 };
+                self.view_scroll(d);
+            } else if self.menu_open {
+                let d = if value120 != 0 { value120 as f64 / 120.0 * 60.0 } else { absolute };
+                self.menu_scroll = (self.menu_scroll + d).clamp(0.0, self.menu_max.get());
+                self.needs_redraw = true;
+            } else if self.theme == Theme::Lcars {
+                // the wheel glides (80 px a notch); a touchpad follows the finger
+                if value120 != 0 {
+                    self.scroll_px_by(-(value120 as f64) / 120.0 * 80.0, true);
+                } else if absolute != 0.0 {
+                    self.scroll_px_by(-absolute, false);
+                }
+            } else {
+                // the wheel scrolls the messages: a notch (120) or 15 px of a touchpad a message
+                self.wheel += if value120 != 0 { value120 as f64 / 120.0 } else { absolute / 15.0 };
+                let steps = self.wheel.trunc();
+                if steps != 0.0 {
+                    self.wheel -= steps;
+                    self.scroll_by(-(steps as i64));
                 }
             }
         }
+            cursor
     }
 }
-delegate_layer!(App);
-delegate_registry!(App);
-
-impl ProvidesRegistryState for App {
-    fn registry(&mut self) -> &mut RegistryState {
-        &mut self.registry_state
-    }
-    registry_handlers![SeatState, OutputState];
-}
-
 // ---- the toggle, the service ----------------------------------------------------------------------------------------
 
 /// Left by UPDATE / RESTART PANEL: the next start shows the panel at once.
 fn reopen_file() -> PathBuf {
-    PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into())).join("agents-widget.reopen")
+    runtime_dir().join("agents-widget.reopen")
 }
 
 fn pid_file() -> PathBuf {
-    PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into())).join("agents-widget.pid")
+    runtime_dir().join("agents-widget.pid")
 }
 
 /// The instance running now: (pid, is it the service).
+#[cfg(unix)]
 fn running() -> Option<(i32, bool)> {
     let text = fs::read_to_string(pid_file()).ok()?;
     let mut it = text.split_whitespace();
@@ -5707,27 +5444,40 @@ static VISIBLE: AtomicBool = AtomicBool::new(false);
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static TOGGLE: AtomicBool = AtomicBool::new(false);
 
-/// The write end of the pipe that wakes the event loop when a signal comes (written from the handler: async-signal-safe)
-static WAKE_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
-
-fn wake() {
-    let fd = WAKE_FD.load(Ordering::SeqCst);
-    if fd >= 0 {
-        unsafe { libc::write(fd, b"w".as_ptr() as *const libc::c_void, 1) };
-    }
+/// The panel's inbox in a space (panel.<host>), held while it runs: register.sh (Linux); "" when it failed
+#[cfg(unix)]
+fn register_panel(work: bool) -> String {
+    bus_script("register.sh", work)
+        .args(["--name", &format!("panel.{}", host_label()), "--kind", "user", "--pid", &std::process::id().to_string()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
 }
 
-extern "C" fn on_term(_: libc::c_int) {
-    TERM.store(true, Ordering::SeqCst);
-    wake();
+/// A message (the text, or a file's path) sent to every inbox the pattern matches: pubsub_pub.sh (Linux)
+#[cfg(unix)]
+fn publish(work: bool, target: &str, what: &std::ffi::OsStr, from: &str) -> std::io::Result<std::process::Output> {
+    bus_script("pubsub_pub.sh", work).arg(target).arg(what).arg("--from").arg(from).output()
 }
-extern "C" fn on_toggle(_: libc::c_int) {
-    TOGGLE.store(true, Ordering::SeqCst);
-    wake();
+#[cfg(windows)]
+fn publish(work: bool, target: &str, what: &std::ffi::OsStr, from: &str) -> std::io::Result<std::process::Output> {
+    Ok(winbus::publish(work, target, what, from))
+}
+
+#[cfg(windows)]
+fn register_panel(work: bool) -> String {
+    winbus::register(work)
 }
 
 /// A desktop notification (the freedesktop one, through notify-send): who replied, and what.
 fn notify(from: &str, body: &str, image: Option<&PathBuf>, space: Option<&str>) {
+    #[cfg(windows)]
+    win::attention();
     let body: String = if image.is_some() && body.starts_with("(file ") { "a picture".into() } else { body.chars().take(300).collect() };
     let icon = image.map(|p| p.display().to_string()).unwrap_or_else(|| "mail-message-new".into());
     let _ = Command::new("notify-send")
@@ -5786,6 +5536,15 @@ fn follow_releases() {
 
 /// A new build installed over this program (its file replaced or rewritten): told once - woken by inotify.
 fn watch_binary(tx: Sender<Msg>) {
+    // (Windows will not replace a running program: nothing to watch)
+    #[cfg(windows)]
+    let _ = tx;
+    #[cfg(unix)]
+    watch_binary_inotify(tx);
+}
+
+#[cfg(unix)]
+fn watch_binary_inotify(tx: Sender<Msg>) {
     let Ok(exe) = std::env::current_exe() else { return };
     let exe = PathBuf::from(exe.to_string_lossy().trim_end_matches(" (deleted)").to_string());
     let (Some(dir), Some(name)) = (exe.parent().map(|d| d.to_path_buf()), exe.file_name().map(|n| n.to_string_lossy().to_string())) else { return };
@@ -5834,6 +5593,42 @@ fn tap_name() -> String {
 }
 
 /// Each line appended to a file from now on, made into a Msg - woken by inotify, so nothing polls.
+#[cfg(windows)]
+fn watch_file(path: PathBuf, tx: Sender<Msg>, make: fn(&serde_json::Value) -> Msg) {
+    std::thread::spawn(move || {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut offset = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let mut carry = String::new();
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let Ok(len) = fs::metadata(&path).map(|m| m.len()) else { continue };
+            if len == offset {
+                continue;
+            }
+            if len < offset {
+                offset = 0; // truncated
+            }
+            let Ok(mut f) = fs::File::open(&path) else { continue };
+            if f.seek(SeekFrom::Start(offset)).is_err() {
+                continue;
+            }
+            let mut new = String::new();
+            let _ = f.read_to_string(&mut new);
+            offset += new.len() as u64;
+            carry.push_str(&new);
+            while let Some(i) = carry.find('\n') {
+                let line: String = carry.drain(..=i).collect();
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                    if tx.send(make(&v)).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[cfg(unix)]
 fn watch_file(path: PathBuf, tx: Sender<Msg>, make: fn(&serde_json::Value) -> Msg) {
     std::thread::spawn(move || {
         use std::io::{Read, Seek, SeekFrom};
@@ -5902,22 +5697,32 @@ fn main() -> anyhow::Result<()> {
     let daemon = std::env::args().any(|a| a == "--daemon");
     // --snapshot: draw and leave - no signal to the service, no pid file, no registration on the bus
     let snapshot_only = std::env::args().any(|a| a == "--snapshot");
-    match if snapshot_only { None } else { running() } {
+    if !snapshot_only && !claim_instance(daemon)? {
+        return Ok(());
+    }
+    plat_main(daemon, snapshot_only)
+}
+
+/// The panel already running: the key shows or hides it (or closes one run on its own) - false then. Else this is it:
+/// its pid file written (true).
+#[cfg(unix)]
+fn claim_instance(daemon: bool) -> anyhow::Result<bool> {
+    match running() {
         // the service is up: the key shows or hides its panel
         Some((pid, true)) if !daemon => {
             // SAFETY: a signal to our own process (it wrote the pid file and runs this program)
             unsafe { libc::kill(pid, libc::SIGUSR1) };
-            return Ok(());
+            return Ok(false);
         }
         // a widget run on its own is open: the key closes it
         Some((pid, false)) if !daemon => {
             unsafe { libc::kill(pid, libc::SIGTERM) };
-            return Ok(());
+            return Ok(false);
         }
         Some((_, true)) => anyhow::bail!("the agents-widget service runs already"),
         _ => {}
     }
-    if !snapshot_only {
+    {
         fs::write(pid_file(), format!("{} {}", std::process::id(), if daemon { "daemon" } else { "once" }))?;
     }
     // SAFETY: the handlers only store to atomics
@@ -5926,16 +5731,16 @@ fn main() -> anyhow::Result<()> {
         libc::signal(libc::SIGUSR1, on_toggle as *const () as libc::sighandler_t);
     }
 
-    let conn = Connection::connect_to_env()?;
-    let (globals, event_queue) = registry_queue_init::<App>(&conn)?;
-    let qh = event_queue.handle();
-    let compositor = CompositorState::bind(&globals, &qh)?;
-    // GNOME has no layer shell: the panel is a window there (PIN is moot)
-    let layer_shell = LayerShell::bind(&globals, &qh).ok();
-    let xdg = XdgShell::bind(&globals, &qh)?;
-    let shm = Shm::bind(&globals, &qh)?;
-    let pool = SlotPool::new((W * H * 4 * 2 * 4 * 4) as usize, &shm)?;
+    Ok(true)
+}
 
+#[cfg(windows)]
+fn claim_instance(_daemon: bool) -> anyhow::Result<bool> {
+    Ok(win::claim_instance())
+}
+
+/// Everything but the window: the settings, the bus's readers, the panel's own inboxes, the App
+fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has_overlay: bool) -> anyhow::Result<App> {
     let (theme, zoom, pinned) = load_settings();
     // --theme dark|lcars: for a snapshot, the theme to draw
     let theme = match std::env::args().position(|a| a == "--theme").and_then(|j| std::env::args().nth(j + 1)).as_deref() {
@@ -5947,152 +5752,7 @@ fn main() -> anyhow::Result<()> {
     let space_arg = std::env::args().position(|a| a == "--space").and_then(|j| std::env::args().nth(j + 1));
     WORK.store(space_arg.map_or_else(load_space, |v| v == "work"), Ordering::Relaxed);
     // no overlays (GNOME): a window, as if pinned (a closed one stays closed, not popping up by itself)
-    let pinned = pinned || layer_shell.is_none();
-    let mut event_loop: EventLoop<App> = EventLoop::try_new()?;
-    let (tx, rx) = channel::<Msg>();
-    event_loop.handle().insert_source(rx, |ev, _, app: &mut App| {
-        if let ChanEvent::Msg(m) = ev {
-            match m {
-                Msg::Snapshot(s) => {
-                    if s == app.snap {
-                        return; // nothing changed: nothing to draw
-                    }
-                    let n = 1 + s.agents.len();
-                    app.snap = s;
-                    if app.selected >= n {
-                        app.selected = n - 1;
-                    }
-                }
-                Msg::Sent(s) => {
-                    if s.starts_with("not sent") {
-                        play(Snd::Denied);
-                    }
-                    app.status = s;
-                }
-                Msg::Heard(r) => {
-                    app.transcribing = false;
-                    match r {
-                        Ok(t) if !t.trim().is_empty() => {
-                            // the words go where TALK was for: the QA report when its pane is open, else the line
-                            let t = t.trim().to_string();
-                            app.osk_edit(|a| {
-                                let c = a.caret.min(a.input.len());
-                                let sep = if c > 0 && !a.input[..c].ends_with([' ', '\n']) { " " } else { "" };
-                                a.insert(&format!("{sep}{t}"));
-                            });
-                            app.status = "heard".into();
-                            beep(BEEP_DONE, "done");
-                        }
-                        Ok(_) => app.status = "heard nothing".into(),
-                        Err(e) => {
-                            play(Snd::Denied);
-                            app.status = e;
-                        }
-                    }
-                    app.needs_redraw = true;
-                }
-                Msg::Health(h) => {
-                    app.health = h;
-                    if !app.menu_open {
-                        return;
-                    }
-                }
-                Msg::Updated => {
-                    if !app.update_ready {
-                        play(Snd::Alert);
-                    }
-                    app.update_ready = true;
-                    app.status = "a new build is installed: UPDATE restarts into it".into();
-                }
-                Msg::Bugs(t, v) => {
-                    if let Some(q) = app.qa.as_mut().filter(|q| q.target == t) {
-                        q.bugs = Some(v);
-                    }
-                }
-                Msg::QaShot(p) => {
-                    if let Some(q) = &mut app.qa {
-                        q.busy = false;
-                        match p {
-                            Some(p) => q.files.push(p),
-                            None => {
-                                play(Snd::Denied);
-                                app.status = "the screenshot failed".into();
-                            }
-                        }
-                    }
-                    app.show(true);
-                }
-                Msg::Filed(r) => match r {
-                    Ok(id) => {
-                        app.status = format!("filed {id}");
-                        app.qa = None;
-                        app.menu_t = Some(std::time::Instant::now());
-                    }
-                    Err(e) => {
-                        play(Snd::Denied);
-                        app.status = format!("not filed: {e}");
-                        if let Some(q) = &mut app.qa {
-                            q.busy = false;
-                        }
-                    }
-                },
-                Msg::BugText(id, text, pic) => app.open_viewer(format!("bug {id}"), text, pic),
-                Msg::Traffic(e) if e.work != is_work() => return, // the other space's tap: not shown here
-                Msg::Traffic(e) => {
-                    app.traffic.push(e);
-                    if app.traffic.len() > 200 {
-                        app.traffic.remove(0);
-                    }
-                    if app.scroll > 0 && app.live {
-                        app.scroll += 1;
-                    }
-                    if !app.live || app.surface().is_none() {
-                        return;
-                    }
-                }
-                Msg::Reply(e) if e.from == app.me_of(e.work) => {
-                    // what this panel sent: history only (and shown: sending goes back to the newest)
-                    if e.work == is_work() {
-                        app.reload_messages();
-                        app.to_newest();
-                    }
-                }
-                Msg::Reply(e) if e.work != is_work() => {
-                    // the space not shown: told all the same (with its name), and counted on its button
-                    let tag = space_name(e.work).to_uppercase();
-                    notify(&e.from, &e.body, e.image(), Some(&tag));
-                    play(if e.file.is_some() { Snd::MessageFile } else { Snd::Message });
-                    app.hidden_unread += 1;
-                    app.status = format!("{tag} · message from {}", short_name(&e.from));
-                    app.fresh_until = Some(std::time::Instant::now() + Duration::from_secs(6));
-                    if !app.focused && !app.pinned {
-                        app.show(false);
-                        app.hide_at = Some(std::time::Instant::now() + Duration::from_secs(8));
-                    }
-                }
-                Msg::Reply(e) => {
-                    app.reload_messages();
-                    if app.scroll > 0 && !app.live {
-                        app.scroll += 1; // scrolled up: what is being read stays put
-                    }
-                    notify(&e.from, &e.body, e.image(), None);
-                    // a message (203), one with a file (202); the alert (222) is for a new build of the panel
-                    play(if e.file.is_some() { Snd::MessageFile } else { Snd::Message });
-                    let from = e.from;
-                    app.status = format!("message from {}", short_name(&from));
-                    let _ = &from; // (the conversation shown stays: its button counts what is unread)
-                    app.fresh_until = Some(std::time::Instant::now() + Duration::from_secs(6));
-                    // the panel pops up to show it, without the keyboard, and goes again unless opened meanwhile (a
-                    // pinned panel that is closed stays closed: a window appearing by itself would take a tile)
-                    if !app.focused && !app.pinned {
-                        app.show(false);
-                        app.hide_at = Some(std::time::Instant::now() + Duration::from_secs(8));
-                    }
-                }
-            }
-            app.needs_redraw = true;
-        }
-    }).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let pinned = pinned || !has_overlay;
     // the bus, read every two seconds while the panel is on screen (at once when it appears), never while hidden
     let tx_snap = tx.clone();
     std::thread::spawn(move || {
@@ -6136,16 +5796,7 @@ fn main() -> anyhow::Result<()> {
         if snapshot_only {
             return format!("panel.{}", host_label());
         }
-        bus_script("register.sh", work)
-            .args(["--name", &format!("panel.{}", host_label()), "--kind", "user", "--pid", &std::process::id().to_string()])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_default()
+        register_panel(work)
     };
     let (me_personal, me_work) = (register(false), register(true));
     let me = if is_work() { me_work.clone() } else { me_personal.clone() };
@@ -6163,23 +5814,14 @@ fn main() -> anyhow::Result<()> {
     }
 
     let mut app = App {
-        registry_state: RegistryState::new(&globals),
-        seat_state: SeatState::new(&globals, &qh),
-        output_state: OutputState::new(&globals, &qh),
-        shm,
-        compositor,
-        layer_shell,
+        plat,
         full: false,
-        xdg,
-        window: None,
         pinned,
         anim: None,
         pressed: None,
         chrome: (AMBER, AMBER, std::time::Instant::now()),
         attach: None,
         images: std::cell::RefCell::new(std::collections::HashMap::new()),
-        qh: qh.clone(),
-        layer: None,
         focused: false,
         hide_at: None,
         daemon,
@@ -6193,8 +5835,6 @@ fn main() -> anyhow::Result<()> {
         fill_x: std::cell::Cell::new(0.0),
         battery_cache: std::cell::RefCell::new((None, None)),
         hits: std::cell::RefCell::new(Vec::new()),
-        pointer: None,
-        touch: None,
         finger: None,
         osk_caps: false,
         fonts: std::cell::RefCell::new(None),
@@ -6208,7 +5848,6 @@ fn main() -> anyhow::Result<()> {
         sttme: find_sttme(),
         osk: false,
         osk_shift: false,
-        conn: conn.clone(),
         kb_focus: false,
         rail_w: load_rail(),
         on_handle: false,
@@ -6225,16 +5864,11 @@ fn main() -> anyhow::Result<()> {
         view_max: std::cell::Cell::new(0.0),
         ptr: (0.0, 0.0),
         last_draw: std::time::Instant::now(),
-        frac_mgr: globals.bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, ()).ok(),
-        viewporter: globals.bind::<WpViewporter, _, _>(&qh, 1..=1, ()).ok(),
-        frac_obj: None,
-        viewport: None,
         frac: 0.0,
         caret: 0,
         input_rows: std::cell::RefCell::new(Vec::new()),
         mark_xf: std::cell::Cell::new((0.0, 0.0, 0.0, 0.0, 0.0)),
         shift: false,
-        loop_handle: event_loop.handle(),
         seen: std::collections::HashMap::new(),
         started: now_secs() as i64,
         wheel: 0.0,
@@ -6254,8 +5888,6 @@ fn main() -> anyhow::Result<()> {
         rail_from: std::cell::RefCell::new(std::collections::HashMap::new()),
         rail_t: std::cell::Cell::new(None),
         tap: None,
-        pool,
-        keyboard: None,
         width: (W as f64 * zoom).round() as u32,
         height: (H as f64 * zoom).round() as u32,
         scale: 1,
@@ -6275,13 +5907,17 @@ fn main() -> anyhow::Result<()> {
         tx,
     };
     app.reload_messages();
-    // --snapshot FILE: the panel drawn off screen (the bus as it is now) to a PNG, and out - to see it without a window
+    Ok(app)
+}
+
+/// --snapshot FILE: the panel drawn off screen (the bus as it is now) to a PNG, and out - to see it without a window
+fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
     if let Some(i) = std::env::args().position(|a| a == "--snapshot") {
         let out = std::env::args().nth(i + 1).unwrap_or_else(|| "agents-widget.png".into());
         app.snap = snapshot(is_work());
         // --demo: a made-up bus (agents, nodes, messages) instead of this one - for a screenshot to publish
         if std::env::args().any(|a| a == "--demo") {
-            demo(&mut app);
+            demo(app);
         }
         if std::env::args().any(|a| a == "--live") {
             app.live = true;
@@ -6360,8 +5996,158 @@ fn main() -> anyhow::Result<()> {
             }
             None => eprintln!("snapshot failed"),
         }
-        return Ok(());
     }
+    Ok(())
+}
+
+impl App {
+    /// What a reader thread sent: the bus, a reply, a transcript, a filed bug...
+    fn on_msg(&mut self, m: Msg) {
+    match m {
+        Msg::Snapshot(s) => {
+            if s == self.snap {
+                return; // nothing changed: nothing to draw
+            }
+            let n = 1 + s.agents.len();
+            self.snap = s;
+            if self.selected >= n {
+                self.selected = n - 1;
+            }
+        }
+        Msg::Sent(s) => {
+            if s.starts_with("not sent") {
+                play(Snd::Denied);
+            }
+            self.status = s;
+        }
+        Msg::Heard(r) => {
+            self.transcribing = false;
+            match r {
+                Ok(t) if !t.trim().is_empty() => {
+                    // the words go where TALK was for: the QA report when its pane is open, else the line
+                    let t = t.trim().to_string();
+                    self.osk_edit(|a| {
+                        let c = a.caret.min(a.input.len());
+                        let sep = if c > 0 && !a.input[..c].ends_with([' ', '\n']) { " " } else { "" };
+                        a.insert(&format!("{sep}{t}"));
+                    });
+                    self.status = "heard".into();
+                    beep(BEEP_DONE, "done");
+                }
+                Ok(_) => self.status = "heard nothing".into(),
+                Err(e) => {
+                    play(Snd::Denied);
+                    self.status = e;
+                }
+            }
+            self.needs_redraw = true;
+        }
+        Msg::Health(h) => {
+            self.health = h;
+            if !self.menu_open {
+                return;
+            }
+        }
+        Msg::Updated => {
+            if !self.update_ready {
+                play(Snd::Alert);
+            }
+            self.update_ready = true;
+            self.status = "a new build is installed: UPDATE restarts into it".into();
+        }
+        Msg::Bugs(t, v) => {
+            if let Some(q) = self.qa.as_mut().filter(|q| q.target == t) {
+                q.bugs = Some(v);
+            }
+        }
+        Msg::QaShot(p) => {
+            if let Some(q) = &mut self.qa {
+                q.busy = false;
+                match p {
+                    Some(p) => q.files.push(p),
+                    None => {
+                        play(Snd::Denied);
+                        self.status = "the screenshot failed".into();
+                    }
+                }
+            }
+            self.show(true);
+        }
+        Msg::Filed(r) => match r {
+            Ok(id) => {
+                self.status = format!("filed {id}");
+                self.qa = None;
+                self.menu_t = Some(std::time::Instant::now());
+            }
+            Err(e) => {
+                play(Snd::Denied);
+                self.status = format!("not filed: {e}");
+                if let Some(q) = &mut self.qa {
+                    q.busy = false;
+                }
+            }
+        },
+        Msg::BugText(id, text, pic) => self.open_viewer(format!("bug {id}"), text, pic),
+        Msg::Traffic(e) if e.work != is_work() => return, // the other space's tap: not shown here
+        Msg::Traffic(e) => {
+            self.traffic.push(e);
+            if self.traffic.len() > 200 {
+                self.traffic.remove(0);
+            }
+            if self.scroll > 0 && self.live {
+                self.scroll += 1;
+            }
+            if !self.live || !self.shown() {
+                return;
+            }
+        }
+        Msg::Reply(e) if e.from == self.me_of(e.work) => {
+            // what this panel sent: history only (and shown: sending goes back to the newest)
+            if e.work == is_work() {
+                self.reload_messages();
+                self.to_newest();
+            }
+        }
+        Msg::Reply(e) if e.work != is_work() => {
+            // the space not shown: told all the same (with its name), and counted on its button
+            let tag = space_name(e.work).to_uppercase();
+            notify(&e.from, &e.body, e.image(), Some(&tag));
+            play(if e.file.is_some() { Snd::MessageFile } else { Snd::Message });
+            self.hidden_unread += 1;
+            self.status = format!("{tag} · message from {}", short_name(&e.from));
+            self.fresh_until = Some(std::time::Instant::now() + Duration::from_secs(6));
+            if !self.focused && !self.pinned {
+                self.show(false);
+                self.hide_at = Some(std::time::Instant::now() + Duration::from_secs(8));
+            }
+        }
+        Msg::Reply(e) => {
+            self.reload_messages();
+            if self.scroll > 0 && !self.live {
+                self.scroll += 1; // scrolled up: what is being read stays put
+            }
+            notify(&e.from, &e.body, e.image(), None);
+            // a message (203), one with a file (202); the alert (222) is for a new build of the panel
+            play(if e.file.is_some() { Snd::MessageFile } else { Snd::Message });
+            let from = e.from;
+            self.status = format!("message from {}", short_name(&from));
+            let _ = &from; // (the conversation shown stays: its button counts what is unread)
+            self.fresh_until = Some(std::time::Instant::now() + Duration::from_secs(6));
+            // the panel pops up to show it, without the keyboard, and goes again unless opened meanwhile (a
+            // pinned panel that is closed stays closed: a window appearing by itself would take a tile)
+            if !self.focused && !self.pinned {
+                self.show(false);
+                self.hide_at = Some(std::time::Instant::now() + Duration::from_secs(8));
+            }
+        }
+    }
+        self.needs_redraw = true;
+    }
+
+    /// The panel up at start: reopened as it was after a restart that found it open (UPDATE, an install), or shown
+    /// when it was run on its own
+    #[cfg(unix)]
+    fn start(&mut self, daemon: bool) {
     // reopened after a restart that found it open (UPDATE, or the service restarted by an install): as it was, full
     // screen too
     let reopen = fs::read_to_string(reopen_file()).ok();
@@ -6369,102 +6155,89 @@ fn main() -> anyhow::Result<()> {
         let _ = fs::remove_file(reopen_file());
     }
     if reopen.as_deref().is_some_and(|r| r.trim() == "full") {
-        app.full = true;
+        self.full = true;
     }
     if !daemon || reopen.is_some() {
-        app.show(true);
+        self.show(true);
     }
-    WaylandSource::new(conn, event_queue).insert(event_loop.handle()).map_err(|e| anyhow::anyhow!("{e}"))?;
-    // signals wake the loop through a pipe, so it can sleep with no timer while nothing happens
-    let mut fds = [0 as libc::c_int; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } == 0 {
-        WAKE_FD.store(fds[1], Ordering::SeqCst);
-        use std::os::fd::FromRawFd;
-        let rd = unsafe { std::fs::File::from_raw_fd(fds[0]) };
-        event_loop
-            .handle()
-            .insert_source(calloop::generic::Generic::new(rd, calloop::Interest::READ, calloop::Mode::Level), |_, f, _| {
-                let mut buf = [0u8; 64];
-                use std::io::Read;
-                // SAFETY: the file is only read here
-                let _ = unsafe { f.get_mut() }.read(&mut buf);
-                Ok(calloop::PostAction::Continue)
-            })
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
-    while !app.exit && !TERM.load(Ordering::SeqCst) {
-        // asleep while idle (no timer at all); a frame every 16 ms only while something moves
-        let wait = if app.animating() {
+
+    /// How long the loop may sleep: no timer at all while idle; a frame every 16 ms only while something moves
+    fn wait_time(&self) -> Option<Duration> {
+        if self.animating() {
             Some(Duration::from_millis(16))
-        } else if app.hide_at.is_some() || app.fresh_until.is_some() {
+        } else if self.hide_at.is_some() || self.fresh_until.is_some() {
             Some(Duration::from_millis(250))
-        } else if app.surface().is_some() && app.update_ready {
+        } else if self.shown() && self.update_ready {
             Some(Duration::from_millis(500))
-        } else if app.surface().is_some() {
+        } else if self.shown() {
             // shown: "5 min ago" moves on - a redraw every 30 s (nothing while hidden)
             Some(Duration::from_secs(30))
         } else {
             None
-        };
-        event_loop.dispatch(wait, &mut app)?;
+        }
+    }
+
+    /// After the loop woke: the key, timers, easing, a held key repeating
+    fn tick(&mut self) {
         if TOGGLE.swap(false, Ordering::SeqCst) {
-            app.toggle();
+            self.toggle();
         }
-        if app.fresh_until.is_some_and(|t| std::time::Instant::now() >= t) {
-            app.fresh_until = None;
-            app.needs_redraw = true;
+        if self.fresh_until.is_some_and(|t| std::time::Instant::now() >= t) {
+            self.fresh_until = None;
+            self.needs_redraw = true;
         }
-        if app.hide_at.is_some_and(|t| std::time::Instant::now() >= t) && !app.focused {
-            app.hide();
+        if self.hide_at.is_some_and(|t| std::time::Instant::now() >= t) && !self.focused {
+            self.hide();
         }
-        if let Some((opening, t)) = app.anim {
+        if let Some((opening, t)) = self.anim {
             let d = t.elapsed().as_secs_f64();
             if !opening && d >= CLOSE_S {
-                app.gone();
+                self.gone();
             } else if opening && d >= OPEN_S {
-                app.anim = None;
-                app.needs_redraw = true;
+                self.anim = None;
+                self.needs_redraw = true;
             }
         }
         // the list eases toward where it is scrolled to
-        let (px, to) = (app.scroll_px.get(), app.scroll_to.get());
+        let (px, to) = (self.scroll_px.get(), self.scroll_to.get());
         if (to - px).abs() > 0.5 {
-            app.scroll_px.set(px + (to - px) * 0.3);
-            app.needs_redraw = true;
+            self.scroll_px.set(px + (to - px) * 0.3);
+            self.needs_redraw = true;
         } else if px != to {
-            app.scroll_px.set(to);
-            app.needs_redraw = true;
+            self.scroll_px.set(to);
+            self.needs_redraw = true;
         }
-        if !app.held && app.pressed.is_some_and(|(_, t)| t.elapsed() >= Duration::from_millis(260)) {
-            app.pressed = None;
-            app.needs_redraw = true;
+        if !self.held && self.pressed.is_some_and(|(_, t)| t.elapsed() >= Duration::from_millis(260)) {
+            self.pressed = None;
+            self.needs_redraw = true;
         }
         // a held key repeats: after 450 ms, then every 60 ms
-        if let Some((hit, at)) = app.repeat.clone() {
+        if let Some((hit, at)) = self.repeat.clone() {
             if std::time::Instant::now() >= at {
-                app.key_action(&hit);
-                app.repeat = Some((hit, std::time::Instant::now() + Duration::from_millis(60)));
+                self.key_action(&hit);
+                self.repeat = Some((hit, std::time::Instant::now() + Duration::from_millis(60)));
             }
         }
-        if app.animating() {
-            app.needs_redraw = true;
+        if self.animating() {
+            self.needs_redraw = true;
         }
-        if app.surface().is_some() && (app.last_draw.elapsed() >= Duration::from_secs(30) || (app.update_ready && app.last_draw.elapsed() >= Duration::from_millis(480))) {
-            app.needs_redraw = true;
-        }
-        if app.needs_redraw {
-            app.draw();
+        if self.shown() && (self.last_draw.elapsed() >= Duration::from_secs(30) || (self.update_ready && self.last_draw.elapsed() >= Duration::from_millis(480))) {
+            self.needs_redraw = true;
         }
     }
-    // stopped while it was on screen (the service restarted under it: an install): the next one opens it again
-    if daemon && TERM.load(Ordering::SeqCst) && app.surface().is_some() {
-        let _ = fs::write(reopen_file(), if app.full { "full" } else { "1" });
+
+    /// The panel stops
+    fn at_exit(&mut self, daemon: bool) {
+        // stopped while it was on screen (the service restarted under it: an install): the next one opens it again
+        if daemon && TERM.load(Ordering::SeqCst) && self.shown() {
+            let _ = fs::write(reopen_file(), if self.full { "full" } else { "1" });
+        }
+        let _ = fs::remove_file(pid_file());
+        for w in [false, true] {
+            let _ = fs::remove_file(inbox_dir(w).join(format!("{}.jsonl", tap_name())));
+        }
     }
-    let _ = fs::remove_file(pid_file());
-    for w in [false, true] {
-        let _ = fs::remove_file(inbox_dir(w).join(format!("{}.jsonl", tap_name())));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

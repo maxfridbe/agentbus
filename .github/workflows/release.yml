@@ -51,14 +51,64 @@ jobs:
           name: agentbus-linux-x86_64
           path: dist/agentbus-linux-x86_64.tar.gz
 
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-rust mingw-w64-x86_64-gcc mingw-w64-x86_64-pkgconf mingw-w64-x86_64-cairo
+      - name: Build and test the panel
+        shell: msys2 {0}
+        working-directory: widget
+        run: |
+          cargo build --release --locked
+          cargo test --release --locked
+      - name: Package (the program, its DLLs and their licences, the font, the instructions)
+        shell: msys2 {0}
+        run: |
+          d=dist/agentbus-panel-windows-x86_64
+          mkdir -p "$d/fonts" "$d/licenses"
+          cp widget/target/release/agents-widget.exe "$d/"
+          packaging/windows-dlls.sh "$d/agents-widget.exe" /mingw64/bin "$d"
+          for dll in "$d"/*.dll; do
+            pkg=$(pacman -Qqo "/mingw64/bin/$(basename "$dll")")
+            for l in $(pacman -Qlq "$pkg" | grep '^/mingw64/share/licenses/.*[^/]$'); do
+              mkdir -p "$d/licenses/${pkg#mingw-w64-x86_64-}" && cp "$l" "$d/licenses/${pkg#mingw-w64-x86_64-}/"
+            done
+          done
+          cp packaging/INSTALL-windows.md "$d/INSTALL.md"
+          curl -fsSL -o "$d/fonts/Antonio.ttf" "https://github.com/google/fonts/raw/main/ofl/antonio/Antonio%5Bwght%5D.ttf"
+          curl -fsSL -o "$d/fonts/OFL.txt" "https://github.com/google/fonts/raw/main/ofl/antonio/OFL.txt"
+      - name: Check the packaged program runs with nothing else on the PATH, then zip it
+        shell: pwsh
+        run: |
+          $d = "$PWD\dist\agentbus-panel-windows-x86_64"
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $p = Start-Process "$d\agents-widget.exe" -ArgumentList "--snapshot","$PWD\check-windows.png","--demo" -PassThru
+          if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "the panel did not finish" }
+          if (-not (Test-Path "$PWD\check-windows.png")) { throw "no snapshot (exit $($p.ExitCode))" }
+          Compress-Archive -Path $d -DestinationPath "$PWD\dist\agentbus-panel-windows-x86_64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agentbus-panel-windows-x86_64
+          path: dist/agentbus-panel-windows-x86_64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: check-windows
+          path: check-windows.png
+
   publish:
-    needs: [linux]
+    needs: [linux, windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: agentbus-*
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
