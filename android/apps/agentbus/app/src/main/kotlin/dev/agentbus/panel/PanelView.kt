@@ -40,18 +40,33 @@ class PanelView(context: Context) : View(context) {
         canvas.drawBitmap(bitmap, 0f, 0f, null)
     }
 
+    /** the finger the panel follows, -1 for none */
+    private var finger = -1
+
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        // one finger: the panel follows the first
-        val id = e.getPointerId(0)
+        // one finger: the panel follows the first, until that one lifts (others may come and go)
+        var index = 0
         val action = when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN -> 0
-            MotionEvent.ACTION_UP -> 1
-            MotionEvent.ACTION_MOVE -> 2
+            MotionEvent.ACTION_DOWN -> {
+                finger = e.getPointerId(0)
+                requestFocus()
+                0
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                index = e.actionIndex
+                if (e.getPointerId(index) != finger) return true
+                1
+            }
+            MotionEvent.ACTION_MOVE -> {
+                index = e.findPointerIndex(finger)
+                if (index < 0) return true
+                2
+            }
             MotionEvent.ACTION_CANCEL -> 3
             else -> return true
         }
-        if (action == 0) requestFocus()
-        Native.touch(action, id, e.x, e.y)
+        Native.touch(action, finger, e.getX(index), e.getY(index))
+        if (action == 1 || action == 3) finger = -1
         Bridge.get(context).wake()
         return true
     }

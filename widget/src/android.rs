@@ -64,8 +64,12 @@ pub(crate) fn open(p: &std::path::Path) {
     call_str("open", &p.to_string_lossy());
 }
 
-pub(crate) fn voice() {
-    call("voice");
+pub(crate) fn voice(on: bool) {
+    bridge(|env, b| env.call_method(b, "voice", "(Z)V", &[JValue::Bool(on as u8)]).map(drop));
+}
+
+pub(crate) fn pick_file() {
+    call("pick");
 }
 
 pub(crate) fn keyboard(show: bool) {
@@ -221,6 +225,7 @@ fn start(home: &str, cache: &str, name: &str) -> anyhow::Result<()> {
     MIRROR.store(load_mirror(), Ordering::Relaxed);
     SOUNDS_ON.store(load_sounds(), Ordering::Relaxed);
     SFX_VOL.store(load_sfx_vol(), Ordering::Relaxed);
+    ANDROID_INPUT.store(load_flag("android_input"), Ordering::Relaxed);
     let (tx, rx) = mpsc::channel::<Msg>();
     let mut app = build_app(Plat::default(), Sender(tx), false, false, false)?;
     app.configured = true;
@@ -318,10 +323,14 @@ pub extern "system" fn Java_dev_agentbus_panel_Native_touch(_: JNIEnv, _: JObjec
     with(|s| {
         let at = s.point(x, y);
         match action {
-            0 => s.app.touch_down(id, at),
+            0 => {
+                // a finger down with none up before it: that one was lost
+                s.app.touch_cancel();
+                s.app.touch_down(id, at)
+            }
             1 => s.app.touch_up(id),
             2 => s.app.touch_motion(id, at),
-            _ => s.app.finger = None,
+            _ => s.app.touch_cancel(),
         }
     });
 }
@@ -390,6 +399,7 @@ pub extern "system" fn Java_dev_agentbus_panel_Native_resumed(_: JNIEnv, _: JObj
         if on != 0 {
             s.app.show(true);
         } else {
+            s.app.touch_cancel();
             s.app.focused = false;
             s.app.kb_leave();
             VISIBLE.store(false, Ordering::Relaxed);
@@ -415,6 +425,28 @@ pub extern "system" fn Java_dev_agentbus_panel_Native_tick(_: JNIEnv, _: JObject
 #[no_mangle]
 pub extern "system" fn Java_dev_agentbus_panel_Native_wait(_: JNIEnv, _: JObject) -> jlong {
     with(|s| s.app.wait_time().map_or(-1, |d| d.as_millis() as jlong)).unwrap_or(-1)
+}
+
+/// What the phone's speech recognition made of it (or why not)
+#[no_mangle]
+pub extern "system" fn Java_dev_agentbus_panel_Native_heard(mut env: JNIEnv, _: JObject, ok: jboolean, text: JString) {
+    let text = string(&mut env, &text);
+    with(|s| {
+        s.composing = 0;
+        s.app.listening = None;
+        s.app.on_msg(Msg::Heard(if ok != 0 { Ok(text) } else { Err(text) }));
+        s.app.needs_redraw = true;
+    });
+}
+
+/// The text of a bus file picked on the phone
+#[no_mangle]
+pub extern "system" fn Java_dev_agentbus_panel_Native_busFile(mut env: JNIEnv, _: JObject, text: JString) {
+    let text = string(&mut env, &text);
+    with(|s| {
+        s.app.form_fill(&text);
+        s.app.needs_redraw = true;
+    });
 }
 
 /// Off the bus: the device's queues deleted (on a thread: it talks to the network)

@@ -248,6 +248,106 @@ pub(crate) fn publish(work: bool, pattern: &str, what: &OsStr, from: &str) -> Ou
     }
 }
 
+// ---- bug reports, as bugs.py keeps them (the signed records of the queue agents.bugs) ----------------------------
+
+/// bug-YYYYmmdd-HHMMSS-xxxx (UTC)
+fn bug_id(secs: u64, salt: &[u8]) -> String {
+    let (day, t) = (secs / 86400, secs % 86400);
+    // the civil date of a day since 1970 (Hinnant's algorithm)
+    let z = day as i64 + 719468;
+    let era = z / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("bug-{y:04}{m:02}{d:02}-{:02}{:02}{:02}-{}", t / 3600, t / 60 % 60, t % 60, &hex(&Sha256::digest(salt))[..4])
+}
+
+pub(crate) fn file_bug(work: bool, target: &str, text: &str, files: &[PathBuf], from: &str) -> Result<String, String> {
+    let key = signing_key(work).ok_or("no signing.key: the bus is not set up on this machine")?;
+    let mut attached = Vec::new();
+    for p in files {
+        let data = fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        attached.push(serde_json::json!({"name": p.file_name().unwrap_or_default().to_string_lossy(), "data": B64.encode(data)}));
+    }
+    let secs = now_secs();
+    let ts = secs.to_string();
+    let id = bug_id(secs, format!("{from}\n{target}\n{text}\n{:?}", std::time::Instant::now()).as_bytes());
+    // written in this order, the files last: a list can then be read without them
+    let q = |v: &str| serde_json::Value::from(v).to_string();
+    let body = format!(
+        r#"{{"type": "bug", "id": {}, "ts": {secs}, "from": {}, "to": {}, "text": {}, "files": {}}}"#,
+        q(&id), q(from), q(target), q(text), serde_json::Value::from(attached)
+    );
+    let rk = format!("bugs.{target}");
+    let headers = serde_json::json!({"x-ts": ts, "x-sig": sign(&key, &ts, &rk, body.as_bytes()), "x-from": from, "x-kind": "bug", "x-pattern": rk});
+    let req = serde_json::json!({"routing_key": rk, "payload": body, "payload_encoding": "string",
+        "properties": {"delivery_mode": 2, "content_type": "application/json", "timestamp": secs, "headers": headers}});
+    let r = api("POST", &format!("/exchanges/{}/agents/publish", space_vhost(work)), Some(&req))?;
+    if r["routed"] != true {
+        return Err("the bug queue did not take it".into());
+    }
+    let first: String = text.trim().lines().next().unwrap_or("(no text)").chars().take(200).collect();
+    let note = format!("**Bug {id}** filed against you by `{from}`: {first}\n\n{} file(s). Read it: `~/Scripts/bugs.sh show {id}`; set its status: `~/Scripts/bugs.sh status {id} tracking|question|done \"note\"`", files.len());
+    publish(work, target, OsStr::new(&note), from);
+    Ok(id)
+}
+
+/// A record's JSON, which may have been cut short inside its files: those are then left out
+fn record(payload: &str) -> Option<serde_json::Value> {
+    serde_json::from_str(payload).ok().or_else(|| serde_json::from_str(&format!("{}}}", &payload[..payload.find(", \"files\": ")?])).ok())
+}
+
+/// Every report with its status folded in (read and put back, long ones cut short: nothing is removed)
+fn reports(work: bool) -> Vec<serde_json::Value> {
+    let vh = space_vhost(work);
+    // never without the policy that lifts the delivery limit: reading would wear the reports out
+    let kept = api("GET", &format!("/queues/{vh}/agents.bugs"), None).is_ok_and(|q| q["effective_policy_definition"]["delivery-limit"].as_i64() == Some(-1));
+    if !kept {
+        return Vec::new();
+    }
+    let ask = serde_json::json!({"count": 100000, "ackmode": "ack_requeue_true", "encoding": "auto", "truncate": 20000});
+    let Ok(got) = api("POST", &format!("/queues/{vh}/agents.bugs/get"), Some(&ask)) else { return Vec::new() };
+    let records: Vec<serde_json::Value> = got.as_array().into_iter().flatten().filter_map(|m| record(m["payload"].as_str()?)).collect();
+    fold(records)
+}
+
+fn fold(mut records: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    records.sort_by_key(|r| r["ts"].as_i64().unwrap_or(0));
+    let mut bugs: Vec<serde_json::Value> = Vec::new();
+    for r in records {
+        if r["type"] == "bug" {
+            let mut b = r;
+            b["status"] = "open".into();
+            b["history"] = serde_json::json!([]);
+            b.as_object_mut().map(|o| o.remove("files"));
+            bugs.push(b);
+        } else if let Some(b) = bugs.iter_mut().find(|b| r["type"] == "status" && b["id"] == r["id"]) {
+            b["status"] = r["status"].clone();
+            if let Some(h) = b["history"].as_array_mut() {
+                h.push(r);
+            }
+        }
+    }
+    bugs
+}
+
+pub(crate) fn list_bugs(work: bool, target: &str) -> Vec<serde_json::Value> {
+    reports(work).into_iter().filter(|b| b["to"] == target).collect()
+}
+
+pub(crate) fn show_bug(work: bool, id: &str) -> String {
+    let Some(b) = reports(work).into_iter().find(|b| b["id"] == id) else { return format!("no report {id}") };
+    let s = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+    let mut out = format!("# {id}  ({})\n\nto: {}\nfrom: {}\n\n{}\n", s(&b["status"]), s(&b["to"]), s(&b["from"]), s(&b["text"]));
+    for h in b["history"].as_array().into_iter().flatten() {
+        out += &format!("\n{}  by {}: {}\n", s(&h["status"]), s(&h["by"]), s(&h["note"]));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,6 +355,15 @@ mod tests {
     #[test]
     fn signs_as_rmq_lib_does() {
         assert_eq!(sign("testkey", "1700000000", "panel.host", b"hello"), "7cfab249b09b59702c5ef6ad92b3717b3210a0da1f16d9180c458b58fec1801a");
+    }
+
+    #[test]
+    fn bug_records() {
+        assert!(bug_id(1_700_000_000, b"x").starts_with("bug-20231114-221320-"));
+        let cut = r#"{"type": "bug", "id": "bug-1", "ts": 5, "to": "agent.x", "text": "a \"files\": b", "files": [{"name": "p.png", "data": "AAAA"#;
+        let status = r#"{"type": "status", "id": "bug-1", "ts": 9, "status": "done", "note": "n", "by": "me"}"#;
+        let all = fold(vec![record(status).unwrap(), record(cut).unwrap()]);
+        assert_eq!((all.len(), &all[0]["status"], &all[0]["text"]), (1, &serde_json::json!("done"), &serde_json::json!("a \"files\": b")));
     }
 
     #[test]

@@ -81,8 +81,12 @@ class Bridge private constructor(private val app: Context) {
         }
     }
 
-    fun voice() {
-        main.post { screen?.voice() }
+    fun voice(on: Boolean) {
+        main.post { screen?.voice(on) }
+    }
+
+    fun pick() {
+        main.post { screen?.pick() }
     }
 
     fun keyboard(show: Boolean) {

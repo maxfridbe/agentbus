@@ -7,7 +7,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.Toast
@@ -52,6 +54,8 @@ class PanelActivity : Activity() {
     override fun onDestroy() {
         val bridge = Bridge.get(this)
         if (bridge.screen === this) bridge.screen = null
+        recognizer?.destroy()
+        recognizer = null
         super.onDestroy()
     }
 
@@ -70,13 +74,70 @@ class PanelActivity : Activity() {
         }
     }
 
-    /** TALK: the phone's speech to text; what it hears goes on the line, to be read before it is sent */
-    fun voice() {
-        try {
-            startActivityForResult(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM), 4)
-        } catch (e: ActivityNotFoundException) {
-            Toast.makeText(this, "this phone has no speech input; the keyboard's microphone may work", Toast.LENGTH_LONG).show()
+    private var recognizer: SpeechRecognizer? = null
+
+    private fun asked() = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+
+    /** What was heard, or why nothing was, handed to the panel */
+    private fun heard(ok: Boolean, text: String) {
+        Native.heard(ok, text)
+        if (!ok) Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+        Bridge.get(this).wake()
+    }
+
+    /**
+     * TALK: the phone's speech to text, listening in place (its own dialog when it offers no service to do that). The
+     * words go on the line, to be read before they are sent.
+     */
+    fun voice(start: Boolean) {
+        if (!start) {
+            recognizer?.stopListening()
+            return
         }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            heard(false, "allow the microphone, then press TALK again")
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 5)
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            try {
+                startActivityForResult(asked(), 4)
+            } catch (e: ActivityNotFoundException) {
+                heard(false, "this phone has no speech to text")
+            }
+            return
+        }
+        recognizer?.destroy()
+        recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+            setRecognitionListener(object : RecognitionListener {
+                override fun onResults(results: Bundle) {
+                    heard(true, results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: "")
+                }
+
+                override fun onError(error: Int) {
+                    when (error) {
+                        SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> heard(true, "")
+                        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> heard(false, "speech to text needs the network")
+                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> heard(false, "speech to text was refused the microphone (check the permissions of this app and of the phone's speech service)")
+                        else -> heard(false, "speech to text failed (error $error)")
+                    }
+                }
+
+                override fun onReadyForSpeech(params: Bundle?) {}
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {}
+                override fun onPartialResults(partialResults: Bundle?) {}
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+            startListening(asked())
+        }
+    }
+
+    /** A bus file from the phone's own files */
+    fun pick() {
+        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 6)
     }
 
     /** A file that came on the bus: saved where the user says */
@@ -86,15 +147,31 @@ class PanelActivity : Activity() {
         startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").putExtra(Intent.EXTRA_TITLE, name), 2)
     }
 
-    @Deprecated("speech and the file picker")
+    @Deprecated("speech and the file pickers")
     override fun onActivityResult(request: Int, result: Int, data: Intent?) {
-        if (result != RESULT_OK) return
         if (request == 4) {
-            data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.let { Native.text(it, false) }
-        } else if (request == 2) {
-            val uri = data?.data ?: return
+            heard(true, data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull() ?: "")
+            return
+        }
+        if (result != RESULT_OK) return
+        val uri = data?.data ?: return
+        if (request == 2) {
             runCatching { contentResolver.openOutputStream(uri)!!.use { it.write(File(saving).readBytes()) } }
                 .onFailure { Toast.makeText(this, "not saved: ${it.message}", Toast.LENGTH_LONG).show() }
+        } else if (request == 6) {
+            runCatching {
+                contentResolver.openInputStream(uri)!!.use { from ->
+                    val bytes = ByteArray(65536)
+                    var n = 0
+                    while (n < bytes.size) {
+                        val got = from.read(bytes, n, bytes.size - n)
+                        if (got < 0) break
+                        n += got
+                    }
+                    Native.busFile(String(bytes, 0, n, Charsets.UTF_8))
+                }
+                Bridge.get(this).wake()
+            }.onFailure { Toast.makeText(this, "not read: ${it.message}", Toast.LENGTH_LONG).show() }
         }
     }
 }

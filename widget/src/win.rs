@@ -277,7 +277,7 @@ impl ApplicationHandler<()> for Shell {
                     TouchPhase::Started => self.app.touch_down(t.id as i32, pos),
                     TouchPhase::Moved => self.app.touch_motion(t.id as i32, pos),
                     TouchPhase::Ended => self.app.touch_up(t.id as i32),
-                    TouchPhase::Cancelled => self.app.finger = None,
+                    TouchPhase::Cancelled => self.app.touch_cancel(),
                 }
             }
             _ => {}

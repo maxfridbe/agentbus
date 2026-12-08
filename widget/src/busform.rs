@@ -128,10 +128,6 @@ impl App {
             Hit::BusForm => self.open_form(),
             Hit::FormField(i) => {
                 self.form_focus(*i);
-                #[cfg(droid)]
-                if !self.osk {
-                    android::keyboard(true);
-                }
             }
             Hit::FormPaste(i) => {
                 self.form_focus(*i);
@@ -140,12 +136,23 @@ impl App {
                     f.caret = 0;
                 }
                 self.form_edit(|app| app.paste());
-                if let Some(f) = &mut self.form {
+                // the whole file pasted into one field: all of them filled from it
+                let whole = self.form.as_ref().map(|f| f.text[*i].clone()).filter(|t| bus_file(t).is_some());
+                if let Some(t) = whole {
+                    if let Some(f) = &mut self.form {
+                        f.text[*i].clear();
+                    }
+                    self.form_fill(&t);
+                } else if let Some(f) = &mut self.form {
                     f.text[*i] = f.text[*i].trim().to_string();
                     f.caret = f.text[*i].len();
                 }
             }
             Hit::FormFile => self.form_file(),
+            Hit::FormOpen => {
+                #[cfg(droid)]
+                android::pick_file();
+            }
             Hit::FormOnly => {
                 if let Some(f) = &mut self.form {
                     f.only = !f.only;
@@ -159,16 +166,11 @@ impl App {
     }
 
     /// The clipboard holds a whole bus file (setup.sh phone): its fields filled in
-    fn form_file(&mut self) {
-        let line = std::mem::take(&mut self.input);
-        let (caret, attach) = (std::mem::take(&mut self.caret), self.attach.take());
-        self.paste();
-        let pasted = std::mem::replace(&mut self.input, line);
-        self.caret = caret;
-        self.attach = attach;
+    /// The fields from a bus file's text
+    pub(crate) fn form_fill(&mut self, text: &str) {
         let Some(f) = &mut self.form else { return };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(pasted.trim()) else {
-            f.note = "the clipboard holds no bus file".into();
+        let Some(v) = bus_file(text) else {
+            f.note = if text.trim().is_empty() { "the clipboard is empty".into() } else { "that is not a bus file (setup.sh phone makes one)".into() };
             return;
         };
         let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
@@ -181,6 +183,16 @@ impl App {
         f.only = s("space_only") == "work";
         f.caret = f.text[f.focus].len();
         f.note = "filled in: TEST AND SAVE".into();
+    }
+
+    fn form_file(&mut self) {
+        let line = std::mem::take(&mut self.input);
+        let (caret, attach) = (std::mem::take(&mut self.caret), self.attach.take());
+        self.paste();
+        let pasted = std::mem::replace(&mut self.input, line);
+        self.caret = caret;
+        self.attach = attach;
+        self.form_fill(&pasted);
     }
 
     fn form_save(&mut self) {
@@ -312,7 +324,7 @@ impl App {
             ("PASTE BUS FILE", LILAC, Hit::FormFile),
             ("KEYS", if self.osk { AMBER } else { LILAC }, Hit::Keys),
             #[cfg(droid)]
-            ("ANDROID", BLUE, Hit::SystemKeys),
+            ("OPEN BUS FILE", LILAC, Hit::FormOpen),
             ("BACK", BLUE, Hit::FormClose),
             ("TEST AND SAVE", GREEN, Hit::FormSave),
         ];
@@ -371,4 +383,38 @@ fn try_login(nodes: &[String], user: &str, pass: &str, only: bool) -> Result<(),
         }
     }
     Err(last)
+}
+
+/// A bus file's contents out of whatever was copied: the JSON in it, with the changes a phone's viewer or clipboard may
+/// have made (curly quotes, odd spaces) undone
+fn bus_file(text: &str) -> Option<serde_json::Value> {
+    let text: String = text
+        .chars()
+        .filter(|c| !matches!(c, '\u{feff}' | '\u{200b}'))
+        .map(|c| match c {
+            '\u{201c}' | '\u{201d}' | '\u{201e}' | '\u{ff02}' => '"',
+            '\u{a0}' | '\u{2007}' | '\u{202f}' => ' ',
+            c => c,
+        })
+        .collect();
+    let json = text.get(text.find('{')?..=text.rfind('}')?)?;
+    // (a viewer that wraps long lines puts line breaks inside the strings: dropped)
+    let v: serde_json::Value = serde_json::from_str(json).or_else(|_| serde_json::from_str(&json.replace(['\r', '\n'], ""))).ok()?;
+    (v["nodes"].is_array() && v["user"].is_string()).then_some(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bus_file;
+
+    #[test]
+    fn bus_files_as_copied() {
+        let plain = "{\n  \"nodes\": [\"10.0.0.1\", \"node2\"],\n  \"user\": \"agents\",\n  \"pass\": \"p\"\n}\n";
+        assert_eq!(bus_file(plain).unwrap()["user"], "agents");
+        assert!(bus_file(&format!("\u{feff}file:\n{plain}")).is_some());
+        assert!(bus_file(&plain.replace('"', "\u{201c}").replace("  ", "\u{a0}\u{a0}")).is_some());
+        assert_eq!(bus_file(&plain.replace("agents", "age\nnts")).unwrap()["user"], "agents");
+        assert!(bus_file("RMQ_USER=agents").is_none());
+        assert!(bus_file("{\"a\": 1}").is_none());
+    }
 }

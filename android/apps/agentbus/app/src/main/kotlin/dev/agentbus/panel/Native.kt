@@ -19,5 +19,7 @@ object Native {
     external fun resumed(on: Boolean)
     external fun tick(): Boolean
     external fun wait(): Long
+    external fun heard(ok: Boolean, text: String)
+    external fun busFile(text: String)
     external fun leave()
 }

@@ -148,6 +148,7 @@ fn inbox_dir(work: bool) -> PathBuf {
     if work { d.join("work") } else { d }
 }
 
+#[cfg(linux_desk)]
 /// A bus script (~/Scripts/NAME) run in the given space: RMQ_SPACE set explicitly, never inherited
 fn bus_script(name: &str, work: bool) -> Command {
     let mut c = Command::new(home().join("Scripts").join(name));
@@ -452,11 +453,15 @@ enum Hit {
     FormField(usize),
     FormPaste(usize),
     FormFile,
+    /// Android: a bus file picked from the phone's files
+    #[cfg_attr(not(droid), allow(dead_code))]
+    FormOpen,
     FormOnly,
     FormSave,
     FormClose,
     /// a phone: its own keyboard, the clipboard onto the line
-    SystemKeys,
+    /// the menu: the phone's own keyboard for typing, or the panel's
+    AndroidInput(bool),
     PasteLine,
     /// back to the newest message (from scrolled up)
     ToNewest,
@@ -469,7 +474,7 @@ enum Hit {
     Close,
 }
 
-const ZOOMS: [f64; 6] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+const ZOOMS: [f64; 12] = [0.75, 0.8, 0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.25, 1.5, 1.75, 2.0];
 
 // LCARS: the LCARS palette and type this theme follows
 const LCARS_FONT: &str = "Antonio";
@@ -743,6 +748,22 @@ enum Snd {
 
 static SOUNDS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// Android: a tap on a line brings the phone's keyboard (off: the panel's)
+static ANDROID_INPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg_attr(not(droid), allow(dead_code))]
+fn load_flag(key: &str) -> bool {
+    let v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    v[key].as_bool().unwrap_or(false)
+}
+
+fn save_flag(key: &str, on: bool) {
+    let mut v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
+    v[key] = serde_json::json!(on);
+    let _ = fs::create_dir_all(settings_file().parent().unwrap_or(&home()));
+    let _ = fs::write(settings_file(), v.to_string());
+}
+
 static SFX_VOL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
 
 /// The volume a step down or up from now
@@ -895,8 +916,12 @@ const SHIFTED: [(char, char); 21] = [
     ('-', '_'), ('=', '+'), ('[', '{'), (']', '}'), ('\\', '|'), (';', ':'), ('\'', '"'), (',', '<'), ('.', '>'), ('/', '?'),
 ];
 const OSK_GAP: f64 = 6.0;
-/// The buttons' row under the line on a phone
-const BTN_ROW: f64 = 42.0;
+
+/// The widths of TALK, KEYS and SEND beside the line (0: not shown), narrower where the pane is
+fn line_buttons(pane: f64, talk: bool, keys: bool) -> [f64; 3] {
+    let narrow = |full: f64| if pane < 560.0 { (pane * 0.16).clamp(40.0, 80.0) } else { full };
+    [if talk { narrow(104.0) } else { 0.0 }, if keys { narrow(80.0) } else { 0.0 }, narrow(96.0)]
+}
 /// the one gutter (0.4375rem) between Hull action segments
 const GUT: f64 = 7.0;
 
@@ -1097,6 +1122,29 @@ enum Msg {
     /// the bus's health, read for the menu
     Health(String),
 }
+
+#[cfg(linux_desk)]
+fn file_bug(work: bool, target: &str, text: &str, files: &[PathBuf], from: &str) -> Result<String, String> {
+    match bus_script("bugs.sh", work).arg("file").arg(target).arg(text).args(files).arg("--from").arg(from).output() {
+        Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()),
+        Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(linux_desk)]
+fn list_bugs(work: bool, target: &str) -> Vec<serde_json::Value> {
+    let out = bus_script("bugs.sh", work).args(["list", "--to", target, "--status", "all", "--json"]).output();
+    out.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default()
+}
+
+#[cfg(linux_desk)]
+fn show_bug(work: bool, id: &str) -> String {
+    bus_script("bugs.sh", work).args(["show", id]).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default()
+}
+
+#[cfg(api_bus)]
+use winbus::{file_bug, list_bugs, show_bug};
 
 /// The most ALL PANELS holds
 const TRAFFIC_MAX: usize = 400;
@@ -1390,6 +1438,8 @@ struct App {
     update_ready: bool,
     /// the server and keys, being typed (busform.rs)
     form: Option<busform::Form>,
+    /// Android: the phone is listening since then
+    listening: Option<std::time::Instant>,
     /// the button held down (it glows white until let go, then fades)
     held: bool,
     /// the tap: a listener on every message's history copy, alive while the panel is shown
@@ -1464,6 +1514,7 @@ impl App {
         if !self.sttme.is_empty() {
             row4.push((if self.talk.is_some() { "LISTENING" } else if self.transcribing { "HEARING" } else { "TALK" }, Some(Hit::Talk), 2.5, talk_col));
         }
+        row4.push(("PASTE", Some(Hit::PasteLine), 2.0, ROSE));
         let space_w = 15.0 - row4.iter().map(|k| k.2).sum::<f64>() - 2.0;
         row4.push(("SPACE", Some(Hit::Key(" ".into())), space_w, LILAC));
         row4.push(("<", Some(Hit::KeyLeft), 1.0, AMBER));
@@ -1539,8 +1590,18 @@ impl App {
     /// TALK pressed: record the microphone (16 kHz mono) until it is let go, sttme's trace live above TALK, its cue
     // a phone listens with its own speech to text: what it hears comes back as typed text
     #[cfg(droid)]
-    fn start_talk(&mut self, _: (f64, f64, f64, f64)) {
-        android::voice();
+    fn start_talk(&mut self, r: (f64, f64, f64, f64)) {
+        self.light(Some(r));
+        if self.listening.take().is_some() {
+            // a second press: that is all of it
+            android::voice(false);
+            self.transcribing = true;
+        } else {
+            self.listening = Some(std::time::Instant::now());
+            self.status = "listening".into();
+            android::voice(true);
+        }
+        self.needs_redraw = true;
     }
 
     #[cfg(not(droid))]
@@ -1633,6 +1694,19 @@ impl App {
     }
 
     /// TALK let go: the recording ends and sttme transcribes it into the line (held under half a second: dropped)
+    #[cfg(droid)]
+    fn stop_talk(&mut self) {
+        self.light(None);
+        // let go after holding: done; after a tap it goes on until the speech ends
+        if self.listening.is_some_and(|at| at.elapsed() >= Duration::from_millis(600)) {
+            self.listening = None;
+            self.transcribing = true;
+            self.status = "hearing it…".into();
+            android::voice(false);
+        }
+    }
+
+    #[cfg(not(droid))]
     fn stop_talk(&mut self) {
         let Some(mut t) = self.talk.take() else { return };
         self.light(None);
@@ -1885,11 +1959,18 @@ impl App {
             android::keyboard(false);
         }
         match hit {
-            Some(h @ (Hit::BusForm | Hit::FormField(_) | Hit::FormPaste(_) | Hit::FormFile | Hit::FormOnly | Hit::FormSave | Hit::FormClose)) => self.form_click(&h),
-            Some(Hit::SystemKeys) => {
-                self.osk = false;
+            Some(h @ (Hit::BusForm | Hit::FormField(_) | Hit::FormPaste(_) | Hit::FormFile | Hit::FormOpen | Hit::FormOnly | Hit::FormSave | Hit::FormClose)) => self.form_click(&h),
+            Some(Hit::AndroidInput(on)) => {
+                self.menu_open = menu_was;
+                ANDROID_INPUT.store(on, Ordering::Relaxed);
+                save_flag("android_input", on);
+                if on {
+                    self.osk = false;
+                }
                 #[cfg(droid)]
-                android::keyboard(true);
+                if !on {
+                    android::keyboard(false);
+                }
             }
             Some(Hit::PasteLine) => self.osk_edit(|app| app.paste()),
             Some(Hit::Target(i)) => self.select(i),
@@ -2051,11 +2132,6 @@ impl App {
             Some(Hit::Input) => {
                 let (dx, dy) = (x / self.zoom, y / self.zoom);
                 self.caret_at(self.fill_lx(dx), dy);
-                // a phone: a tap on the line brings its keyboard (unless the panel's own is up)
-                #[cfg(droid)]
-                if !self.osk {
-                    android::keyboard(true);
-                }
             }
             None => {}
             Some(Hit::Menu) => {
@@ -2144,8 +2220,7 @@ impl App {
         let tx = self.tx.clone();
         let work = is_work();
         std::thread::spawn(move || {
-            let out = bus_script("bugs.sh", work).args(["list", "--to", &target, "--status", "all", "--json"]).output();
-            let v = out.ok().and_then(|o| serde_json::from_slice::<Vec<serde_json::Value>>(&o.stdout).ok()).unwrap_or_default();
+            let v = list_bugs(work, &target);
             let _ = tx.send(Msg::Bugs(target, v));
         });
     }
@@ -2227,13 +2302,7 @@ impl App {
         let tx = self.tx.clone();
         let work = is_work();
         std::thread::spawn(move || {
-            let out = bus_script("bugs.sh", work).arg("file").arg(&target).arg(&text).args(&files).arg("--from").arg(&from).output();
-            let r = match out {
-                Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()),
-                Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
-                Err(e) => Err(e.to_string()),
-            };
-            let _ = tx.send(Msg::Filed(r));
+            let _ = tx.send(Msg::Filed(file_bug(work, &target, &text, &files, &from)));
         });
     }
 
@@ -2308,7 +2377,7 @@ impl App {
         let tx = self.tx.clone();
         let work = is_work();
         std::thread::spawn(move || {
-            let text = bus_script("bugs.sh", work).args(["show", &id]).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+            let text = show_bug(work, &id);
             let pic = text.lines().filter_map(|l| l.strip_prefix("file: ")).map(PathBuf::from).find(|p| is_image(p));
             let _ = tx.send(Msg::BugText(id, text, pic));
         });
@@ -2711,7 +2780,8 @@ impl App {
         let chrome = self.chrome_now();
         // (ALL PANELS sends to nobody in particular: the rail shuts to the Hull's C, and opens again with the inbox)
         let narrow = w < NARROW;
-        let rail = if narrow { self.rail_w.min(112.0) } else { self.rail_w };
+        // (a folded phone is narrower still)
+        let rail = if w < 440.0 { self.rail_w.min(96.0) } else if narrow { self.rail_w.min(112.0) } else { self.rail_w };
         let (sw, nh, sh, ro, ri) = (if self.live { RAIL_SHUT } else { rail.min(w * 0.5).max(96.0) }, 46.0, 34.0, 52.0, 30.0);
         self.fill_x.set(sw);
         // the navigation on the right: the geometry mirrored (the text in it upright); the Fill unmirrored below
@@ -2797,14 +2867,17 @@ impl App {
         // the run after them takes the active one's colour
         // the panel's own inbox is named on its button (it was TO ME, the address sat at the end of the arm), and the
         // traffic is ALL PANELS (was LIVE; the user, 2026-12-07)
-        let mine = self.mine_label();
-        let views: Vec<(&str, bool, (f64, f64, f64))> = vec![(mine.as_str(), false, LILAC), ("ALL PANELS", true, GREEN)];
+        // (a phone held upright has room for neither the device's name nor wide buttons)
+        let tight = w < 520.0;
+        let mine = if tight { "TO ME".to_string() } else { self.mine_label() };
+        let mut views: Vec<(&str, bool, (f64, f64, f64))> = vec![(mine.as_str(), false, LILAC), ("ALL PANELS", true, GREEN)];
+        if tight {
+            x = sw + 16.0;
+        }
+        let (action_pad, view_pad) = if tight { (18.0, 10.0) } else { (40.0, 28.0) };
         // the actions, at the east end of the north arm, before its cap
         let mut actions: Vec<(&str, Hit)> = vec![("QA", Hit::Qa), (if self.full { "EXIT FULL" } else { "FULL" }, Hit::Full)];
-        // (bugs are filed by the bus's scripts: no QA on Windows or a phone; a phone is full screen as it is)
-        if cfg!(api_bus) {
-            actions.remove(0);
-        }
+        // (a phone is full screen as it is)
         if cfg!(droid) {
             actions.retain(|(_, h)| !matches!(h, Hit::Full));
         }
@@ -2819,23 +2892,29 @@ impl App {
         let mut ax = n_end;
         let mut placed = vec![];
         for (label, hit) in actions.iter().rev() {
-            let bw = text_w(cr, label) + 40.0;
+            let bw = text_w(cr, label) + action_pad;
             ax -= bw;
             placed.push((ax, bw, *label, hit.clone()));
             ax -= GUT;
         }
         // the views share what the actions leave: the largest size that fits them (the spaces are on the south arm)
         let room = ax - x - GUT * 2.0;
-        let (size, pad) = [(17.0, 26.0), (15.0, 18.0), (13.0, 8.0), (12.0, 4.0), (11.0, 0.0)]
+        // a long name must not push ALL PANELS off the bar
+        font(cr, face, 11.0, false);
+        if views.iter().map(|(l, _, _)| text_w(cr, l) + view_pad + GUT).sum::<f64>() > room {
+            views[0].0 = "TO ME";
+        }
+        let (size, pad) = [(17.0, 26.0), (15.0, 18.0), (13.0, 8.0), (12.0, 4.0), (11.0, 0.0), (10.0, 0.0)]
             .into_iter()
             .find(|&(sz, pd)| {
                 font(cr, face, sz, false);
-                views.iter().map(|(l, _, _)| text_w(cr, l) + pd + 28.0 + GUT).sum::<f64>() <= room
+                views.iter().map(|(l, _, _)| text_w(cr, l) + pd + view_pad + GUT).sum::<f64>() + if tight { 20.0 } else { 0.0 } <= room
             })
             .unwrap_or((11.0, 0.0));
         font(cr, face, size, false);
         for (label, live, color) in &views {
-            let bw = text_w(cr, label) + pad + 28.0;
+            // (a tight bar: the shown one is wider by its lines)
+            let bw = text_w(cr, label) + pad + view_pad + if tight && self.live == *live { 20.0 } else { 0.0 };
             if x + bw + GUT > ax {
                 break;
             }
@@ -2947,7 +3026,7 @@ impl App {
                 let t = &targets[i];
                 // joined to the Hull only while it is who you send to (in LIVE nothing is: every button has its gutter)
                 let selected = i == order[0] && !self.live;
-                let color = if selected { chrome } else if self.offline(t) { RED } else { TARGET_COLORS[i % TARGET_COLORS.len()] };
+                let color = if selected { chrome } else if self.offline(t) { IDLE_C } else { TARGET_COLORS[i % TARGET_COLORS.len()] };
                 if !selected {
                     set(cr, BLACK);
                     cr.rectangle(0.0, y - GUT, sw, GUT);
@@ -3123,12 +3202,11 @@ impl App {
             (fx, fy, fw, fh)
         };
         let (mx, mw) = (fx + 28.0, fw - 56.0);
-        let rowed = cfg!(droid) || mw < 460.0;
-        let btn_row = if rowed { BTN_ROW + GUT } else { 0.0 };
-        let keys_extra = if self.has_touch() || self.osk { 80.0 + GUT } else { 0.0 } + if self.sttme.is_empty() { 0.0 } else { 104.0 + GUT };
-        let (_, input_h) = self.input_layout(cr, if rowed { mw - 44.0 } else { mw - 96.0 - GUT - 44.0 - keys_extra });
+        let [talk_bw, keys_bw, send_bw] = line_buttons(mw, !self.sttme.is_empty(), self.has_touch() || self.osk);
+        let line_w = [talk_bw, keys_bw, send_bw].iter().filter(|w| **w > 0.0).fold(mw, |left, w| left - w - GUT);
+        let (_, input_h) = self.input_layout(cr, line_w - 44.0);
         let osk_h = self.osk_h();
-        let input_y = fy + fh - input_h - 16.0 - osk_h - btn_row;
+        let input_y = fy + fh - input_h - 16.0 - osk_h;
         let attach_h = if self.attach.is_some() { 64.0 } else { 0.0 };
         // the heading, as the menu's: who this conversation is with (or the traffic), in amber over a rule
         let who = if self.live {
@@ -3326,17 +3404,15 @@ impl App {
         prof("cards");
         // the box to type in: a Fill control (rounded), growing with what is typed (up to 8 lines), KEYS and SEND beside
         // it; the on-screen keyboard under it when shown
-        let mut send_w = 96.0;
-        let mut keys_w = if self.has_touch() || self.osk { 80.0 } else { 0.0 };
-        let mut talk_w = if self.sttme.is_empty() { 0.0 } else { 104.0 };
-        let iw = if rowed { mw } else { mw - send_w - GUT - if keys_w > 0.0 { keys_w + GUT } else { 0.0 } - if talk_w > 0.0 { talk_w + GUT } else { 0.0 } };
+        let (send_w, keys_w, talk_w) = (send_bw, keys_bw, talk_bw);
+        let iw = line_w;
         let (ilines, ih) = self.input_layout(cr, iw - 44.0);
-        let iy = fy + fh - 16.0 - ih - osk_h - btn_row;
+        let iy = fy + fh - 16.0 - ih - osk_h;
         if self.osk {
             self.paint_osk(cr, mx, fy + fh - 10.0 - osk_h, mw);
         }
         // rounded where it is free (west), square where it meets SEND
-        rounded_corners(cr, mx, iy, iw, ih, if rowed { [20.0; 4] } else { [20.0, 0.0, 0.0, 20.0] });
+        rounded_corners(cr, mx, iy, iw, ih, [20.0, 0.0, 0.0, 20.0]);
         set(cr, SURFACE2);
         let _ = cr.fill_preserve();
         set(cr, if self.focused { chrome } else { DIM });
@@ -3380,71 +3456,55 @@ impl App {
             self.input_rows.borrow_mut().clear();
             font(cr, face, 16.0, false);
             set(cr, DIM);
-            let hint = if self.focused { "TYPE  ·  ENTER SENDS  ·  SHIFT+ENTER NEW LINE  ·  CTRL+V PASTES" } else { "SUPER+Z OR CLICK TO ANSWER" };
+            // (a phone has none of the desktop's keys)
+            let hint = if cfg!(droid) { "MESSAGE" } else if self.focused { "TYPE  ·  ENTER SENDS  ·  SHIFT+ENTER NEW LINE  ·  CTRL+V PASTES" } else { "SUPER+Z OR CLICK TO ANSWER" };
             cr.move_to(mx + 22.0, iy + 26.0);
             let _ = show_m(cr, &ellipsize(cr, hint, iw - 44.0));
         }
-        // the buttons: beside the line, or in their row under it sharing its width
-        let (mut sx, by, bh) = if rowed { (mx, iy + ih + GUT, BTN_ROW) } else { (mx + iw + GUT, iy, ih) };
-        let phone: &[(&str, Hit, (f64, f64, f64))] = if cfg!(droid) { &[("ANDROID", Hit::SystemKeys, BLUE), ("PASTE", Hit::PasteLine, ROSE)] } else { &[] };
-        if rowed {
-            let n = 1.0 + phone.len() as f64 + [keys_w, talk_w].iter().filter(|w| **w > 0.0).count() as f64;
-            let each = (mw - (n - 1.0) * GUT) / n;
-            send_w = each;
-            keys_w = if keys_w > 0.0 { each } else { 0.0 };
-            talk_w = if talk_w > 0.0 { each } else { 0.0 };
-            for (label, hit, color) in phone {
-                cr.rectangle(sx, by, each, bh);
-                set(cr, *color);
-                let _ = cr.fill();
-                self.flash(cr, sx, by, each, bh);
-                self.hit(sx, by, each, bh, hit.clone());
-                font(cr, face, 16.0, false);
-                set(cr, BLACK);
-                cr.move_to(sx + (each - text_w(cr, label)) / 2.0, by + bh / 2.0 + 6.0);
-                let _ = show_m(cr, label);
-                sx += each + GUT;
-            }
-        }
+        let mut sx = mx + iw + GUT;
+        // (small buttons take smaller names)
+        let size = if send_w < 46.0 { 12.0 } else if send_w < 70.0 { 14.0 } else { 18.0 };
         if talk_w > 0.0 {
             // TALK: held, it listens (lit white); let go, sttme writes what was said into the line
-            cr.rectangle(sx, by, talk_w, bh);
+            cr.rectangle(sx, iy, talk_w, ih);
             set(cr, if self.transcribing { AMBER } else { GREEN });
             let _ = cr.fill();
-            self.flash(cr, sx, by, talk_w, bh);
-            self.hit(sx, by, talk_w, bh, Hit::Talk);
-            let tl = if self.talk.is_some() { "LISTENING" } else if self.transcribing { "HEARING" } else { "TALK" };
-            font(cr, face, 18.0, false);
+            self.flash(cr, sx, iy, talk_w, ih);
+            self.hit(sx, iy, talk_w, ih, Hit::Talk);
+            let tl = if self.talk.is_some() || self.listening.is_some() { "LISTENING" } else if self.transcribing { "HEARING" } else { "TALK" };
+            font(cr, face, size, false);
             set(cr, BLACK);
-            cr.move_to(sx + (talk_w - text_w(cr, tl)) / 2.0, by + bh / 2.0 + 7.0);
+            // (a small button has no room for the long words: lit white, with dots, while it listens)
+            let tl = if text_w(cr, tl) + 6.0 > talk_w { "• • •" } else { tl };
+            cr.move_to(sx + (talk_w - text_w(cr, tl)) / 2.0, iy + ih / 2.0 + 7.0);
             let _ = show_m(cr, tl);
             // sttme's trace, over the messages just above TALK
             let cx = (sx + talk_w / 2.0).clamp(mx + 170.0, (mx + mw - 170.0).max(mx + 170.0));
-            self.paint_trace(cr, cx, by.min(iy));
+            self.paint_trace(cr, cx, iy);
             sx += talk_w + GUT;
         }
         if keys_w > 0.0 {
             // KEYS: the on-screen keyboard (lit while it shows)
-            cr.rectangle(sx, by, keys_w, bh);
+            cr.rectangle(sx, iy, keys_w, ih);
             set(cr, if self.osk { AMBER } else { LILAC });
             let _ = cr.fill();
-            self.flash(cr, sx, by, keys_w, bh);
-            self.hit(sx, by, keys_w, bh, Hit::Keys);
-            font(cr, face, 18.0, false);
+            self.flash(cr, sx, iy, keys_w, ih);
+            self.hit(sx, iy, keys_w, ih, Hit::Keys);
+            font(cr, face, size, false);
             set(cr, BLACK);
-            cr.move_to(sx + (keys_w - text_w(cr, "KEYS")) / 2.0, by + bh / 2.0 + 7.0);
+            cr.move_to(sx + (keys_w - text_w(cr, "KEYS")) / 2.0, iy + ih / 2.0 + 7.0);
             let _ = show_m(cr, "KEYS");
             sx += keys_w + GUT;
         }
         // SEND: square where it faces the box, rounded at its free east end
-        rounded_corners(cr, sx, by, send_w, bh, [0.0, 20.0, 20.0, 0.0]);
+        rounded_corners(cr, sx, iy, send_w, ih, [0.0, 20.0, 20.0, 0.0]);
         set(cr, if typed || self.attach.is_some() { ORANGE } else { (0.45, 0.32, 0.24) });
         let _ = cr.fill();
-        self.flash_r(cr, sx, by, send_w, bh, [0.0, 20.0, 20.0, 0.0]);
-        self.hit(sx, by, send_w, bh, Hit::Send);
-        font(cr, face, 18.0, false);
+        self.flash_r(cr, sx, iy, send_w, ih, [0.0, 20.0, 20.0, 0.0]);
+        self.hit(sx, iy, send_w, ih, Hit::Send);
+        font(cr, face, size, false);
         set(cr, BLACK);
-        cr.move_to(sx + (send_w - text_w(cr, "SEND")) / 2.0, by + bh / 2.0 + 7.0);
+        cr.move_to(sx + (send_w - text_w(cr, "SEND")) / 2.0, iy + ih / 2.0 + 7.0);
         let _ = show_m(cr, "SEND");
         prof("input");
         let _ = cr.restore();
@@ -3522,11 +3582,15 @@ impl App {
             ("SCALE", ZOOMS.iter().map(|z| (format!("{}%", (z * 100.0).round()), Hit::SetZoom(*z), (self.zoom - z).abs() < 0.01)).collect()),
             ("WINDOW", vec![(if self.pinned { "UNPIN: BACK TO AN OVERLAY".into() } else { "PIN AS A WINDOW".into() }, Hit::Pin, false), (if self.full { "EXIT FULL SCREEN".into() } else { "FULL SCREEN (F11)".into() }, Hit::Full, self.full)]),
             ("NAV", vec![("ON THE LEFT".into(), Hit::Mirror(false), !mirrored()), ("ON THE RIGHT".into(), Hit::Mirror(true), mirrored())]),
+            ("ANDROID INPUT", {
+                let on = ANDROID_INPUT.load(Ordering::Relaxed);
+                vec![("ON".into(), Hit::AndroidInput(true), on), ("OFF".into(), Hit::AndroidInput(false), !on)]
+            }),
             ("BUS", vec![("SERVER AND KEYS".into(), Hit::BusForm, false)]),
             ("PANEL", vec![("CLOSE".into(), Hit::Close, false), ("RESTART PANEL".into(), Hit::Update, false)]),
-            ("NAME", vec![(if self.user_name.is_empty() { "NOT SET: TYPE /NAME <NAME> AND ENTER".into() } else { format!("{}  ·  /NAME <NAME> CHANGES IT", self.user_name.to_uppercase()) }, Hit::Input, false)]),
+            ("NAME", vec![(if self.user_name.is_empty() { if mw < 420.0 { "TYPE /NAME <NAME>".into() } else { "NOT SET: TYPE /NAME <NAME> AND ENTER".into() } } else if mw < 420.0 { self.user_name.to_uppercase() } else { format!("{}  ·  /NAME <NAME> CHANGES IT", self.user_name.to_uppercase()) }, Hit::Input, false)]),
         ];
-        let rows: Vec<_> = rows.into_iter().filter(|(l, _)| (*l != "BUS" || cfg!(api_bus)) && (*l != "WINDOW" || !cfg!(droid))).collect();
+        let rows: Vec<_> = rows.into_iter().filter(|(l, _)| (*l != "BUS" || cfg!(api_bus)) && (*l != "WINDOW" || !cfg!(droid)) && (*l != "ANDROID INPUT" || cfg!(droid))).collect();
         // the content under the heading scrolls (the wheel), clipped to the pane
         let _ = cr.save();
         cr.rectangle(fx, fy + 70.0, fw, fh - 70.0);
@@ -3548,12 +3612,18 @@ impl App {
             set(cr, DIM);
             cr.move_to(mx, y + 25.0);
             let _ = show_m(cr, label);
-            let mut x = mx + 130.0;
+            // a narrow pane: the choices under their name, from the pane's edge
+            let narrow = mw < 420.0;
+            let left = if narrow { mx } else { mx + 130.0 };
+            if narrow {
+                y += 34.0;
+            }
+            let mut x = left;
             for (k, (text, hit, on)) in items.into_iter().enumerate() {
                 font(cr, face, 17.0, false);
                 let bw = text_w(cr, &text) + 40.0;
-                if x + bw > mx + mw {
-                    x = mx + 130.0;
+                if x + bw > mx + mw && x > left {
+                    x = left;
                     y += 36.0 + GUT;
                 }
                 // a Fill control: rounded; the current choice in amber, the rest in their surface colours
@@ -3570,7 +3640,7 @@ impl App {
             if label == "SCALE" {
                 font(cr, body(), 12.0, false);
                 set(cr, DIM);
-                cr.move_to(mx + 130.0, y + 54.0);
+                cr.move_to(left, y + 54.0);
                 let keys = if cfg!(droid) { "" } else { "  ·  Ctrl + / Ctrl - / Ctrl 0, or Ctrl + wheel" };
                 let _ = show_m(cr, &format!("now {scale_now}{keys}"));
                 y += 20.0;
@@ -3587,7 +3657,9 @@ impl App {
         let _ = show_m(cr, "FONT");
         font(cr, body(), 12.0, false);
         cr.move_to(mx + 130.0, y + 25.0);
-        let _ = show_m(cr, "the messages, the line, the viewer and QA (the LCARS labels stay)");
+        if mw >= 420.0 {
+            let _ = show_m(cr, "the messages, the line, the viewer and QA (the LCARS labels stay)");
+        }
         y += 40.0;
         let now = body();
         let sample = "The quick brown fox jumps · 0123 → ✓";
@@ -3599,7 +3671,7 @@ impl App {
             self.hit(x, y, w, h, hit);
         };
         // closed: the face in use, shown in itself, and CHANGE
-        let (lx, lw) = (mx + 130.0, mw - 130.0);
+        let (lx, lw) = if mw < 420.0 { (mx, mw) } else { (mx + 130.0, mw - 130.0) };
         font(cr, now, 16.0, false);
         let shown = if now == BODY_FONT { format!("{BODY_FONT} (the default)") } else { now.to_string() };
         set(cr, TEXT);
@@ -3608,7 +3680,9 @@ impl App {
         let nw = text_w(cr, &shown).min(lw - 160.0);
         set(cr, DIM);
         cr.move_to(lx + nw + 24.0, y + 23.0);
-        md::show_fb(cr, &ellipsize(cr, sample, (lw - 160.0 - nw - 24.0).max(0.0)));
+        if lw - 160.0 - nw - 24.0 > 40.0 {
+            md::show_fb(cr, &ellipsize(cr, sample, lw - 160.0 - nw - 24.0));
+        }
         font(cr, face, 17.0, false);
         let cl = if self.font_open { "DONE" } else { "CHANGE" };
         let cw = text_w(cr, cl) + 40.0;
@@ -4078,8 +4152,12 @@ impl App {
         if !self.sttme.is_empty() {
             qbuttons.insert(1, (if self.talk.is_some() { "LISTENING" } else if self.transcribing { "HEARING" } else { "TALK" }, Hit::Talk, if self.transcribing { AMBER } else { GREEN }));
         }
+        // a narrow pane: smaller buttons, and no title beside them (the section's own heading says it)
+        let slim = mw < 420.0;
+        let pad = if slim { 12.0 } else { 32.0 };
+        font(cr, face, if slim { 14.0 } else { 16.0 }, false);
         for (label, hit, color) in qbuttons {
-            let bw = text_w(cr, label) + 32.0;
+            let bw = text_w(cr, label) + pad;
             x -= bw;
             rounded(cr, x, fy + 14.0, bw, 32.0, 16.0);
             set(cr, color);
@@ -4087,15 +4165,17 @@ impl App {
             self.flash_r(cr, x, fy + 14.0, bw, 32.0, [16.0; 4]);
             self.hit(x, fy + 14.0, bw, 32.0, hit);
             set(cr, BLACK);
-            cr.move_to(x + 16.0, fy + 36.0);
+            cr.move_to(x + pad / 2.0, fy + 36.0);
             let _ = show_m(cr, label);
             x -= GUT;
         }
         font(cr, face, if lcars { 24.0 } else { 16.0 }, !lcars);
         set(cr, ORANGE);
-        let title = format!("FILE A BUG  ·  TO {}", if lcars { to.to_uppercase() } else { to.clone() });
-        cr.move_to(mx, fy + 38.0);
-        let _ = show_m(cr, &ellipsize(cr, &title, x - mx - 16.0));
+        if !slim {
+            let title = format!("FILE A BUG  ·  TO {}", if lcars { to.to_uppercase() } else { to.clone() });
+            cr.move_to(mx, fy + 38.0);
+            let _ = show_m(cr, &ellipsize(cr, &title, x - mx - 16.0));
+        }
         cr.rectangle(mx, fy + 56.0, mw, 2.0);
         let _ = cr.fill();
         // who it goes to: every agent on the bus, the chosen one in amber
@@ -4180,7 +4260,8 @@ impl App {
         let row_y = ay + 24.0;
         for (i, f) in q.files.iter().enumerate() {
             let (tw, th2) = (132.0, 84.0);
-            if x + tw > mx + mw - 170.0 {
+            // (room kept for the SCREENSHOT button where there is one)
+            if x + tw > mx + mw - if cfg!(api_bus) { 0.0 } else { 170.0 } {
                 break;
             }
             rounded(cr, x, row_y, tw, th2, 8.0);
@@ -4208,17 +4289,19 @@ impl App {
             let _ = show_m(cr, "X");
             x += tw + GUT;
         }
-        let sb = "+ SCREENSHOT";
-        font(cr, face, 15.0, false);
-        let sw = text_w(cr, sb) + 32.0;
-        rounded(cr, mx + mw - sw, row_y + 26.0, sw, 32.0, 16.0);
-        set(cr, if q.busy { DIM } else { BLUE });
-        let _ = cr.fill();
-        self.flash_r(cr, mx + mw - sw, row_y + 26.0, sw, 32.0, [16.0; 4]);
-        self.hit(mx + mw - sw, row_y + 26.0, sw, 32.0, Hit::QaScreen);
-        set(cr, BLACK);
-        cr.move_to(mx + mw - sw + 16.0, row_y + 48.0);
-        let _ = show_m(cr, sb);
+        if !cfg!(api_bus) {
+            let sb = "+ SCREENSHOT";
+            font(cr, face, 15.0, false);
+            let sw = text_w(cr, sb) + 32.0;
+            rounded(cr, mx + mw - sw, row_y + 26.0, sw, 32.0, 16.0);
+            set(cr, if q.busy { DIM } else { BLUE });
+            let _ = cr.fill();
+            self.flash_r(cr, mx + mw - sw, row_y + 26.0, sw, 32.0, [16.0; 4]);
+            self.hit(mx + mw - sw, row_y + 26.0, sw, 32.0, Hit::QaScreen);
+            set(cr, BLACK);
+            cr.move_to(mx + mw - sw + 16.0, row_y + 48.0);
+            let _ = show_m(cr, sb);
+        }
         // the reports filed so far
         let ly = row_y + 84.0 + 26.0;
         font(cr, face, 15.0, false);
@@ -4257,7 +4340,7 @@ impl App {
                     self.hit(mx, y, mw, 28.0, Hit::QaBug(id.clone()));
                     font(cr, face, 14.0, false);
                     let sl = st.to_uppercase();
-                    let pw = 96.0;
+                    let pw = if slim { 76.0 } else { 96.0 };
                     rounded(cr, mx, y + 3.0, pw, 22.0, 11.0);
                     set(cr, color);
                     let _ = cr.fill();
@@ -4267,11 +4350,14 @@ impl App {
                     font(cr, body(), 14.0, false);
                     set(cr, TEXT);
                     cr.move_to(mx + pw + 14.0, y + 19.0);
-                    let _ = show_m(cr, &ellipsize(cr, &first, mw - pw - 200.0));
-                    font(cr, body(), 11.0, false);
-                    set(cr, DIM);
-                    cr.move_to(mx + mw - text_w(cr, &id), y + 19.0);
-                    let _ = show_m(cr, &id);
+                    let _ = show_m(cr, &ellipsize(cr, &first, mw - pw - if slim { 14.0 } else { 200.0 }));
+                    // (a narrow pane: what is wrong matters more than the report's number)
+                    if !slim {
+                        font(cr, body(), 11.0, false);
+                        set(cr, DIM);
+                        cr.move_to(mx + mw - text_w(cr, &id), y + 19.0);
+                        let _ = show_m(cr, &id);
+                    }
                     y += 30.0;
                 }
             }
@@ -4352,7 +4438,8 @@ impl App {
             ("THEME: DARK".into(), Hit::SetTheme(Theme::Dark), self.theme == Theme::Dark),
         ]
         .into_iter()
-        .chain(ZOOMS.iter().map(|z| (format!("SCALE {}%", (z * 100.0).round()), Hit::SetZoom(*z), (self.zoom - z).abs() < 0.01)))
+        // (this theme's drop-down has room for the coarse steps)
+        .chain(ZOOMS.iter().filter(|z| (**z * 4.0).fract() == 0.0).map(|z| (format!("SCALE {}%", (z * 100.0).round()), Hit::SetZoom(*z), (self.zoom - z).abs() < 0.01)))
         .chain(std::iter::once((if self.pinned { "UNPIN: AN OVERLAY".to_string() } else { "PIN AS A WINDOW".to_string() }, Hit::Pin, self.pinned)))
         .chain(std::iter::once((if self.full { "EXIT FULL SCREEN".to_string() } else { "FULL SCREEN (F11)".to_string() }, Hit::Full, self.full)))
         .chain([("VOLUME  -".to_string(), Hit::SfxVol(sfx_step(false)), false), (format!("VOLUME  + ({}%)", SFX_VOL.load(Ordering::Relaxed)), Hit::SfxVol(sfx_step(true)), false)])
@@ -4394,7 +4481,7 @@ impl App {
     }
 
     /// The targets: everyone, then the agents, then the other panels at the bottom (never this one). Among each, those
-    /// on the bus now first, then whoever there is history with who is gone: kept, in red, so the conversation can
+    /// on the bus now first, then whoever there is history with who is gone: kept, in gray, so the conversation can
     /// still be read (not before the bus was first read: everyone would look gone).
     fn targets(&self) -> Vec<String> {
         let online = |panel: bool| self.snap.agents.iter().map(|a| &a.name).filter(move |n| **n != self.me && if panel { is_panel(n) } else { n.starts_with("agent.") });
@@ -4422,7 +4509,7 @@ impl App {
 
     /// The colour a target lends the hull when selected
     fn target_color(&self, i: usize) -> (f64, f64, f64) {
-        if self.targets().get(i).is_some_and(|t| self.offline(t)) { RED } else { TARGET_COLORS[i % TARGET_COLORS.len()] }
+        if self.targets().get(i).is_some_and(|t| self.offline(t)) { IDLE_C } else { TARGET_COLORS[i % TARGET_COLORS.len()] }
     }
 
     /// The list of targets changes under `change` (agents come and go): the one selected stays selected
@@ -4896,11 +4983,11 @@ impl App {
             }
             font(cr, "Sans", 14.0, i == self.selected);
             let gone = self.offline(t);
-            if gone { cr.set_source_rgb(RED.0, RED.1, RED.2) } else { cr.set_source_rgb(0.92, 0.94, 0.98) }
+            if gone { cr.set_source_rgb(IDLE_C.0, IDLE_C.1, IDLE_C.2) } else { cr.set_source_rgb(0.92, 0.94, 0.98) }
             cr.move_to(pad, y + 16.0);
             let _ = show_m(cr, &ellipsize(cr, &title, split - pad - 12.0));
             font(cr, "Sans", 11.0, false);
-            if gone { cr.set_source_rgb(RED.0, RED.1, RED.2) } else { cr.set_source_rgb(0.55, 0.59, 0.67) }
+            if gone { cr.set_source_rgb(IDLE_C.0, IDLE_C.1, IDLE_C.2) } else { cr.set_source_rgb(0.55, 0.59, 0.67) }
             cr.move_to(pad, y + 31.0);
             let _ = show_m(cr, &ellipsize(cr, &sub, split - pad - 12.0));
         }
@@ -5409,6 +5496,28 @@ enum Ptr {
 
 impl App {
     /// A finger down at pos (surface coordinates)
+    /// The touch taken away (a system gesture, the app left, a finger lost): whatever it was doing ends, nothing is
+    /// clicked. Only dropping the finger left the rail's drag on.
+    fn touch_cancel(&mut self) {
+        let Some((_, _, _, what)) = self.finger.take() else { return };
+        match what {
+            Finger::Rail => {
+                self.dragging_rail = false;
+                save_rail(self.rail_w);
+            }
+            Finger::Talk => self.stop_talk(),
+            Finger::Mark => {
+                if let Some((_, _, drag)) = self.qa.as_mut().and_then(|q| q.marking.as_mut()) {
+                    *drag = None;
+                }
+            }
+            _ => {}
+        }
+        self.repeat = None;
+        self.light(None);
+        self.needs_redraw = true;
+    }
+
     fn touch_down(&mut self, id: i32, pos: (f64, f64)) {
         if self.finger.is_some() {
             return;
@@ -5489,10 +5598,15 @@ impl App {
             Finger::Tap => {
                 // a tap: a click where the finger went down; on the line to type in it brings the keyboard up
                 let (dx, dy) = (start.0 / self.zoom, start.1 / self.zoom);
-                let on_input = self.hit_at(dx, dy).is_some_and(|h| matches!(h.4, Hit::Input | Hit::QaText));
+                let on_input = self.hit_at(dx, dy).is_some_and(|h| matches!(h.4, Hit::Input | Hit::QaText | Hit::FormField(_)));
                 self.click(start.0, start.1);
                 if on_input && !self.osk {
-                    self.osk = true;
+                    if cfg!(droid) && ANDROID_INPUT.load(Ordering::Relaxed) {
+                        #[cfg(droid)]
+                        android::keyboard(true);
+                    } else {
+                        self.osk = true;
+                    }
                 }
                 self.light(None);
             }
@@ -6215,6 +6329,7 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
         menu_max: std::cell::Cell::new(0.0),
         update_ready: false,
         form: None,
+        listening: None,
         rail_pos: std::cell::RefCell::new(std::collections::HashMap::new()),
         rail_from: std::cell::RefCell::new(std::collections::HashMap::new()),
         rail_t: std::cell::Cell::new(None),
@@ -6263,7 +6378,10 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
         if let Some(z) = std::env::args().position(|a| a == "--zoom").and_then(|j| std::env::args().nth(j + 1)).and_then(|v| v.parse::<f64>().ok()) {
             app.zoom = z.clamp(0.5, 3.0);
         }
-        // --form: the server and keys
+        // --qa: the bug report pane; --form: the server and keys
+        if std::env::args().any(|a| a == "--qa") {
+            app.open_qa();
+        }
         if std::env::args().any(|a| a == "--form") {
             app.open_form();
         }

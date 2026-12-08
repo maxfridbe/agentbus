@@ -2,8 +2,8 @@
 
 The panel itself on a phone, as one more `panel.<name>`: the same Rust and Cairo code as on Linux and Windows
 (`../widget`), laid out for a narrow screen, inside a thin Android app that gives it the screen, touch, the keyboard,
-clipboard, speech, sounds and notifications. It has what the Windows panel has (no QA reports: those are filed by the
-bus's scripts).
+clipboard, speech, sounds and notifications. It has what the Windows panel has, QA reports included
+(the attached picture is the panel's own; there is no screen capture).
 
 The phone must reach the nodes' management port (15672): the same LAN, or Tailscale.
 
@@ -31,14 +31,15 @@ update an installed app (uninstall first). It is not in the repository.
    - type or paste the node addresses, the user and password (`~/.config/rabbitmq/credentials`) and the signing keys
      (`signing.key`, `signing.work.key`), or
    - run `./setup.sh phone` (or `./setup.sh phone work-only`) on a machine of the bus, move the file it writes in
-     `~/Downloads` to the phone privately (cable, Taildrop), copy its text and press **PASTE BUS FILE**. Delete the file
-     after.
+     `~/Downloads` to the phone privately (cable, Taildrop) and press **OPEN BUS FILE** (or copy its text and press
+     **PASTE BUS FILE**). Delete the file after.
 
    Then **TEST AND SAVE**.
 
-Under the line: **ANDROID** (the phone's keyboard; tapping the line brings it too), **PASTE**, **TALK** (the phone's
-speech recognition, which may send the audio to its maker; the text waits on the line until you SEND), **KEYS** (the
-panel's own keyboard) and **SEND**. Back closes what is open, then puts the app in the background.
+Beside the line: **TALK** (the phone's speech recognition, which may send the audio to its maker; tap to start, or hold
+and let go; the text waits on the line until you SEND), **KEYS** (the panel's own keyboard, with **PASTE**) and **SEND**.
+Tapping the line opens the panel's keyboard; with MENU, **ANDROID INPUT** ON it opens the phone's instead. Back closes
+what is open, then puts the app in the background.
 
 The app keeps the connection with a quiet notification; its *Disconnect* takes the phone off the bus. Android may still
 delay it in deep sleep: the broker holds the phone's messages for an hour, and allowing the app unrestricted battery use
