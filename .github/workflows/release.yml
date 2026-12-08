@@ -153,13 +153,14 @@ jobs:
           mkdir -p "$RUNNER_TEMP/keys"
           printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/keys/release.keystore"
           printf '%s\n' "$KEYSTORE_PROPERTIES" > "$RUNNER_TEMP/keys/keystore.properties"
-      - name: Test and build
+      # the app is the panel itself: build.sh cross-compiles Cairo (an image) and ../widget, then packages them
+      - name: Build
         run: |
           export CONTAINER_ENGINE=docker KEYSTORE_DIR="$RUNNER_TEMP/keys"
           if [ "$GITHUB_REF_TYPE" = tag ]; then export VERSION_NAME="$GITHUB_REF_NAME"; fi
           # (the container writes the app's build folder as its own user)
           chmod -R a+rwX android/apps
-          BUILD_TASK="testReleaseUnitTest assembleRelease" android/build.sh agentbus
+          BUILD_TASK=assembleRelease android/build.sh agentbus
           mkdir -p dist
           cp android/output/agentbus/*-release.apk dist/agentbus-android.apk
       - name: The APK is signed

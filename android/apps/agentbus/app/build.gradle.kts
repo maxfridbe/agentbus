@@ -15,6 +15,8 @@ android {
         applicationId = "dev.agentbus.panel"
         minSdk = 26
         targetSdk = 34
+        // the panel's library (../../build.sh builds it): phones, and the emulator
+        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         // Injected by build.sh from git (commit count / git describe);
         // the defaults only apply to builds outside the build system.
         versionCode = (findProperty("appVersionCode") as String?)?.toInt() ?: 1
@@ -53,10 +55,4 @@ android {
     kotlinOptions {
         jvmTarget = "1.8"
     }
-}
-
-dependencies {
-    testImplementation("junit:junit:4.13.2")
-    // (Android's org.json is a stub off the device)
-    testImplementation("org.json:json:20231013")
 }

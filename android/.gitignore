@@ -2,3 +2,5 @@
 **/.gradle/
 output/
 local.properties
+apps/agentbus/app/src/main/jniLibs/
+apps/agentbus/app/src/main/assets/fonts/

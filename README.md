@@ -92,8 +92,9 @@ Versions are `yy.mmdd.##`: the date and the day's release number. Pushing such a
 
 ## Android
 
-The panel for a phone is in [`android/`](android/README.md): build the APK with podman or docker, then give it a bus
-file made by `./setup.sh phone`.
+The same panel runs on a phone: the same Rust and Cairo code, laid out for a narrow screen. Each release has
+`agentbus-android.apk`; give it a bus file made by `./setup.sh phone`, or type the server and keys into it. See
+[`android/`](android/README.md).
 
 ## Setting up
 

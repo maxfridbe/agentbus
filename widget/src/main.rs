@@ -19,18 +19,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use cairo::{Context as Cr, FontSlant, FontWeight, Format, ImageSurface};
-#[cfg(unix)]
+#[cfg(linux_desk)]
 mod wl;
-#[cfg(unix)]
+#[cfg(linux_desk)]
 use wl::{on_term, on_toggle, plat_main, wake, KeyEvent, Plat, Sender};
 #[cfg(windows)]
 mod win;
-#[cfg(windows)]
+#[cfg(api_bus)]
 mod winbus;
 #[cfg(windows)]
 mod winupdate;
 #[cfg(windows)]
 use win::{plat_main, wake, KeyEvent, Plat, Sender};
+#[cfg(windows)]
+use win as sys;
+#[cfg(droid)]
+pub(crate) mod android;
+#[cfg(droid)]
+use android as sys;
+#[cfg(droid)]
+use android::{plat_main, wake, KeyEvent, Plat, Sender};
+mod busform;
 use xkeysym::Keysym;
 
 const W: u32 = 1040;
@@ -42,6 +51,8 @@ const VERSION: &str = env!("PANEL_VERSION");
 const LABEL_PAD: f64 = 9.0;
 /// The west rail in ALL PANELS: no targets, only the Hull's C
 const RAIL_SHUT: f64 = 40.0;
+/// Narrower than this, the panel is laid out for a phone
+const NARROW: f64 = 640.0;
 
 /// The local calendar time of a Unix time
 fn local_tm(t: i64) -> libc::tm {
@@ -189,9 +200,18 @@ fn nodes() -> Vec<(String, String)> {
     v
 }
 
+/// A node as listed: a name or address (the management port, 15672), or name:port
+fn api_url(node: &str, path: &str) -> String {
+    if node.matches(':').count() == 1 {
+        format!("http://{node}/api{path}")
+    } else {
+        format!("http://{node}:15672/api{path}")
+    }
+}
+
 fn get_json(ip: &str, path: &str, auth: &str) -> anyhow::Result<serde_json::Value> {
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(3))).build().into();
-    let mut r = agent.get(&format!("http://{ip}:15672/api{path}")).header("Authorization", auth).call()?;
+    let mut r = agent.get(&api_url(ip, path)).header("Authorization", auth).call()?;
     Ok(serde_json::from_str(&r.body_mut().read_to_string()?)?)
 }
 
@@ -426,6 +446,18 @@ enum Hit {
     Unattach,
     /// restart into the newly installed build
     Update,
+    /// the server and keys: open it; one of its fields; paste into one; paste a whole bus file; work only; try and save;
+    /// close
+    BusForm,
+    FormField(usize),
+    FormPaste(usize),
+    FormFile,
+    FormOnly,
+    FormSave,
+    FormClose,
+    /// a phone: its own keyboard, the clipboard onto the line
+    SystemKeys,
+    PasteLine,
     /// back to the newest message (from scrolled up)
     ToNewest,
     Input,
@@ -750,11 +782,13 @@ fn save_sounds(on: bool) {
 
 /// A file handed to its default application (xdg-open; on Windows, the shell's association)
 fn open_external(p: &std::path::Path) {
-    #[cfg(unix)]
-    let mut c = Command::new("xdg-open");
-    #[cfg(windows)]
-    let mut c = Command::new("explorer.exe");
-    let _ = c.arg(p).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    #[cfg(droid)]
+    android::open(p);
+    #[cfg(not(droid))]
+    {
+        let program = if cfg!(windows) { "explorer.exe" } else { "xdg-open" };
+        let _ = Command::new(program).arg(p).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    }
 }
 
 fn play(s: Snd) {
@@ -813,7 +847,11 @@ fn beep(which: &'static [u8], name: &str) {
 }
 
 /// A WAV played at a volume (0.00-1.00), waited for: pw-play (Linux), the system's PlaySound (Windows)
-#[cfg(unix)]
+#[cfg(droid)]
+fn play_file(path: &std::path::Path, vol: &str) {
+    android::play_file(path, vol.parse().unwrap_or(1.0));
+}
+#[cfg(linux_desk)]
 fn play_file(path: &std::path::Path, vol: &str) {
     if let Ok(mut c) = Command::new("pw-play").arg("--volume").arg(vol).arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
         let _ = c.wait();
@@ -826,6 +864,10 @@ fn play_file(path: &std::path::Path, vol: &str) {
 
 /// sttme's binary (speech to text, ~/Dev/vibecoding/sttme): on the PATH or in ~/.local/bin; "" when not installed
 fn find_sttme() -> String {
+    // (a phone has its own speech to text: TALK asks it)
+    if cfg!(droid) {
+        return "android".into();
+    }
     let local = dirs_home().join(".local/bin/sttme");
     if local.is_file() {
         return local.display().to_string();
@@ -853,6 +895,8 @@ const SHIFTED: [(char, char); 21] = [
     ('-', '_'), ('=', '+'), ('[', '{'), (']', '}'), ('\\', '|'), (';', ':'), ('\'', '"'), (',', '<'), ('.', '>'), ('/', '?'),
 ];
 const OSK_GAP: f64 = 6.0;
+/// The buttons' row under the line on a phone
+const BTN_ROW: f64 = 42.0;
 /// the one gutter (0.4375rem) between Hull action segments
 const GUT: f64 = 7.0;
 
@@ -968,7 +1012,7 @@ fn settings_file() -> PathBuf {
 fn load_settings() -> (Theme, f64, bool) {
     let v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let theme = if v["theme"] == "dark" { Theme::Dark } else { Theme::Lcars };
-    let zoom = v["zoom"].as_f64().filter(|z| (0.5..=3.0).contains(z)).unwrap_or(1.0);
+    let zoom = v["zoom"].as_f64().filter(|z| (0.5..=3.0).contains(z)).unwrap_or(if cfg!(droid) { 0.85 } else { 1.0 });
     (theme, zoom, v["pinned"].as_bool().unwrap_or(false))
 }
 
@@ -1039,15 +1083,67 @@ enum Msg {
     Reply(Entry),
     /// a message went by on the bus (the live tap)
     Traffic(Entry),
+    /// the bus's kept messages for a space, oldest first
+    History(bool, Vec<Entry>),
     /// a new build of the panel was installed
     Updated,
-    /// the update is in place: start again into it
-    #[cfg(windows)]
+    /// start again (an update is in place, or the bus was set up)
+    #[cfg(api_bus)]
     Restart,
+    /// the server and keys were tried
+    Tried(Result<(), String>),
     #[cfg(windows)]
     Failed(String),
     /// the bus's health, read for the menu
     Health(String),
+}
+
+/// The most ALL PANELS holds
+const TRAFFIC_MAX: usize = 400;
+
+/// agents.history, oldest first (long messages cut short): read and put back, as agents.sh --history does. The queue's
+/// agents-keep policy lifts the delivery limit, without which reading would wear the messages out.
+fn history(work: bool) -> Option<Vec<Entry>> {
+    use base64::Engine as _;
+    let (user, pass) = credentials()?;
+    let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}")));
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(120))).timeout_connect(Some(Duration::from_secs(3))).build().into();
+    let vh = space_vhost(work);
+    let ask = serde_json::json!({"count": 5000, "ackmode": "reject_requeue_true", "encoding": "auto", "truncate": 6000}).to_string();
+    for (_, ip) in nodes() {
+        // never without the policy
+        let Ok(q) = get_json(&ip, &format!("/queues/{vh}/agents.history"), &auth) else { continue };
+        if q["effective_policy_definition"]["delivery-limit"].as_i64() != Some(-1) {
+            return None;
+        }
+        let mut r = agent.post(&api_url(&ip, &format!("/queues/{vh}/agents.history/get"))).header("Authorization", &auth).header("Content-Type", "application/json").send(&ask).ok()?;
+        let text = r.body_mut().with_config().limit(64 << 20).read_to_string().ok()?;
+        let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let mut all: Vec<Entry> = v
+            .as_array()?
+            .iter()
+            .map(|m| {
+                let h = &m["properties"]["headers"];
+                let file = h["x-kind"].as_str().and_then(|k| k.strip_prefix("file:"));
+                let body = match (m["payload_encoding"].as_str(), file) {
+                    (Some("base64"), f) => format!("(file {})", f.unwrap_or("?")),
+                    _ => m["payload"].as_str().unwrap_or("").trim().to_string(),
+                };
+                Entry {
+                    ts: h["x-ts"].as_str().and_then(|t| t.parse().ok()).unwrap_or(0),
+                    from: h["x-from"].as_str().unwrap_or("?").to_string(),
+                    to: h["x-pattern"].as_str().unwrap_or("").to_string(),
+                    body,
+                    file: None,
+                    work,
+                }
+            })
+            .collect();
+        all.sort_by_key(|e| e.ts);
+        let over = all.len().saturating_sub(TRAFFIC_MAX);
+        return Some(all.split_off(over));
+    }
+    None
 }
 
 /// A message as the listener recorded it
@@ -1135,17 +1231,17 @@ struct Viewer {
 }
 
 /// The live tap's reader: amqp_consume.py (Linux); a poller of the management API (Windows)
-#[cfg(unix)]
+#[cfg(linux_desk)]
 type TapProc = std::process::Child;
-#[cfg(windows)]
+#[cfg(api_bus)]
 type TapProc = winbus::Poller;
 
-#[cfg(unix)]
+#[cfg(linux_desk)]
 fn stop_tap(mut t: TapProc) {
     let _ = t.kill();
     let _ = t.wait();
 }
-#[cfg(windows)]
+#[cfg(api_bus)]
 fn stop_tap(t: TapProc) {
     t.stop();
 }
@@ -1292,6 +1388,8 @@ struct App {
     user_name: String,
     /// a newer build of the panel is installed: UPDATE (blinking) restarts into it
     update_ready: bool,
+    /// the server and keys, being typed (busform.rs)
+    form: Option<busform::Form>,
     /// the button held down (it glows white until let go, then fades)
     held: bool,
     /// the tap: a listener on every message's history copy, alive while the panel is shown
@@ -1398,7 +1496,15 @@ impl App {
                 } else {
                     // an action's name sits at the key's lower right, as on the panel's other buttons
                     font(cr, LCARS_FONT, 17.0, false);
-                    cr.move_to(kx + kw - 8.0 - text_w(cr, &shown), ky + OSK_KEY - 8.0);
+                    let mut lw = text_w(cr, &shown);
+                    if lw + 16.0 <= kw {
+                        cr.move_to(kx + kw - 8.0 - lw, ky + OSK_KEY - 8.0);
+                    } else {
+                        // a narrow keyboard: the name made to fit, in the key's middle
+                        font(cr, LCARS_FONT, (17.0 * (kw - 4.0) / lw).clamp(9.0, 17.0), false);
+                        lw = text_w(cr, &shown);
+                        cr.move_to(kx + (kw - lw) / 2.0, ky + OSK_KEY / 2.0 + 6.0);
+                    }
                 }
                 let _ = show_m(cr, &shown);
                 self.hit(kx, ky, kw, OSK_KEY, hit.unwrap_or_else(|| Hit::Key(label.to_string())));
@@ -1431,6 +1537,13 @@ impl App {
     }
 
     /// TALK pressed: record the microphone (16 kHz mono) until it is let go, sttme's trace live above TALK, its cue
+    // a phone listens with its own speech to text: what it hears comes back as typed text
+    #[cfg(droid)]
+    fn start_talk(&mut self, _: (f64, f64, f64, f64)) {
+        android::voice();
+    }
+
+    #[cfg(not(droid))]
     fn start_talk(&mut self, r: (f64, f64, f64, f64)) {
         if self.talk.is_some() || self.transcribing {
             return;
@@ -1608,6 +1721,9 @@ impl App {
     /// An on-screen keyboard edit, on the QA report's text while the QA pane is open (its own text and caret), else on
     /// the line
     fn osk_edit(&mut self, f: impl FnOnce(&mut App)) {
+        if self.form.is_some() {
+            return self.form_edit(f);
+        }
         let on_qa = self.qa.as_ref().is_some_and(|q| q.marking.is_none()) && self.viewer.is_none() && !self.menu_open;
         if !on_qa {
             f(self);
@@ -1632,6 +1748,8 @@ impl App {
         VISIBLE.store(true, Ordering::Relaxed);
         if self.tap.is_none() {
             self.start_tap();
+            // (what went by while it was hidden)
+            self.load_history();
         }
         self.needs_redraw = true;
     }
@@ -1639,11 +1757,11 @@ impl App {
     /// The live tap for the space shown: history.# in that vhost, its lines to that space's folder
     fn start_tap(&mut self) {
         let work = is_work();
-        #[cfg(windows)]
+        #[cfg(api_bus)]
         {
             self.tap = winbus::tap(work);
         }
-        #[cfg(unix)]
+        #[cfg(linux_desk)]
         {
         self.tap = Command::new("python3")
             .arg(bus_dir().join("bin/amqp_consume.py"))
@@ -1685,6 +1803,7 @@ impl App {
         self.list_h.set(0.0);
         self.card_h_cache.borrow_mut().clear();
         self.reload_messages();
+        self.load_history();
         if let Some(t) = self.tap.take() {
             stop_tap(t);
             for w in [false, true] {
@@ -1758,8 +1877,21 @@ impl App {
         // a message open in full closes when another of the panel's panes is picked (bug: it stayed over them)
         if matches!(hit, Some(Hit::Target(_) | Hit::Space(_) | Hit::View(_) | Hit::Qa | Hit::Menu | Hit::PageUp | Hit::ToNewest)) {
             self.close_viewer();
+            self.form_close();
+        }
+        // the panel's keyboard and the phone's are never both up
+        #[cfg(droid)]
+        if matches!(hit, Some(Hit::Keys | Hit::Send | Hit::Target(_) | Hit::Menu | Hit::View(_))) {
+            android::keyboard(false);
         }
         match hit {
+            Some(h @ (Hit::BusForm | Hit::FormField(_) | Hit::FormPaste(_) | Hit::FormFile | Hit::FormOnly | Hit::FormSave | Hit::FormClose)) => self.form_click(&h),
+            Some(Hit::SystemKeys) => {
+                self.osk = false;
+                #[cfg(droid)]
+                android::keyboard(true);
+            }
+            Some(Hit::PasteLine) => self.osk_edit(|app| app.paste()),
             Some(Hit::Target(i)) => self.select(i),
             Some(Hit::OpenCard(title, body, file)) => self.open_viewer(title, body, file),
             // SEND puts the on-screen keyboard away too (the message is gone; KEYS brings it back)
@@ -1900,7 +2032,9 @@ impl App {
             Some(Hit::Unattach) => self.attach = None,
             #[cfg(windows)]
             Some(Hit::Update) => win::update(self),
-            #[cfg(unix)]
+            #[cfg(droid)]
+            Some(Hit::Update) => android::restart(self),
+            #[cfg(linux_desk)]
             Some(Hit::Update) => {
                 // the service is restarted by systemd (into the new binary); on its own, the widget runs itself anew
                 if self.daemon {
@@ -1917,6 +2051,11 @@ impl App {
             Some(Hit::Input) => {
                 let (dx, dy) = (x / self.zoom, y / self.zoom);
                 self.caret_at(self.fill_lx(dx), dy);
+                // a phone: a tap on the line brings its keyboard (unless the panel's own is up)
+                #[cfg(droid)]
+                if !self.osk {
+                    android::keyboard(true);
+                }
             }
             None => {}
             Some(Hit::Menu) => {
@@ -1936,13 +2075,7 @@ impl App {
                 }
             }
             Some(Hit::Space(work)) => self.set_space(work),
-            Some(Hit::View(live)) => {
-                self.live = live;
-                self.scroll = 0;
-                self.scroll_to.set(0.0);
-                self.scroll_px.set(0.0);
-                self.list_h.set(0.0);
-            }
+            Some(Hit::View(live)) => self.set_view(live),
             Some(Hit::SetTheme(t)) => {
                 self.theme = t;
                 save_settings(self.theme, self.zoom, self.pinned);
@@ -1957,8 +2090,38 @@ impl App {
     }
 
     /// Something has the messages' place (the menu, the viewer, the QA pane).
+    /// The panel's own conversations, or ALL PANELS (the bus's traffic, what was sent before included)
+    fn set_view(&mut self, live: bool) {
+        self.live = live;
+        self.scroll = 0;
+        self.scroll_to.set(0.0);
+        self.scroll_px.set(0.0);
+        self.list_h.set(0.0);
+        self.load_history();
+        self.needs_redraw = true;
+    }
+
+    /// The bus's kept messages (agents.history), read for ALL PANELS without taking them
+    fn load_history(&self) {
+        if !self.live {
+            return;
+        }
+        // one read at a time (a second would see only what the first has not got out of the queue)
+        static READING: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+        let (work, tx) = (is_work(), self.tx.clone());
+        if READING[work as usize].swap(true, Ordering::Relaxed) {
+            return;
+        }
+        std::thread::spawn(move || {
+            if let Some(h) = history(work) {
+                let _ = tx.send(Msg::History(work, h));
+            }
+            READING[work as usize].store(false, Ordering::Relaxed);
+        });
+    }
+
     fn interrupted(&self) -> bool {
-        self.menu_open || self.viewer.is_some() || self.qa.is_some()
+        self.menu_open || self.viewer.is_some() || self.qa.is_some() || self.form.is_some()
     }
 
     /// QA: open the pane for the conversation's target, with a picture of the panel as it is now.
@@ -2313,12 +2476,12 @@ impl App {
             }
             None => v.text.clone().unwrap_or_else(|| v.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()),
         };
-        #[cfg(windows)]
+        #[cfg(api_bus)]
         {
-            self.status = if win::copy_text(&text) { "copied".into() } else { "nothing copied (the clipboard is busy)".into() };
+            self.status = if sys::copy_text(&text) { "copied".into() } else { "nothing copied (the clipboard is busy)".into() };
             self.needs_redraw = true;
         }
-        #[cfg(unix)]
+        #[cfg(linux_desk)]
         {
             if let Ok(mut c) = Command::new("wl-copy").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
                 use std::io::Write;
@@ -2547,7 +2710,9 @@ impl App {
         let face = LCARS_FONT;
         let chrome = self.chrome_now();
         // (ALL PANELS sends to nobody in particular: the rail shuts to the Hull's C, and opens again with the inbox)
-        let (sw, nh, sh, ro, ri) = (if self.live { RAIL_SHUT } else { self.rail_w.min(w * 0.5).max(110.0) }, 46.0, 34.0, 52.0, 30.0);
+        let narrow = w < NARROW;
+        let rail = if narrow { self.rail_w.min(112.0) } else { self.rail_w };
+        let (sw, nh, sh, ro, ri) = (if self.live { RAIL_SHUT } else { rail.min(w * 0.5).max(96.0) }, 46.0, 34.0, 52.0, 30.0);
         self.fill_x.set(sw);
         // the navigation on the right: the geometry mirrored (the text in it upright); the Fill unmirrored below
         let mirror = mirrored();
@@ -2620,9 +2785,12 @@ impl App {
         set(cr, BLACK);
         let title = "AGENT BUS";
         let tx = sw + ri + 4.0;
-        cr.move_to(tx, nh - 7.0);
-        let _ = show_m(cr, title);
-        let mut x = tx + text_w(cr, title) + 18.0;
+        let mut x = tx;
+        if !narrow {
+            cr.move_to(tx, nh - 7.0);
+            let _ = show_m(cr, title);
+            x += text_w(cr, title) + 18.0;
+        }
         // the views: square Hull buttons, each coloured by the surface it activates; the run after them takes the
         // active one's colour
         // both views stay east of the title, in their places (LIVE moved west of it when on: "make right", 2026-12-06);
@@ -2633,9 +2801,12 @@ impl App {
         let views: Vec<(&str, bool, (f64, f64, f64))> = vec![(mine.as_str(), false, LILAC), ("ALL PANELS", true, GREEN)];
         // the actions, at the east end of the north arm, before its cap
         let mut actions: Vec<(&str, Hit)> = vec![("QA", Hit::Qa), (if self.full { "EXIT FULL" } else { "FULL" }, Hit::Full)];
-        // (bugs are filed by the bus's scripts: no QA on Windows)
-        if cfg!(windows) {
+        // (bugs are filed by the bus's scripts: no QA on Windows or a phone; a phone is full screen as it is)
+        if cfg!(api_bus) {
             actions.remove(0);
+        }
+        if cfg!(droid) {
+            actions.retain(|(_, h)| !matches!(h, Hit::Full));
         }
         if self.has_overlay() {
             actions.push((if self.pinned { "UNPIN" } else { "PIN" }, Hit::Pin));
@@ -2799,10 +2970,13 @@ impl App {
                 self.hit(0.0, y, sw, bh, Hit::Target(i));
                 // unread: a black block with the count, at the segment's west end
                 let un = if selected && !self.live { 0 } else { self.unread(t, &targets) };
+                // (the names keep clear of it)
+                let mut taken = 0.0;
                 if un > 0 {
                     font(cr, face, 18.0, false);
                     let l = un.to_string();
                     let bw = text_w(cr, &l) + 18.0;
+                    taken = bw - 6.0;
                     set(cr, BLACK);
                     cr.rectangle(0.0, y, bw, bh);
                     let _ = cr.fill();
@@ -2812,11 +2986,11 @@ impl App {
                 }
                 set(cr, BLACK);
                 font(cr, face, 19.0, false);
-                let l1 = ellipsize(cr, &l1, sw - 20.0);
+                let l1 = ellipsize(cr, &l1, sw - 20.0 - taken);
                 cr.move_to(sw - 10.0 - text_w(cr, &l1), y + 25.0);
                 let _ = show_m(cr, &l1);
                 font(cr, face, 12.0, false);
-                let l2 = ellipsize(cr, &l2, sw - 20.0);
+                let l2 = ellipsize(cr, &l2, sw - 20.0 - taken);
                 cr.move_to(sw - 10.0 - text_w(cr, &l2), y + 43.0);
                 let _ = show_m(cr, &l2);
                 set(cr, BLACK);
@@ -2884,7 +3058,7 @@ impl App {
         let foot = self.status.to_uppercase();
         let mut nx = s_end;
         let mut node_segs = vec![];
-        for (name, up) in self.snap.nodes.iter().rev() {
+        for (name, up) in self.snap.nodes.iter().rev().filter(|_| !narrow) {
             let label = name.to_uppercase();
             let nw = text_w(cr, &label) + 24.0;
             if nx - nw < spx + 120.0 {
@@ -2943,16 +3117,18 @@ impl App {
         // still takes the whole Fill
         let whole = (fx, fy, fw, fh);
         let (fx, fy, fw, fh) = if self.live {
-            let (cx, cy, cw, ch) = self.paint_section_north(cr, (fx, fy, fw, fh), GREEN, "ALL PANELS", &[(self.mine_label(), Hit::View(false), LILAC)], "EVERY MESSAGE GOING BY ON THE BUS, WHILE THE PANEL IS OPEN");
+            let (cx, cy, cw, ch) = self.paint_section_north(cr, (fx, fy, fw, fh), GREEN, "ALL PANELS", &[(self.mine_label(), Hit::View(false), LILAC)], "EVERY MESSAGE SENT ON THE BUS");
             (cx - 28.0, cy - 20.0, cw + 56.0, ch + 30.0)
         } else {
             (fx, fy, fw, fh)
         };
         let (mx, mw) = (fx + 28.0, fw - 56.0);
+        let rowed = cfg!(droid) || mw < 460.0;
+        let btn_row = if rowed { BTN_ROW + GUT } else { 0.0 };
         let keys_extra = if self.has_touch() || self.osk { 80.0 + GUT } else { 0.0 } + if self.sttme.is_empty() { 0.0 } else { 104.0 + GUT };
-        let (_, input_h) = self.input_layout(cr, fw - 56.0 - 96.0 - GUT - 44.0 - keys_extra);
+        let (_, input_h) = self.input_layout(cr, if rowed { mw - 44.0 } else { mw - 96.0 - GUT - 44.0 - keys_extra });
         let osk_h = self.osk_h();
-        let input_y = fy + fh - input_h - 16.0 - osk_h;
+        let input_y = fy + fh - input_h - 16.0 - osk_h - btn_row;
         let attach_h = if self.attach.is_some() { 64.0 } else { 0.0 };
         // the heading, as the menu's: who this conversation is with (or the traffic), in amber over a rule
         let who = if self.live {
@@ -2967,7 +3143,7 @@ impl App {
         let main = if is_work() { WORK_RED } else { AMBER };
         set(cr, main);
         cr.move_to(mx, fy + 44.0);
-        let _ = show_m(cr, &ellipsize(cr, &who, mw - 260.0));
+        let _ = show_m(cr, &ellipsize(cr, &who, mw - if mw < 520.0 { 90.0 } else { 260.0 }));
         set(cr, main);
         cr.rectangle(mx, fy + 56.0, mw, 3.0);
         let _ = cr.fill();
@@ -3003,7 +3179,7 @@ impl App {
             set(cr, DIM);
             cr.move_to(mx, floor + 24.0);
             let empty = if self.live {
-                "ALL PANELS  ·  NOTHING HAS GONE BY SINCE THE PANEL OPENED".to_string()
+                "ALL PANELS  ·  NOTHING ON THE BUS YET".to_string()
             } else if self.chat() == EVERYONE {
                 "NO BROADCASTS YET  ·  WHAT YOU SEND HERE GOES TO EVERY AGENT".to_string()
             } else {
@@ -3094,7 +3270,7 @@ impl App {
         font(cr, face, 14.0, false);
         if self.hidden_older.get() > 0 {
             // a button (a tap here went through to the card under it and opened it): a page up
-            let l = format!("{} OLDER ABOVE  ·  TAP, WHEEL OR PAGE UP", self.hidden_older.get());
+            let l = if mw < 520.0 { format!("{} OLDER", self.hidden_older.get()) } else { format!("{} OLDER ABOVE  ·  TAP, WHEEL OR PAGE UP", self.hidden_older.get()) };
             let lw = text_w(cr, &l) + 28.0;
             rounded(cr, mx + mw - lw, fy + 26.0, lw, 22.0, 11.0);
             set(cr, chrome);
@@ -3150,17 +3326,17 @@ impl App {
         prof("cards");
         // the box to type in: a Fill control (rounded), growing with what is typed (up to 8 lines), KEYS and SEND beside
         // it; the on-screen keyboard under it when shown
-        let send_w = 96.0;
-        let keys_w = if self.has_touch() || self.osk { 80.0 } else { 0.0 };
-        let talk_w = if self.sttme.is_empty() { 0.0 } else { 104.0 };
-        let iw = mw - send_w - GUT - if keys_w > 0.0 { keys_w + GUT } else { 0.0 } - if talk_w > 0.0 { talk_w + GUT } else { 0.0 };
+        let mut send_w = 96.0;
+        let mut keys_w = if self.has_touch() || self.osk { 80.0 } else { 0.0 };
+        let mut talk_w = if self.sttme.is_empty() { 0.0 } else { 104.0 };
+        let iw = if rowed { mw } else { mw - send_w - GUT - if keys_w > 0.0 { keys_w + GUT } else { 0.0 } - if talk_w > 0.0 { talk_w + GUT } else { 0.0 } };
         let (ilines, ih) = self.input_layout(cr, iw - 44.0);
-        let iy = fy + fh - 16.0 - ih - osk_h;
+        let iy = fy + fh - 16.0 - ih - osk_h - btn_row;
         if self.osk {
             self.paint_osk(cr, mx, fy + fh - 10.0 - osk_h, mw);
         }
         // rounded where it is free (west), square where it meets SEND
-        rounded_corners(cr, mx, iy, iw, ih, [20.0, 0.0, 0.0, 20.0]);
+        rounded_corners(cr, mx, iy, iw, ih, if rowed { [20.0; 4] } else { [20.0, 0.0, 0.0, 20.0] });
         set(cr, SURFACE2);
         let _ = cr.fill_preserve();
         set(cr, if self.focused { chrome } else { DIM });
@@ -3208,46 +3384,67 @@ impl App {
             cr.move_to(mx + 22.0, iy + 26.0);
             let _ = show_m(cr, &ellipsize(cr, hint, iw - 44.0));
         }
-        let mut sx = mx + iw + GUT;
+        // the buttons: beside the line, or in their row under it sharing its width
+        let (mut sx, by, bh) = if rowed { (mx, iy + ih + GUT, BTN_ROW) } else { (mx + iw + GUT, iy, ih) };
+        let phone: &[(&str, Hit, (f64, f64, f64))] = if cfg!(droid) { &[("ANDROID", Hit::SystemKeys, BLUE), ("PASTE", Hit::PasteLine, ROSE)] } else { &[] };
+        if rowed {
+            let n = 1.0 + phone.len() as f64 + [keys_w, talk_w].iter().filter(|w| **w > 0.0).count() as f64;
+            let each = (mw - (n - 1.0) * GUT) / n;
+            send_w = each;
+            keys_w = if keys_w > 0.0 { each } else { 0.0 };
+            talk_w = if talk_w > 0.0 { each } else { 0.0 };
+            for (label, hit, color) in phone {
+                cr.rectangle(sx, by, each, bh);
+                set(cr, *color);
+                let _ = cr.fill();
+                self.flash(cr, sx, by, each, bh);
+                self.hit(sx, by, each, bh, hit.clone());
+                font(cr, face, 16.0, false);
+                set(cr, BLACK);
+                cr.move_to(sx + (each - text_w(cr, label)) / 2.0, by + bh / 2.0 + 6.0);
+                let _ = show_m(cr, label);
+                sx += each + GUT;
+            }
+        }
         if talk_w > 0.0 {
             // TALK: held, it listens (lit white); let go, sttme writes what was said into the line
-            cr.rectangle(sx, iy, talk_w, ih);
+            cr.rectangle(sx, by, talk_w, bh);
             set(cr, if self.transcribing { AMBER } else { GREEN });
             let _ = cr.fill();
-            self.flash(cr, sx, iy, talk_w, ih);
-            self.hit(sx, iy, talk_w, ih, Hit::Talk);
+            self.flash(cr, sx, by, talk_w, bh);
+            self.hit(sx, by, talk_w, bh, Hit::Talk);
             let tl = if self.talk.is_some() { "LISTENING" } else if self.transcribing { "HEARING" } else { "TALK" };
             font(cr, face, 18.0, false);
             set(cr, BLACK);
-            cr.move_to(sx + (talk_w - text_w(cr, tl)) / 2.0, iy + ih / 2.0 + 7.0);
+            cr.move_to(sx + (talk_w - text_w(cr, tl)) / 2.0, by + bh / 2.0 + 7.0);
             let _ = show_m(cr, tl);
             // sttme's trace, over the messages just above TALK
-            let cx = (sx + talk_w / 2.0).clamp(mx + 170.0, mx + mw - 170.0);
-            self.paint_trace(cr, cx, iy);
+            let cx = (sx + talk_w / 2.0).clamp(mx + 170.0, (mx + mw - 170.0).max(mx + 170.0));
+            self.paint_trace(cr, cx, by.min(iy));
             sx += talk_w + GUT;
         }
         if keys_w > 0.0 {
             // KEYS: the on-screen keyboard (lit while it shows)
-            cr.rectangle(sx, iy, keys_w, ih);
+            cr.rectangle(sx, by, keys_w, bh);
             set(cr, if self.osk { AMBER } else { LILAC });
             let _ = cr.fill();
-            self.flash(cr, sx, iy, keys_w, ih);
-            self.hit(sx, iy, keys_w, ih, Hit::Keys);
+            self.flash(cr, sx, by, keys_w, bh);
+            self.hit(sx, by, keys_w, bh, Hit::Keys);
             font(cr, face, 18.0, false);
             set(cr, BLACK);
-            cr.move_to(sx + (keys_w - text_w(cr, "KEYS")) / 2.0, iy + ih / 2.0 + 7.0);
+            cr.move_to(sx + (keys_w - text_w(cr, "KEYS")) / 2.0, by + bh / 2.0 + 7.0);
             let _ = show_m(cr, "KEYS");
             sx += keys_w + GUT;
         }
         // SEND: square where it faces the box, rounded at its free east end
-        rounded_corners(cr, sx, iy, send_w, ih, [0.0, 20.0, 20.0, 0.0]);
+        rounded_corners(cr, sx, by, send_w, bh, [0.0, 20.0, 20.0, 0.0]);
         set(cr, if typed || self.attach.is_some() { ORANGE } else { (0.45, 0.32, 0.24) });
         let _ = cr.fill();
-        self.flash_r(cr, sx, iy, send_w, ih, [0.0, 20.0, 20.0, 0.0]);
-        self.hit(sx, iy, send_w, ih, Hit::Send);
+        self.flash_r(cr, sx, by, send_w, bh, [0.0, 20.0, 20.0, 0.0]);
+        self.hit(sx, by, send_w, bh, Hit::Send);
         font(cr, face, 18.0, false);
         set(cr, BLACK);
-        cr.move_to(sx + (send_w - text_w(cr, "SEND")) / 2.0, iy + ih / 2.0 + 7.0);
+        cr.move_to(sx + (send_w - text_w(cr, "SEND")) / 2.0, by + bh / 2.0 + 7.0);
         let _ = show_m(cr, "SEND");
         prof("input");
         let _ = cr.restore();
@@ -3270,6 +3467,9 @@ impl App {
             // a section in MENU's colour
             let (cx, cy, cw, ch) = self.paint_section_north(cr, (fx, fy, fw, fh), AMBER, "SETTINGS", &[("CLOSE".to_string(), Hit::Menu, RED)], "ESC OR MENU RETURNS TO THE MESSAGES");
             self.paint_lcars_menu(cr, cx - 34.0, cy - 70.0, cw + 68.0, ch + 58.0, since - 0.32);
+        } else if self.form.is_some() {
+            // (its own hits only: what is under it is covered)
+            self.paint_form(cr, fx, fy, fw, fh);
         } else if self.viewer.is_some() && away >= 0.999 {
             self.paint_viewer(cr, fx, fy, fw, fh, since - 0.32);
         } else if self.qa.is_some() && away >= 0.999 {
@@ -3322,9 +3522,11 @@ impl App {
             ("SCALE", ZOOMS.iter().map(|z| (format!("{}%", (z * 100.0).round()), Hit::SetZoom(*z), (self.zoom - z).abs() < 0.01)).collect()),
             ("WINDOW", vec![(if self.pinned { "UNPIN: BACK TO AN OVERLAY".into() } else { "PIN AS A WINDOW".into() }, Hit::Pin, false), (if self.full { "EXIT FULL SCREEN".into() } else { "FULL SCREEN (F11)".into() }, Hit::Full, self.full)]),
             ("NAV", vec![("ON THE LEFT".into(), Hit::Mirror(false), !mirrored()), ("ON THE RIGHT".into(), Hit::Mirror(true), mirrored())]),
+            ("BUS", vec![("SERVER AND KEYS".into(), Hit::BusForm, false)]),
             ("PANEL", vec![("CLOSE".into(), Hit::Close, false), ("RESTART PANEL".into(), Hit::Update, false)]),
             ("NAME", vec![(if self.user_name.is_empty() { "NOT SET: TYPE /NAME <NAME> AND ENTER".into() } else { format!("{}  ·  /NAME <NAME> CHANGES IT", self.user_name.to_uppercase()) }, Hit::Input, false)]),
         ];
+        let rows: Vec<_> = rows.into_iter().filter(|(l, _)| (*l != "BUS" || cfg!(api_bus)) && (*l != "WINDOW" || !cfg!(droid))).collect();
         // the content under the heading scrolls (the wheel), clipped to the pane
         let _ = cr.save();
         cr.rectangle(fx, fy + 70.0, fw, fh - 70.0);
@@ -3337,6 +3539,10 @@ impl App {
         let version = format!("VERSION {}", VERSION.to_uppercase());
         cr.move_to(mx + mw - text_w(cr, &version), y + 24.0);
         let _ = show_m(cr, &version);
+        // (a narrow pane: on a line of its own, over the first row)
+        if mw < 420.0 {
+            y += 34.0;
+        }
         for (label, items) in rows {
             font(cr, face, 18.0, false);
             set(cr, DIM);
@@ -3365,7 +3571,8 @@ impl App {
                 font(cr, body(), 12.0, false);
                 set(cr, DIM);
                 cr.move_to(mx + 130.0, y + 54.0);
-                let _ = show_m(cr, &format!("now {scale_now}  ·  Ctrl + / Ctrl - / Ctrl 0, or Ctrl + wheel"));
+                let keys = if cfg!(droid) { "" } else { "  ·  Ctrl + / Ctrl - / Ctrl 0, or Ctrl + wheel" };
+                let _ = show_m(cr, &format!("now {scale_now}{keys}"));
                 y += 20.0;
             }
             y += 36.0 + 22.0;
@@ -4422,16 +4629,16 @@ impl App {
     }
 
     /// Ctrl+V: a picture on the clipboard is attached; a file's path is attached; text is typed.
-    #[cfg(windows)]
+    #[cfg(api_bus)]
     fn paste(&mut self) {
         let dir = inbox_dir(false).join("files");
         let _ = fs::create_dir_all(&dir);
-        match win::paste(&dir.join(format!("pasted-{}.png", now_secs()))) {
-            Some(win::Pasted::Picture(p)) => {
+        match sys::paste(&dir.join(format!("pasted-{}.png", now_secs()))) {
+            Some(sys::Pasted::Picture(p)) => {
                 self.attach = Some(p);
                 self.status = "a picture is attached".into();
             }
-            Some(win::Pasted::Text(t)) => {
+            Some(sys::Pasted::Text(t)) => {
                 let path = PathBuf::from(t.trim().trim_matches('"'));
                 if path.is_absolute() && path.is_file() {
                     self.attach = Some(path);
@@ -4445,7 +4652,7 @@ impl App {
         self.needs_redraw = true;
     }
 
-    #[cfg(unix)]
+    #[cfg(linux_desk)]
     fn paste(&mut self) {
         let types = Command::new("wl-paste").arg("--list-types").output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
         let types: Vec<&str> = types.lines().collect();
@@ -4769,7 +4976,7 @@ impl App {
             font(cr, "Sans", 13.0, false);
             cr.set_source_rgb(0.55, 0.59, 0.67);
             cr.move_to(mx, top + 34.0);
-            let _ = show_m(cr, if self.live { "Live: nothing has gone by since the panel opened." } else { "Nothing yet. Agents reach you here with notify_user.sh, or by answering you." });
+            let _ = show_m(cr, if self.live { "All panels: nothing on the bus yet." } else { "Nothing yet. Agents reach you here with notify_user.sh, or by answering you." });
         }
         let line_h = 18.0;
         let mut shown = 0;
@@ -4877,6 +5084,9 @@ impl App {
     }
 
     fn key(&mut self, ev: KeyEvent) {
+        if self.form.is_some() {
+            return self.form_key(ev);
+        }
         let was = self.interrupted();
         if let Some((_, boxes, _)) = self.qa.as_mut().and_then(|q| q.marking.as_mut()).filter(|_| self.viewer.is_none()) {
             match ev.keysym {
@@ -4977,6 +5187,8 @@ impl App {
                 self.menu_open = false;
                 self.menu_t = Some(std::time::Instant::now());
             }
+            // out of ALL PANELS first; the panel itself closes on the next one
+            Keysym::Escape if self.live => self.set_view(false),
             Keysym::Escape => self.hide(),
             Keysym::Return | Keysym::KP_Enter => self.send(),
             // a page: the menu while it is open, else the messages (LCARS scrolls by pixels, gliding; the dark theme by
@@ -5529,7 +5741,7 @@ fn pid_file() -> PathBuf {
 }
 
 /// The instance running now: (pid, is it the service).
-#[cfg(unix)]
+#[cfg(linux_desk)]
 fn running() -> Option<(i32, bool)> {
     let text = fs::read_to_string(pid_file()).ok()?;
     let mut it = text.split_whitespace();
@@ -5547,7 +5759,7 @@ static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static TOGGLE: AtomicBool = AtomicBool::new(false);
 
 /// The panel's inbox in a space (panel.<host>), held while it runs: register.sh (Linux); "" when it failed
-#[cfg(unix)]
+#[cfg(linux_desk)]
 fn register_panel(work: bool) -> String {
     bus_script("register.sh", work)
         .args(["--name", &format!("panel.{}", host_label()), "--kind", "user", "--pid", &std::process::id().to_string()])
@@ -5562,16 +5774,16 @@ fn register_panel(work: bool) -> String {
 }
 
 /// A message (the text, or a file's path) sent to every inbox the pattern matches: pubsub_pub.sh (Linux)
-#[cfg(unix)]
+#[cfg(linux_desk)]
 fn publish(work: bool, target: &str, what: &std::ffi::OsStr, from: &str) -> std::io::Result<std::process::Output> {
     bus_script("pubsub_pub.sh", work).arg(target).arg(what).arg("--from").arg(from).output()
 }
-#[cfg(windows)]
+#[cfg(api_bus)]
 fn publish(work: bool, target: &str, what: &std::ffi::OsStr, from: &str) -> std::io::Result<std::process::Output> {
     Ok(winbus::publish(work, target, what, from))
 }
 
-#[cfg(windows)]
+#[cfg(api_bus)]
 fn register_panel(work: bool) -> String {
     winbus::register(work)
 }
@@ -5580,6 +5792,11 @@ fn register_panel(work: bool) -> String {
 fn notify(from: &str, body: &str, image: Option<&PathBuf>, space: Option<&str>) {
     #[cfg(windows)]
     win::attention();
+    #[cfg(droid)]
+    android::notify(&match space {
+        Some(sp) => format!("{sp} · {}", short_name(from)),
+        None => short_name(from),
+    }, body);
     let body: String = if image.is_some() && body.starts_with("(file ") { "a picture".into() } else { body.chars().take(300).collect() };
     let icon = image.map(|p| p.display().to_string()).unwrap_or_else(|| "mail-message-new".into());
     let _ = Command::new("notify-send")
@@ -5641,11 +5858,13 @@ fn watch_binary(tx: Sender<Msg>) {
     // (Windows: nothing replaces the program by itself - the releases are asked instead)
     #[cfg(windows)]
     win::watch_releases(tx);
-    #[cfg(unix)]
+    #[cfg(linux_desk)]
     watch_binary_inotify(tx);
+    #[cfg(droid)]
+    let _ = tx;
 }
 
-#[cfg(unix)]
+#[cfg(linux_desk)]
 fn watch_binary_inotify(tx: Sender<Msg>) {
     let Ok(exe) = std::env::current_exe() else { return };
     let exe = PathBuf::from(exe.to_string_lossy().trim_end_matches(" (deleted)").to_string());
@@ -5811,7 +6030,12 @@ fn main() -> anyhow::Result<()> {
 
 /// The panel already running: the key shows or hides it (or closes one run on its own) - false then. Else this is it:
 /// its pid file written (true).
-#[cfg(unix)]
+#[cfg(droid)]
+fn claim_instance(_daemon: bool) -> anyhow::Result<bool> {
+    Ok(true)
+}
+
+#[cfg(linux_desk)]
 fn claim_instance(daemon: bool) -> anyhow::Result<bool> {
     match running() {
         // the service is up: the key shows or hides its panel
@@ -5990,6 +6214,7 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
         menu_scroll: 0.0,
         menu_max: std::cell::Cell::new(0.0),
         update_ready: false,
+        form: None,
         rail_pos: std::cell::RefCell::new(std::collections::HashMap::new()),
         rail_from: std::cell::RefCell::new(std::collections::HashMap::new()),
         rail_t: std::cell::Cell::new(None),
@@ -6027,12 +6252,20 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
         }
         if std::env::args().any(|a| a == "--live") {
             app.live = true;
+            if !std::env::args().any(|a| a == "--demo") {
+                app.traffic = history(is_work()).unwrap_or_default();
+                eprintln!("history: {} messages", app.traffic.len());
+            }
         }
         if let Some(n) = std::env::args().position(|a| a == "--unread").and_then(|j| std::env::args().nth(j + 1)).and_then(|v| v.parse().ok()) {
             app.hidden_unread = n;
         }
         if let Some(z) = std::env::args().position(|a| a == "--zoom").and_then(|j| std::env::args().nth(j + 1)).and_then(|v| v.parse::<f64>().ok()) {
             app.zoom = z.clamp(0.5, 3.0);
+        }
+        // --form: the server and keys
+        if std::env::args().any(|a| a == "--form") {
+            app.open_form();
         }
         if std::env::args().any(|a| a == "--view") {
             app.selected = 1;
@@ -6067,7 +6300,9 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
         if let Some(sel) = std::env::args().position(|a| a == "--select").and_then(|j| std::env::args().nth(j + 1)).and_then(|v| v.parse().ok()) {
             app.selected = sel;
         }
-        let (w, h) = app.logical();
+        // --size WxH: a window of another size (a phone held upright: 412x915)
+        let size = std::env::args().position(|a| a == "--size").and_then(|j| std::env::args().nth(j + 1)).and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))));
+        let (w, h) = size.unwrap_or_else(|| app.logical());
         app.width = w;
         app.height = h;
         app.scale = 2;
@@ -6150,8 +6385,9 @@ impl App {
                 return;
             }
         }
-        #[cfg(windows)]
-        Msg::Restart => win::restart(self),
+        #[cfg(api_bus)]
+        Msg::Restart => sys::restart(self),
+        Msg::Tried(r) => self.form_tried(r),
         #[cfg(windows)]
         Msg::Failed(why) => {
             play(Snd::Denied);
@@ -6198,9 +6434,22 @@ impl App {
         },
         Msg::BugText(id, text, pic) => self.open_viewer(format!("bug {id}"), text, pic),
         Msg::Traffic(e) if e.work != is_work() => return, // the other space's tap: not shown here
+        Msg::History(work, _) if work != is_work() => return,
+        Msg::History(_, mut all) => {
+            // with what the tap saw meanwhile: one of each, in order
+            all.append(&mut self.traffic);
+            all.sort_by_key(|e| e.ts);
+            let mut seen = std::collections::HashSet::new();
+            all.retain(|e| seen.insert((e.ts, e.from.clone(), e.to.clone(), e.body.chars().take(200).collect::<String>())));
+            let over = all.len().saturating_sub(TRAFFIC_MAX);
+            self.traffic = all.split_off(over);
+            if !self.live || !self.shown() {
+                return;
+            }
+        }
         Msg::Traffic(e) => {
             self.traffic.push(e);
-            if self.traffic.len() > 200 {
+            if self.traffic.len() > TRAFFIC_MAX {
                 self.traffic.remove(0);
             }
             if self.scroll > 0 && self.live {
@@ -6255,7 +6504,7 @@ impl App {
 
     /// The panel up at start: reopened as it was after a restart that found it open (UPDATE, an install), or shown
     /// when it was run on its own
-    #[cfg(unix)]
+    #[cfg(linux_desk)]
     fn start(&mut self, daemon: bool) {
     // reopened after a restart that found it open (UPDATE, or the service restarted by an install): as it was, full
     // screen too

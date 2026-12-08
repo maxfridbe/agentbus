@@ -169,6 +169,13 @@ pub fn select(cr: &Cr, face: &str, slant: FontSlant, weight: FontWeight) {
     cr.select_font_face(face, slant, weight);
 }
 
+/// The context's face, with a reference of our own. Not cr.font_face(): built without glib (as on Android) cairo-rs
+/// takes none there and still gives one back, and the face was destroyed while in use.
+fn current_face(cr: &Cr) -> cairo::FontFace {
+    // SAFETY: the context's face is alive while the context is; the reference taken here is the one dropped
+    unsafe { cairo::FontFace::from_raw_full(cairo::ffi::cairo_font_face_reference(cairo::ffi::cairo_get_font_face(cr.to_raw_none()))) }
+}
+
 /// The family, slant and weight of the context's face (a face that is not a toy one - Windows' LCARS - is asked
 /// nothing: asking would put it in error)
 fn described(own: &cairo::FontFace) -> (String, FontSlant, FontWeight) {
@@ -197,7 +204,7 @@ thread_local! {
 
 /// Whether the context's current face draws `c` (not the missing-glyph box)
 fn has(cr: &Cr, c: char) -> bool {
-    let face = described(&cr.font_face()).0;
+    let face = described(&current_face(cr)).0;
     let key = (face, c);
     if let Some(v) = HAS.with(|h| h.borrow().get(&key).copied()) {
         return v;
@@ -213,7 +220,7 @@ fn runs(cr: &Cr, s: &str) -> Vec<(Option<&'static str>, String)> {
     if s.is_ascii() {
         return vec![(None, s.to_string())];
     }
-    let own = cr.font_face();
+    let own = current_face(cr);
     let (_, slant, weight) = described(&own);
     for c in s.chars() {
         let face = if c.is_ascii() || has(cr, c) {
@@ -236,7 +243,7 @@ fn runs(cr: &Cr, s: &str) -> Vec<(Option<&'static str>, String)> {
 
 /// show_text with the fallback faces for the characters the current face lacks
 pub fn show_fb(cr: &Cr, s: &str) {
-    let own = cr.font_face();
+    let own = current_face(cr);
     for (face, t) in runs(cr, s) {
         if let Some(f) = face {
             let (_, slant, weight) = described(&own);
@@ -251,7 +258,7 @@ pub fn show_fb(cr: &Cr, s: &str) {
 
 /// The advance of the text as show_fb draws it
 pub fn width_fb(cr: &Cr, s: &str) -> f64 {
-    let own = cr.font_face();
+    let own = current_face(cr);
     let mut w = 0.0;
     for (face, t) in runs(cr, s) {
         if let Some(f) = face {

@@ -1,0 +1,374 @@
+//! The server and keys, typed or pasted into the panel itself: for systems where the bus's files cannot be put in place
+//! by hand or by a script (a phone, a locked-down Windows machine). TEST AND SAVE tries them, writes the same files
+//! setup.sh would (credentials, signing keys, nodes) and starts the panel again.
+
+use super::*;
+
+const NAME: usize = 0;
+const SERVERS: usize = 1;
+const USER: usize = 2;
+const PASS: usize = 3;
+const KEY: usize = 4;
+const WORK_KEY: usize = 5;
+const FIELDS: [(&str, &str, bool); 6] = [
+    ("NAME", "this device is on the bus as panel.<name>", false),
+    ("SERVERS", "one or more addresses, a space between", false),
+    ("USER", "RMQ_USER in credentials", false),
+    ("PASSWORD", "RMQ_PASS in credentials", true),
+    ("SIGNING KEY", "signing.key", true),
+    ("WORK KEY", "signing.work.key, if there is one", true),
+];
+
+#[derive(Default)]
+pub(crate) struct Form {
+    text: [String; 6],
+    focus: usize,
+    caret: usize,
+    only: bool,
+    note: String,
+    busy: bool,
+}
+
+fn read(name: &str) -> String {
+    fs::read_to_string(bus_dir().join(name)).map(|t| t.trim().to_string()).unwrap_or_default()
+}
+
+/// Written for this user alone
+fn write(name: &str, value: &str) -> std::io::Result<()> {
+    let path = bus_dir().join(name);
+    if value.is_empty() {
+        let _ = fs::remove_file(path);
+        return Ok(());
+    }
+    fs::write(&path, format!("{value}\n"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+fn clean_name(n: &str) -> String {
+    let c: String = n.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    c.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-").chars().take(32).collect()
+}
+
+fn servers(text: &str) -> Vec<String> {
+    text.split(|c: char| c.is_whitespace() || c == ',').filter(|s| !s.is_empty()).map(str::to_string).collect()
+}
+
+impl App {
+    pub(crate) fn open_form(&mut self) {
+        let cred = read("credentials");
+        let value = |k: &str| cred.lines().find_map(|l| l.trim().strip_prefix(k)).unwrap_or("").trim().to_string();
+        let nodes: Vec<String> = read("nodes").lines().filter(|l| !l.trim_start().starts_with('#')).filter_map(|l| l.split_whitespace().nth(1).map(str::to_string)).collect();
+        let text = [host_label(), nodes.join(" "), value("RMQ_USER="), value("RMQ_PASS="), read("signing.key"), read("signing.work.key")];
+        self.form = Some(Form { text, focus: SERVERS, caret: 0, only: work_only(), ..Default::default() });
+        self.form_focus(SERVERS);
+        self.menu_open = false;
+        self.viewer = None;
+        self.qa = None;
+        self.needs_redraw = true;
+    }
+
+    fn form_focus(&mut self, i: usize) {
+        if let Some(f) = &mut self.form {
+            f.focus = i.min(FIELDS.len() - 1);
+            f.caret = f.text[f.focus].len();
+        }
+    }
+
+    /// An edit of the line, made on the focused field instead
+    pub(crate) fn form_edit(&mut self, edit: impl FnOnce(&mut App)) {
+        let Some((i, text, caret)) = self.form.as_mut().map(|f| (f.focus, std::mem::take(&mut f.text[f.focus]), f.caret)) else { return };
+        let line = std::mem::replace(&mut self.input, text);
+        let line_caret = std::mem::replace(&mut self.caret, caret);
+        let attach = self.attach.take();
+        let rows = std::mem::take(&mut *self.input_rows.borrow_mut());
+        edit(self);
+        *self.input_rows.borrow_mut() = rows;
+        self.attach = attach;
+        let text = std::mem::replace(&mut self.input, line);
+        let caret = std::mem::replace(&mut self.caret, line_caret);
+        if let Some(f) = &mut self.form {
+            f.text[i] = text.replace(['\n', '\r'], " ");
+            f.caret = caret.min(f.text[i].len());
+        }
+        self.needs_redraw = true;
+    }
+
+    pub(crate) fn form_key(&mut self, ev: KeyEvent) {
+        match ev.keysym {
+            Keysym::Escape => self.form_close(),
+            Keysym::Return | Keysym::KP_Enter | Keysym::Tab | Keysym::Down => {
+                let i = self.form.as_ref().map_or(0, |f| f.focus);
+                self.form_focus((i + 1) % FIELDS.len());
+            }
+            Keysym::Up => {
+                let i = self.form.as_ref().map_or(0, |f| f.focus);
+                self.form_focus((i + FIELDS.len() - 1) % FIELDS.len());
+            }
+            _ => self.form_edit(|app| app.key_inner(ev)),
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Without a bus there is nothing behind the form to go back to
+    pub(crate) fn form_close(&mut self) {
+        if credentials().is_some() {
+            self.form = None;
+            self.osk = false;
+        }
+        self.needs_redraw = true;
+    }
+
+    pub(crate) fn form_click(&mut self, hit: &Hit) {
+        match hit {
+            Hit::BusForm => self.open_form(),
+            Hit::FormField(i) => {
+                self.form_focus(*i);
+                #[cfg(droid)]
+                if !self.osk {
+                    android::keyboard(true);
+                }
+            }
+            Hit::FormPaste(i) => {
+                self.form_focus(*i);
+                if let Some(f) = &mut self.form {
+                    f.text[*i].clear();
+                    f.caret = 0;
+                }
+                self.form_edit(|app| app.paste());
+                if let Some(f) = &mut self.form {
+                    f.text[*i] = f.text[*i].trim().to_string();
+                    f.caret = f.text[*i].len();
+                }
+            }
+            Hit::FormFile => self.form_file(),
+            Hit::FormOnly => {
+                if let Some(f) = &mut self.form {
+                    f.only = !f.only;
+                }
+            }
+            Hit::FormSave => self.form_save(),
+            Hit::FormClose => self.form_close(),
+            _ => {}
+        }
+        self.needs_redraw = true;
+    }
+
+    /// The clipboard holds a whole bus file (setup.sh phone): its fields filled in
+    fn form_file(&mut self) {
+        let line = std::mem::take(&mut self.input);
+        let (caret, attach) = (std::mem::take(&mut self.caret), self.attach.take());
+        self.paste();
+        let pasted = std::mem::replace(&mut self.input, line);
+        self.caret = caret;
+        self.attach = attach;
+        let Some(f) = &mut self.form else { return };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(pasted.trim()) else {
+            f.note = "the clipboard holds no bus file".into();
+            return;
+        };
+        let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+        let nodes: Vec<&str> = v["nodes"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).collect();
+        f.text[SERVERS] = nodes.join(" ");
+        f.text[USER] = s("user");
+        f.text[PASS] = s("pass");
+        f.text[KEY] = s("key");
+        f.text[WORK_KEY] = s("work_key");
+        f.only = s("space_only") == "work";
+        f.caret = f.text[f.focus].len();
+        f.note = "filled in: TEST AND SAVE".into();
+    }
+
+    fn form_save(&mut self) {
+        let Some(f) = &mut self.form else { return };
+        for t in &mut f.text {
+            *t = t.trim().to_string();
+        }
+        let nodes = servers(&f.text[SERVERS]);
+        let keyed = if f.only { !f.text[WORK_KEY].is_empty() || !f.text[KEY].is_empty() } else { !f.text[KEY].is_empty() };
+        if nodes.is_empty() || f.text[USER].is_empty() || f.text[PASS].is_empty() || !keyed {
+            f.note = "needed: a server, a user, a password and a signing key".into();
+            return;
+        }
+        if f.busy {
+            return;
+        }
+        f.busy = true;
+        f.note = "trying...".into();
+        let (user, pass, only, tx) = (f.text[USER].clone(), f.text[PASS].clone(), f.only, self.tx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Tried(try_login(&nodes, &user, &pass, only)));
+        });
+    }
+
+    pub(crate) fn form_tried(&mut self, result: Result<(), String>) {
+        let Some(f) = &mut self.form else { return };
+        f.busy = false;
+        if let Err(why) = result {
+            f.note = format!("no: {why}");
+            play(Snd::Denied);
+            self.needs_redraw = true;
+            return;
+        }
+        let name = clean_name(&f.text[NAME]);
+        let nodes: String = servers(&f.text[SERVERS]).iter().enumerate().map(|(i, s)| format!("node{} {s}\n", i + 1)).collect();
+        // a work-only login keeps one key, and nothing of the personal space
+        let (key, work_key) = if f.only {
+            (String::new(), if f.text[WORK_KEY].is_empty() { f.text[KEY].clone() } else { f.text[WORK_KEY].clone() })
+        } else {
+            (f.text[KEY].clone(), f.text[WORK_KEY].clone())
+        };
+        let written = fs::create_dir_all(bus_dir())
+            .and_then(|_| write("host-label", &name))
+            .and_then(|_| write("nodes", nodes.trim()))
+            .and_then(|_| write("credentials", &format!("RMQ_USER={}\nRMQ_PASS={}", f.text[USER], f.text[PASS])))
+            .and_then(|_| write("signing.key", &key))
+            .and_then(|_| write("signing.work.key", &work_key))
+            .and_then(|_| write("space-only", if f.only { "work" } else { "" }));
+        match written {
+            Ok(()) => {
+                if f.only {
+                    for e in fs::read_dir(inbox_dir(false)).into_iter().flatten().flatten() {
+                        if e.path().extension().is_some_and(|x| x == "jsonl") {
+                            let _ = fs::remove_file(e.path());
+                        }
+                    }
+                }
+                f.note = "saved: starting again".into();
+                #[cfg(api_bus)]
+                sys::restart(self);
+            }
+            Err(e) => f.note = format!("not saved: {e}"),
+        }
+        self.needs_redraw = true;
+    }
+
+    /// The form takes the Fill, as the menu does
+    pub(crate) fn paint_form(&self, cr: &Cr, fx: f64, fy: f64, fw: f64, fh: f64) {
+        let Some(f) = &self.form else { return };
+        let face = LCARS_FONT;
+        let narrow = fw < 520.0;
+        let pad = if narrow { 12.0 } else { 34.0 };
+        let (mx, mw) = (fx + pad, fw - 2.0 * pad);
+        let osk_h = self.osk_h();
+        let _ = cr.save();
+        cr.rectangle(fx, fy, fw, fh);
+        let _ = cr.clip();
+        cr.rectangle(fx, fy, fw, fh);
+        set(cr, BLACK);
+        let _ = cr.fill();
+        font(cr, face, 24.0, false);
+        set(cr, AMBER);
+        cr.move_to(mx, fy + 30.0);
+        let _ = show_m(cr, "SERVER AND KEYS");
+        // six rows share the height the keyboard leaves
+        let room = fh - 40.0 - 100.0 - osk_h;
+        let row = (room / 6.0).clamp(34.0, 62.0);
+        let box_h = (row - 18.0).clamp(24.0, 40.0);
+        let mut y = fy + 40.0;
+        let paste_w = 70.0;
+        for (i, (label, hint, secret)) in FIELDS.iter().enumerate() {
+            font(cr, face, 13.0, false);
+            set(cr, AMBER);
+            cr.move_to(mx, y + 12.0);
+            let _ = show_m(cr, &ellipsize(cr, &format!("{label}  ·  {}", hint.to_uppercase()), mw));
+            let bw = mw - paste_w - GUT;
+            let by = y + 15.0;
+            rounded_corners(cr, mx, by, bw, box_h, [12.0, 0.0, 0.0, 12.0]);
+            set(cr, SURFACE2);
+            let _ = cr.fill_preserve();
+            set(cr, if f.focus == i { AMBER } else { DIM });
+            cr.set_line_width(if f.focus == i { 2.0 } else { 1.0 });
+            let _ = cr.stroke();
+            self.hit(mx, by, bw, box_h, Hit::FormField(i));
+            font(cr, body(), 15.0, false);
+            let shown = if *secret { "•".repeat(f.text[i].chars().count()) } else { f.text[i].clone() };
+            // the end of a long value is what shows (where it is typed)
+            let mut from = 0;
+            while from < shown.len() && text_w(cr, &shown[from..]) > bw - 24.0 {
+                from += shown[from..].chars().next().map_or(1, char::len_utf8);
+            }
+            set(cr, TEXT);
+            cr.move_to(mx + 10.0, by + box_h / 2.0 + 5.0);
+            let _ = show_m(cr, &shown[from..]);
+            if f.focus == i {
+                let before = f.text[i][..f.caret.min(f.text[i].len())].chars().count();
+                let upto: String = shown.chars().take(before).collect();
+                let cx = mx + 10.0 + text_w(cr, upto.get(from.min(upto.len())..).unwrap_or(""));
+                set(cr, AMBER);
+                cr.rectangle(cx, by + 5.0, 2.0, box_h - 10.0);
+                let _ = cr.fill();
+            }
+            self.form_button(cr, mx + mw - paste_w, by, paste_w, box_h, "PASTE", ROSE, Hit::FormPaste(i));
+            y += row;
+        }
+        let mut x = mx;
+        let buttons = [
+            (if f.only { "WORK ONLY: YES" } else { "WORK ONLY: NO" }, if f.only { AMBER } else { LILAC }, Hit::FormOnly),
+            ("PASTE BUS FILE", LILAC, Hit::FormFile),
+            ("KEYS", if self.osk { AMBER } else { LILAC }, Hit::Keys),
+            #[cfg(droid)]
+            ("ANDROID", BLUE, Hit::SystemKeys),
+            ("BACK", BLUE, Hit::FormClose),
+            ("TEST AND SAVE", GREEN, Hit::FormSave),
+        ];
+        let mut by = y + 6.0;
+        font(cr, face, 15.0, false);
+        for (label, color, hit) in buttons {
+            let bw = text_w(cr, label) + 28.0;
+            if x + bw > mx + mw {
+                x = mx;
+                by += 34.0 + GUT;
+            }
+            self.form_button(cr, x, by, bw, 34.0, label, color, hit);
+            x += bw + GUT;
+        }
+        font(cr, body(), 13.0, false);
+        set(cr, AMBER);
+        cr.move_to(mx, by + 52.0);
+        let _ = show_m(cr, &ellipsize(cr, &f.note, mw));
+        if self.osk {
+            self.paint_osk(cr, mx, fy + fh - 6.0 - osk_h, mw);
+        }
+        let _ = cr.restore();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn form_button(&self, cr: &Cr, x: f64, y: f64, w: f64, h: f64, label: &str, color: (f64, f64, f64), hit: Hit) {
+        rounded(cr, x, y, w, h, h / 2.0);
+        set(cr, color);
+        let _ = cr.fill();
+        self.flash_r(cr, x, y, w, h, [h / 2.0; 4]);
+        self.hit(x, y, w, h, hit);
+        font(cr, LCARS_FONT, 15.0, false);
+        set(cr, BLACK);
+        cr.move_to(x + (w - text_w(cr, label)) / 2.0, y + h / 2.0 + 6.0);
+        let _ = show_m(cr, label);
+    }
+}
+
+/// Does one of the servers answer and take the login, in each space it is for?
+fn try_login(nodes: &[String], user: &str, pass: &str, only: bool) -> Result<(), String> {
+    use base64::Engine as _;
+    let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}")));
+    let spaces: &[bool] = if only { &[true] } else { &[false, true] };
+    let mut last = String::from("no server");
+    for node in nodes {
+        let mut answered = Ok(());
+        for work in spaces {
+            if let Err(e) = get_json(node, &format!("/queues/{}?columns=name", space_vhost(*work)), &auth) {
+                answered = Err(format!("{node}, {} space: {e}", if *work { "work" } else { "personal" }));
+                break;
+            }
+        }
+        match answered {
+            Ok(()) => return Ok(()),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}

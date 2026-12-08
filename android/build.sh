@@ -5,10 +5,11 @@
 #
 #   ./build.sh                                   the debug APK
 #   BUILD_TASK=assembleRelease ./build.sh        the release APK (what to install)
-#   BUILD_TASK="testReleaseUnitTest" ./build.sh  the tests
 #
-# Overrides: IMAGE, GRADLE_CACHE_VOLUME, SKIP_IMAGE_BUILD=1, CONTAINER_ENGINE, VERSION_CODE, VERSION_NAME, KEYSTORE_DIR,
-# AGENTBUS_TEST_NODE (a broker for the end-to-end test)
+# The app is the panel itself: first its library is built from ../widget (Rust, Cairo) in a second image (native/).
+#
+# Overrides: IMAGE, NATIVE_IMAGE, ABIS, GRADLE_CACHE_VOLUME, SKIP_IMAGE_BUILD=1, CONTAINER_ENGINE, VERSION_CODE,
+# VERSION_NAME, KEYSTORE_DIR
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -82,6 +83,46 @@ if [ ! -f "$KEYSTORE_FILE" ] || [ ! -f "$KEYSTORE_PROPS" ]; then
         -dname "CN=agentbus"
 fi
 
+# --- The panel's library ---------------------------------------------------
+NATIVE_IMAGE="${NATIVE_IMAGE:-agentbus-native}"
+ABIS="${ABIS:-arm64-v8a x86_64}"
+if [ "${SKIP_IMAGE_BUILD:-0}" != "1" ]; then
+    echo "==> Building the native image: $NATIVE_IMAGE"
+    "$ENGINE" build -t "$NATIVE_IMAGE" native
+fi
+for abi in $ABIS; do
+    case "$abi" in
+        arm64-v8a) target=aarch64-linux-android cairo=arm64 ;;
+        x86_64)    target=x86_64-linux-android cairo=x86_64 ;;
+        *) echo "error: unknown ABI $abi" >&2; exit 1 ;;
+    esac
+    out="apps/agentbus/app/src/main/jniLibs/$abi"
+    mkdir -p "$out"
+    echo "==> Building the panel for $abi"
+    upper="$(echo "$target" | tr 'a-z-' 'A-Z_')"
+    under="$(echo "$target" | tr '-' '_')"
+    "$ENGINE" run --rm \
+        -v "$(cd ../widget && pwd):/widget$ZFLAG" \
+        -v "$(pwd)/$out:/out$ZFLAG" \
+        -v agentbus-cargo-registry:/opt/cargo/registry \
+        -v agentbus-cargo-target:/target \
+        -e "AGENTS_WIDGET_VERSION=$VERSION_NAME" \
+        -e CARGO_TARGET_DIR=/target \
+        -e PKG_CONFIG_ALLOW_CROSS=1 -e PKG_CONFIG_ALL_STATIC=1 -e SYSTEM_DEPS_LINK=static \
+        -e "PKG_CONFIG_LIBDIR=/opt/cairo/$cairo/lib/pkgconfig" \
+        "$NATIVE_IMAGE" bash -c "set -e
+            export CARGO_TARGET_${upper}_LINKER=\$NDK_BIN/${target}26-clang CC_${under}=\$NDK_BIN/${target}26-clang AR_${under}=\$NDK_BIN/llvm-ar
+            cargo build --release --target $target --manifest-path /widget/android/Cargo.toml
+            cp /target/$target/release/libpanel.so /out/"
+done
+
+# the LCARS face (SIL Open Font License), into the app
+FONT=apps/agentbus/app/src/main/assets/fonts/Antonio.ttf
+if [ ! -s "$FONT" ]; then
+    mkdir -p "$(dirname "$FONT")"
+    curl -fsSL -o "$FONT" "https://github.com/google/fonts/raw/main/ofl/antonio/Antonio%5Bwght%5D.ttf"
+fi
+
 storePassword="" keyPassword="" keyAlias=""
 . "$KEYSTORE_PROPS"
 
@@ -104,11 +145,9 @@ for app in "${APPS[@]}"; do
         -e "ORG_GRADLE_PROJECT_appKeystorePassword=$storePassword" \
         -e "ORG_GRADLE_PROJECT_appKeyAlias=$keyAlias" \
         -e "ORG_GRADLE_PROJECT_appKeyPassword=$keyPassword" \
-        ${AGENTBUS_TEST_NODE:+--network host -e "AGENTBUS_TEST_NODE=$AGENTBUS_TEST_NODE"} \
         -w /workspace \
         "$IMAGE" gradle --no-daemon $BUILD_TASK
 
-    case "$BUILD_TASK" in *assemble*) ;; *) continue ;; esac
     mkdir -p "output/$app"
     found=0
     while IFS= read -r apk; do

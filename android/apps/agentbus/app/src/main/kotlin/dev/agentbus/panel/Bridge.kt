@@ -1,0 +1,130 @@
+package dev.agentbus.panel
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.media.AudioAttributes
+import android.media.SoundPool
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import java.io.File
+
+/** What the panel asks of the phone. One for the process, whether the screen is up or only the service. */
+class Bridge private constructor(private val app: Context) {
+    private val main = Handler(Looper.getMainLooper())
+
+    /** the screen, while there is one */
+    var screen: PanelActivity? = null
+
+    private val sounds = SoundPool.Builder().setMaxStreams(4)
+        .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION).build()).build()
+    private val loaded = HashMap<String, Int>()
+    private val volumes = HashMap<Int, Float>()
+
+    private val tick = object : Runnable {
+        override fun run() {
+            main.removeCallbacks(this)
+            if (Native.tick()) screen?.view?.postInvalidateOnAnimation()
+            val wait = Native.wait()
+            if (wait >= 0) main.postDelayed(this, maxOf(wait, 16))
+        }
+    }
+
+    init {
+        sounds.setOnLoadCompleteListener { pool, id, status ->
+            if (status == 0) volumes[id]?.let { pool.play(id, it, it, 1, 0, 1f) }
+        }
+    }
+
+    private fun start() {
+        // the LCARS face, where fontconfig finds it
+        val fonts = File(app.filesDir, "fonts").apply { mkdirs() }
+        for (name in app.assets.list("fonts") ?: emptyArray()) {
+            val out = File(fonts, name)
+            if (!out.exists()) app.assets.open("fonts/$name").use { from -> out.outputStream().use { from.copyTo(it) } }
+        }
+        val model = (Build.MODEL ?: "").lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').take(32)
+        Native.init(this, app.filesDir.path, app.cacheDir.path, model.ifEmpty { "phone" })
+        wake()
+    }
+
+    // ---- called by the panel (from any thread) ----
+
+    fun wake() {
+        main.post(tick)
+    }
+
+    fun clipboard(): String =
+        app.getSystemService(ClipboardManager::class.java).primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(app)?.toString() ?: ""
+
+    fun copy(text: String) {
+        app.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("agent bus", text))
+    }
+
+    fun play(path: String, volume: Float) {
+        main.post {
+            val id = loaded[path]
+            if (id == null) {
+                val new = sounds.load(path, 1)
+                loaded[path] = new
+                volumes[new] = volume
+            } else {
+                volumes[id] = volume
+                sounds.play(id, volume, volume, 1, 0, 1f)
+            }
+        }
+    }
+
+    fun voice() {
+        main.post { screen?.voice() }
+    }
+
+    fun keyboard(show: Boolean) {
+        main.post { screen?.keyboard(show) }
+    }
+
+    fun open(path: String) {
+        main.post { screen?.save(path) }
+    }
+
+    fun hide() {
+        main.post { screen?.moveTaskToBack(true) }
+    }
+
+    fun restart() {
+        main.post {
+            val intent = Intent.makeRestartActivityTask(app.packageManager.getLaunchIntentForPackage(app.packageName)!!.component)
+            app.startActivity(intent)
+            Runtime.getRuntime().exit(0)
+        }
+    }
+
+    /** A message arrived: a notification, unless the panel is on screen */
+    fun tell(title: String, body: String) {
+        main.post {
+            if (screen?.onScreen == true) return@post
+            val manager = app.getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(NotificationChannel("messages", "Messages", NotificationManager.IMPORTANCE_HIGH))
+            val open = PendingIntent.getActivity(app, 0, Intent(app, PanelActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+            val note = Notification.Builder(app, "messages").setSmallIcon(R.drawable.small).setContentTitle(title).setContentText(body)
+                .setStyle(Notification.BigTextStyle().bigText(body)).setContentIntent(open).setAutoCancel(true).build()
+            manager.notify(2 + (title.hashCode() and 0xffff), note)
+        }
+    }
+
+    companion object {
+        private var one: Bridge? = null
+
+        /** The panel, started on first use (main thread) */
+        fun get(context: Context): Bridge = one ?: Bridge(context.applicationContext).also {
+            one = it
+            it.start()
+        }
+    }
+}

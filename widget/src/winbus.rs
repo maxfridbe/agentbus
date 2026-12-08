@@ -1,9 +1,12 @@
-//! The bus on Windows, where its scripts (bash, python) are not: over the RabbitMQ management API alone. The panel's
+//! The bus where its scripts (bash, python) are not (Windows, Android): over the RabbitMQ management API alone. The panel's
 //! inbox is a queue read every second and deleted when the panel closes (the broker drops one unread for 2 minutes);
 //! messages are signed and checked as rmq_lib.sh does.
 
 use std::ffi::OsStr;
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
+#[cfg(windows)]
 use std::os::windows::process::ExitStatusExt;
 use std::process::{ExitStatus, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,7 +35,7 @@ fn api(method: &str, path: &str, body: Option<&serde_json::Value>) -> Result<ser
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).timeout_connect(Some(Duration::from_secs(3))).build().into();
     let mut last = String::from("no nodes listed");
     for (_, ip) in nodes() {
-        let url = format!("http://{ip}:15672/api{path}");
+        let url = api_url(&ip, path);
         let text = body.map(|b| b.to_string()).unwrap_or_default();
         let sent = match method {
             "GET" => agent.get(&url).header("Authorization", &auth).call(),
@@ -74,7 +77,9 @@ fn sign(key: &str, ts: &str, routing_key: &str, body: &[u8]) -> String {
 /// A queue of ours, bound to the exchange by `binding`
 fn declare(work: bool, name: &str, binding: &str) -> Result<(), String> {
     let vh = space_vhost(work);
-    let args = serde_json::json!({"x-expires": 120000, "x-queue-type": "classic", "agent-host": host_label(), "agent-dir": home().display().to_string(), "agent-kind": "user"});
+    // (a phone sleeps: its inbox is kept an hour unread, not two minutes)
+    let expires = if cfg!(droid) && name.starts_with("panel.") { 3_600_000 } else { 120_000 };
+    let args = serde_json::json!({"x-expires": expires, "x-queue-type": "classic", "agent-host": host_label(), "agent-dir": home().display().to_string(), "agent-kind": "user"});
     api("PUT", &format!("/queues/{vh}/{name}"), Some(&serde_json::json!({"durable": true, "auto_delete": false, "arguments": args})))?;
     api("POST", &format!("/bindings/{vh}/e/agents/q/{name}"), Some(&serde_json::json!({"routing_key": binding})))?;
     let mut mine = MINE.lock().unwrap();
@@ -199,7 +204,7 @@ fn matches(pattern: &[&str], name: &[&str]) -> bool {
 
 /// pubsub_pub.sh: the text, or a file's contents, signed, to every inbox the pattern matches, and once to the history
 pub(crate) fn publish(work: bool, pattern: &str, what: &OsStr, from: &str) -> Output {
-    let done = |ok: bool, out: String, err: String| Output { status: ExitStatus::from_raw(if ok { 0 } else { 1 }), stdout: out.into_bytes(), stderr: err.into_bytes() };
+    let done = |ok: bool, out: String, err: String| Output { status: ExitStatus::from_raw(if ok { 0 } else if cfg!(unix) { 256 } else { 1 }), stdout: out.into_bytes(), stderr: err.into_bytes() };
     let fail = |e: String| done(false, String::new(), e);
     let path = std::path::Path::new(what);
     let (body, kind) = if path.is_file() {

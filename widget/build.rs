@@ -4,6 +4,19 @@
 use std::process::Command;
 
 fn main() {
+    // linux_desk: the Wayland panel with the bus's scripts. api_bus: no scripts, the management API (Windows, Android).
+    for c in ["linux_desk", "api_bus", "droid"] {
+        println!("cargo:rustc-check-cfg=cfg({c})");
+    }
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let cfgs: &[&str] = match os.as_str() {
+        "windows" => &["api_bus"],
+        "android" => &["api_bus", "droid"],
+        _ => &["linux_desk"],
+    };
+    for c in cfgs {
+        println!("cargo:rustc-cfg={c}");
+    }
     println!("cargo:rerun-if-env-changed=AGENTS_WIDGET_VERSION");
     for f in ["../.git/logs/HEAD", "../.git/refs/tags"] {
         if std::path::Path::new(f).exists() {
