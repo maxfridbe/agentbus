@@ -76,6 +76,18 @@ class PanelActivity : Activity() {
 
     private var recognizer: SpeechRecognizer? = null
 
+    /** Why listening in place failed, once it has: from then on TALK uses the phone's own speech dialog */
+    private var inPlaceError: Int? = null
+
+    private fun dialog() {
+        try {
+            startActivityForResult(asked(), 4)
+        } catch (e: ActivityNotFoundException) {
+            val why = inPlaceError?.let { "error $it: " } ?: ""
+            heard(false, "${why}this phone has no speech to text")
+        }
+    }
+
     private fun asked() = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
 
     /** What was heard, or why nothing was, handed to the panel */
@@ -86,8 +98,8 @@ class PanelActivity : Activity() {
     }
 
     /**
-     * TALK: the phone's speech to text, listening in place (its own dialog when it offers no service to do that). The
-     * words go on the line, to be read before they are sent.
+     * TALK: the phone's speech to text, listening in place (its own dialog when it offers no service to do that, or the
+     * service fails). The words go on the line, to be read before they are sent.
      */
     fun voice(start: Boolean) {
         if (!start) {
@@ -99,12 +111,8 @@ class PanelActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 5)
             return
         }
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            try {
-                startActivityForResult(asked(), 4)
-            } catch (e: ActivityNotFoundException) {
-                heard(false, "this phone has no speech to text")
-            }
+        if (inPlaceError != null || !SpeechRecognizer.isRecognitionAvailable(this)) {
+            dialog()
             return
         }
         recognizer?.destroy()
@@ -118,8 +126,12 @@ class PanelActivity : Activity() {
                     when (error) {
                         SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> heard(true, "")
                         SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> heard(false, "speech to text needs the network")
-                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> heard(false, "speech to text was refused the microphone (check the permissions of this app and of the phone's speech service)")
-                        else -> heard(false, "speech to text failed (error $error)")
+                        else -> {
+                            inPlaceError = error
+                            recognizer?.destroy()
+                            recognizer = null
+                            dialog()
+                        }
                     }
                 }
 
