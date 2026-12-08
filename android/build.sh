@@ -101,7 +101,10 @@ for abi in $ABIS; do
     echo "==> Building the panel for $abi"
     upper="$(echo "$target" | tr 'a-z-' 'A-Z_')"
     under="$(echo "$target" | tr '-' '_')"
-    "$ENGINE" run --rm \
+    # whisper.cpp (TALK): for phones of 2018 on (dot product), which the app checks before using it
+    ggml="-e GGML_NATIVE=OFF"
+    [ "$abi" = arm64-v8a ] && ggml="$ggml -e GGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16"
+    "$ENGINE" run --rm $ggml \
         -v "$(cd ../widget && pwd):/widget$ZFLAG" \
         -v "$(pwd)/$out:/out$ZFLAG" \
         -v agentbus-cargo-registry:/opt/cargo/registry \
@@ -112,8 +115,12 @@ for abi in $ABIS; do
         -e "PKG_CONFIG_LIBDIR=/opt/cairo/$cairo/lib/pkgconfig" \
         "$NATIVE_IMAGE" bash -c "set -e
             export CARGO_TARGET_${upper}_LINKER=\$NDK_BIN/${target}26-clang CC_${under}=\$NDK_BIN/${target}26-clang AR_${under}=\$NDK_BIN/llvm-ar
+            printf 'set(ANDROID_ABI $abi)\nset(ANDROID_PLATFORM android-26)\nset(ANDROID_STL c++_shared)\ninclude(%s/build/cmake/android.toolchain.cmake)\n' \$NDK > /tmp/toolchain.cmake
+            export CMAKE_TOOLCHAIN_FILE=/tmp/toolchain.cmake
+            sysroot=\$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot
+            export BINDGEN_EXTRA_CLANG_ARGS=\"--target=${target}26 --sysroot=\$sysroot\"
             cargo build --release --target $target --manifest-path /widget/android/Cargo.toml
-            cp /target/$target/release/libpanel.so /out/"
+            cp /target/$target/release/libpanel.so \$sysroot/usr/lib/$target/libc++_shared.so /out/"
 done
 
 # the LCARS face (SIL Open Font License), into the app

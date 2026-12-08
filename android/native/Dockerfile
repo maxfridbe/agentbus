@@ -2,7 +2,7 @@
 # for phones (arm64) and the emulator (x86_64). On top of the AndroidBase image (../docker).
 FROM androidbase-builder
 
-RUN apt-get update && apt-get install -y --no-install-recommends python3-pip ninja-build pkg-config gperf xz-utils curl ca-certificates build-essential git && \
+RUN apt-get update && apt-get install -y --no-install-recommends python3-pip ninja-build pkg-config gperf xz-utils curl ca-certificates build-essential git cmake libclang-dev && \
     pip3 install meson==1.6.1 && rm -rf /var/lib/apt/lists/*
 
 ENV NDK_VERSION=26.3.11579264

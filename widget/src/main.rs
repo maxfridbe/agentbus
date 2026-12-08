@@ -34,11 +34,13 @@ use win::{plat_main, wake, KeyEvent, Plat, Sender};
 #[cfg(windows)]
 use win as sys;
 #[cfg(droid)]
+mod ears;
+#[cfg(droid)]
 pub(crate) mod android;
 #[cfg(droid)]
 use android as sys;
 #[cfg(droid)]
-use android::{plat_main, wake, KeyEvent, Plat, Sender};
+use android::{plat_main, KeyEvent, Plat, Sender};
 mod busform;
 use xkeysym::Keysym;
 
@@ -1592,6 +1594,9 @@ impl App {
     #[cfg(droid)]
     fn start_talk(&mut self, r: (f64, f64, f64, f64)) {
         self.light(Some(r));
+        if self.transcribing {
+            return;
+        }
         if self.listening.take().is_some() {
             // a second press: that is all of it
             android::voice(false);
@@ -1732,14 +1737,14 @@ impl App {
     /// sttme's HUD (waveform.rs) above TALK while it listens or hears: an obsidian capsule with an amber edge that
     /// brightens with the voice, the pulsing beacon, the divider tick, 34 scrolling bars
     fn paint_trace(&self, cr: &Cr, cx: f64, bottom: f64) {
-        if self.talk.is_none() && !self.transcribing {
+        if self.talk.is_none() && self.listening.is_none() && !self.transcribing {
             return;
         }
         let tr = self.trace.lock().unwrap().clone();
         let (w, h) = (320.0, 62.0);
         let (x, y) = (cx - w / 2.0, bottom - h - 10.0);
         let voice = tr.level as f64;
-        let t = self.talk.as_ref().map(|t| t.at.elapsed().as_secs_f64()).unwrap_or(0.0);
+        let t = self.talk.as_ref().map(|t| t.at).or(self.listening).map_or(0.0, |at| at.elapsed().as_secs_f64());
         let pulse = 0.5 + 0.5 * (t * std::f64::consts::TAU * 1.2).sin();
         rounded(cr, x, y, w, h, h / 2.0);
         cr.set_source_rgba(16.0 / 255.0, 20.0 / 255.0, 30.0 / 255.0, 0.94);
@@ -3202,9 +3207,11 @@ impl App {
             (fx, fy, fw, fh)
         };
         let (mx, mw) = (fx + 28.0, fw - 56.0);
+        // (a narrow line keeps less of itself for margins)
+        let ipad = if mw < 300.0 { 10.0 } else { 22.0 };
         let [talk_bw, keys_bw, send_bw] = line_buttons(mw, !self.sttme.is_empty(), self.has_touch() || self.osk);
         let line_w = [talk_bw, keys_bw, send_bw].iter().filter(|w| **w > 0.0).fold(mw, |left, w| left - w - GUT);
-        let (_, input_h) = self.input_layout(cr, line_w - 44.0);
+        let (_, input_h) = self.input_layout(cr, line_w - 2.0 * ipad);
         let osk_h = self.osk_h();
         let input_y = fy + fh - input_h - 16.0 - osk_h;
         let attach_h = if self.attach.is_some() { 64.0 } else { 0.0 };
@@ -3406,7 +3413,7 @@ impl App {
         // it; the on-screen keyboard under it when shown
         let (send_w, keys_w, talk_w) = (send_bw, keys_bw, talk_bw);
         let iw = line_w;
-        let (ilines, ih) = self.input_layout(cr, iw - 44.0);
+        let (ilines, ih) = self.input_layout(cr, iw - 2.0 * ipad);
         let iy = fy + fh - 16.0 - ih - osk_h;
         if self.osk {
             self.paint_osk(cr, mx, fy + fh - 10.0 - osk_h, mw);
@@ -3428,16 +3435,16 @@ impl App {
             for (a, b) in &ilines {
                 let row = &self.input[*a..*b];
                 set(cr, TEXT);
-                cr.move_to(mx + 22.0, ly);
+                cr.move_to(mx + ipad, ly);
                 let _ = show_m(cr, row);
                 // each character boundary's x (for clicks and Up/Down)
-                let mut bounds = vec![(*a, mx + 22.0)];
+                let mut bounds = vec![(*a, mx + ipad)];
                 for (k, ch) in row.char_indices() {
                     let end = k + ch.len_utf8();
-                    bounds.push((a + end, mx + 22.0 + text_w(cr, &row[..end])));
+                    bounds.push((a + end, mx + ipad + text_w(cr, &row[..end])));
                 }
                 if *a <= c && c <= *b {
-                    let cx = mx + 22.0 + text_w(cr, &row[..c - a]);
+                    let cx = mx + ipad + text_w(cr, &row[..c - a]);
                     set(cr, chrome);
                     cr.rectangle(cx, ly - 16.0, 2.0, 20.0);
                     let _ = cr.fill();
@@ -3449,17 +3456,17 @@ impl App {
         } else if self.focused && self.kb_focus {
             // focused and empty: no placeholder, the caret waits
             set(cr, chrome);
-            cr.rectangle(mx + 22.0, iy + 10.0, 2.0, 20.0);
+            cr.rectangle(mx + ipad, iy + 10.0, 2.0, 20.0);
             let _ = cr.fill();
-            *self.input_rows.borrow_mut() = vec![(iy, iy + ih, vec![(0, mx + 22.0)])];
+            *self.input_rows.borrow_mut() = vec![(iy, iy + ih, vec![(0, mx + ipad)])];
         } else {
             self.input_rows.borrow_mut().clear();
             font(cr, face, 16.0, false);
             set(cr, DIM);
             // (a phone has none of the desktop's keys)
             let hint = if cfg!(droid) { "MESSAGE" } else if self.focused { "TYPE  ·  ENTER SENDS  ·  SHIFT+ENTER NEW LINE  ·  CTRL+V PASTES" } else { "SUPER+Z OR CLICK TO ANSWER" };
-            cr.move_to(mx + 22.0, iy + 26.0);
-            let _ = show_m(cr, &ellipsize(cr, hint, iw - 44.0));
+            cr.move_to(mx + ipad, iy + 26.0);
+            let _ = show_m(cr, &ellipsize(cr, hint, iw - 2.0 * ipad));
         }
         let mut sx = mx + iw + GUT;
         // (small buttons take smaller names)
@@ -3479,8 +3486,14 @@ impl App {
             cr.move_to(sx + (talk_w - text_w(cr, tl)) / 2.0, iy + ih / 2.0 + 7.0);
             let _ = show_m(cr, tl);
             // sttme's trace, over the messages just above TALK
-            let cx = (sx + talk_w / 2.0).clamp(mx + 170.0, (mx + mw - 170.0).max(mx + 170.0));
-            self.paint_trace(cr, cx, iy);
+            // (a pane narrower than the capsule: shrunk to fit it)
+            let k = (mw / 320.0).min(1.0);
+            let cx = if k < 1.0 { mx + mw / 2.0 } else { (sx + talk_w / 2.0).clamp(mx + 170.0, (mx + mw - 170.0).max(mx + 170.0)) };
+            let _ = cr.save();
+            cr.translate(cx, iy);
+            cr.scale(k, k);
+            self.paint_trace(cr, 0.0, 0.0);
+            let _ = cr.restore();
             sx += talk_w + GUT;
         }
         if keys_w > 0.0 {

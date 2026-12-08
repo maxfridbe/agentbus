@@ -19,6 +19,10 @@ object Native {
     external fun resumed(on: Boolean)
     external fun tick(): Boolean
     external fun wait(): Long
+    external fun listen()
+    external fun audio(frame: ShortArray): Boolean
+    external fun listened(model: String)
+    external fun say(text: String)
     external fun heard(ok: Boolean, text: String)
     external fun busFile(text: String)
     external fun leave()

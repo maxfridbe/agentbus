@@ -36,9 +36,9 @@ update an installed app (uninstall first). It is not in the repository.
 
    Then **TEST AND SAVE**.
 
-Beside the line: **TALK** (the phone's speech recognition, which may send the audio to its maker; tap to start, or hold
-and let go; the text waits on the line until you SEND; if listening in place fails, the phone's
-own speech window opens instead), **KEYS** (the panel's own keyboard, with **PASTE**) and **SEND**.
+Beside the line: **TALK** (speech to text on the phone itself: Whisper `base`, as `sttme` runs it on Linux, so the
+audio goes nowhere; hold and let go, or tap and it stops when you do; the first press fetches the model, 148 MB, from
+Hugging Face; the text waits on the line until you SEND), **KEYS** (the panel's own keyboard, with **PASTE**) and **SEND**.
 Tapping the line opens the panel's keyboard; with MENU, **ANDROID INPUT** ON it opens the phone's instead. Back closes
 what is open, then puts the app in the background.
 

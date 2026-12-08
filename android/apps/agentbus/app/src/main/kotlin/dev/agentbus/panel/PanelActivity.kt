@@ -2,14 +2,10 @@ package dev.agentbus.panel
 
 import android.Manifest
 import android.app.Activity
-import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.Toast
@@ -47,6 +43,7 @@ class PanelActivity : Activity() {
 
     override fun onPause() {
         onScreen = false
+        Ears.stop()
         Native.resumed(false)
         super.onPause()
     }
@@ -54,8 +51,6 @@ class PanelActivity : Activity() {
     override fun onDestroy() {
         val bridge = Bridge.get(this)
         if (bridge.screen === this) bridge.screen = null
-        recognizer?.destroy()
-        recognizer = null
         super.onDestroy()
     }
 
@@ -74,36 +69,11 @@ class PanelActivity : Activity() {
         }
     }
 
-    private var recognizer: SpeechRecognizer? = null
-
-    /** Why listening in place failed, once it has: from then on TALK uses the phone's own speech dialog */
-    private var inPlaceError: Int? = null
-
-    private fun dialog() {
-        try {
-            startActivityForResult(asked(), 4)
-        } catch (e: ActivityNotFoundException) {
-            val why = inPlaceError?.let { "error $it: " } ?: ""
-            heard(false, "${why}this phone has no speech to text")
-        }
-    }
-
-    private fun asked() = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-
-    /** What was heard, or why nothing was, handed to the panel */
-    private fun heard(ok: Boolean, text: String) {
-        Native.heard(ok, text)
-        if (!ok) Toast.makeText(this, text, Toast.LENGTH_LONG).show()
-        Bridge.get(this).wake()
-    }
-
-    /**
-     * TALK: the phone's speech to text, listening in place (its own dialog when it offers no service to do that, or the
-     * service fails). The words go on the line, to be read before they are sent.
-     */
+    /** TALK: held, or tapped and left to hear the end of the speech; the words go on the line, to be read first */
     fun voice(start: Boolean) {
         if (!start) {
-            recognizer?.stopListening()
+            // (nothing recording: the panel still waits for an answer)
+            if (!Ears.stop()) heard(true, "")
             return
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -111,40 +81,14 @@ class PanelActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 5)
             return
         }
-        if (inPlaceError != null || !SpeechRecognizer.isRecognitionAvailable(this)) {
-            dialog()
-            return
-        }
-        recognizer?.destroy()
-        recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
-            setRecognitionListener(object : RecognitionListener {
-                override fun onResults(results: Bundle) {
-                    heard(true, results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: "")
-                }
+        Ears.start(this) { heard(false, it) }
+    }
 
-                override fun onError(error: Int) {
-                    when (error) {
-                        SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> heard(true, "")
-                        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> heard(false, "speech to text needs the network")
-                        else -> {
-                            inPlaceError = error
-                            recognizer?.destroy()
-                            recognizer = null
-                            dialog()
-                        }
-                    }
-                }
-
-                override fun onReadyForSpeech(params: Bundle?) {}
-                override fun onBeginningOfSpeech() {}
-                override fun onRmsChanged(rmsdB: Float) {}
-                override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onEndOfSpeech() {}
-                override fun onPartialResults(partialResults: Bundle?) {}
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-            })
-            startListening(asked())
-        }
+    /** Why TALK could not (or that it heard nothing), handed to the panel */
+    private fun heard(ok: Boolean, text: String) {
+        Native.heard(ok, text)
+        if (!ok) Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+        Bridge.get(this).wake()
     }
 
     /** A bus file from the phone's own files */
@@ -159,12 +103,8 @@ class PanelActivity : Activity() {
         startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").putExtra(Intent.EXTRA_TITLE, name), 2)
     }
 
-    @Deprecated("speech and the file pickers")
+    @Deprecated("the file pickers")
     override fun onActivityResult(request: Int, result: Int, data: Intent?) {
-        if (request == 4) {
-            heard(true, data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull() ?: "")
-            return
-        }
         if (result != RESULT_OK) return
         val uri = data?.data ?: return
         if (request == 2) {

@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use jni::objects::{GlobalRef, JByteBuffer, JObject, JString, JValue};
+use jni::objects::{GlobalRef, JByteBuffer, JObject, JShortArray, JString, JValue};
 use jni::sys::{jboolean, jfloat, jint, jlong};
 use jni::{JNIEnv, JavaVM};
 
@@ -24,6 +24,8 @@ struct State {
     size: (u32, u32, f64),
     /// how many characters the keyboard is still composing at the caret
     composing: usize,
+    /// what TALK has recorded so far
+    ear: ears::Ear,
 }
 
 thread_local! {
@@ -232,7 +234,7 @@ fn start(home: &str, cache: &str, name: &str) -> anyhow::Result<()> {
     if credentials().is_none() {
         app.open_form();
     }
-    STATE.with(|s| *s.borrow_mut() = Some(State { app, rx, size: (0, 0, 1.0), composing: 0 }));
+    STATE.with(|s| *s.borrow_mut() = Some(State { app, rx, size: (0, 0, 1.0), composing: 0, ear: Default::default() }));
     Ok(())
 }
 
@@ -427,7 +429,65 @@ pub extern "system" fn Java_dev_agentbus_panel_Native_wait(_: JNIEnv, _: JObject
     with(|s| s.app.wait_time().map_or(-1, |d| d.as_millis() as jlong)).unwrap_or(-1)
 }
 
-/// What the phone's speech recognition made of it (or why not)
+/// TALK: the app starts recording
+#[no_mangle]
+pub extern "system" fn Java_dev_agentbus_panel_Native_listen(_: JNIEnv, _: JObject) {
+    with(|s| {
+        s.ear = ears::Ear::default();
+        *s.app.trace.lock().unwrap() = Trace::default();
+        s.app.needs_redraw = true;
+    });
+}
+
+/// 20 ms of the microphone (16 kHz mono): true when that is enough
+#[no_mangle]
+pub extern "system" fn Java_dev_agentbus_panel_Native_audio(env: JNIEnv, _: JObject, frame: JShortArray) -> jboolean {
+    let mut pcm = vec![0i16; env.get_array_length(&frame).unwrap_or(0).max(0) as usize];
+    if env.get_short_array_region(&frame, 0, &mut pcm).is_err() {
+        return 0;
+    }
+    with(|s| {
+        let (level, enough) = s.ear.hear(&pcm);
+        s.app.trace.lock().unwrap().step(level);
+        s.app.needs_redraw = true;
+        enough as jboolean
+    })
+    .unwrap_or(1)
+}
+
+/// The recording is over: written into words on a thread of its own, with the model the app fetched
+#[no_mangle]
+pub extern "system" fn Java_dev_agentbus_panel_Native_listened(mut env: JNIEnv, _: JObject, model: JString) {
+    let model = PathBuf::from(string(&mut env, &model));
+    with(|s| {
+        let ear = std::mem::take(&mut s.ear);
+        s.app.listening = None;
+        s.app.transcribing = true;
+        s.app.status = "hearing it…".into();
+        s.app.needs_redraw = true;
+        let tx = s.app.tx.clone();
+        std::thread::spawn(move || {
+            let r = match ear.take() {
+                Some(samples) => ears::transcribe(&model, &samples),
+                None => Ok(String::new()),
+            };
+            let _ = tx.send(Msg::Heard(r));
+            wake();
+        });
+    });
+}
+
+/// Something for the status line (the speech model arriving)
+#[no_mangle]
+pub extern "system" fn Java_dev_agentbus_panel_Native_say(mut env: JNIEnv, _: JObject, text: JString) {
+    let text = string(&mut env, &text);
+    with(|s| {
+        s.app.status = text;
+        s.app.needs_redraw = true;
+    });
+}
+
+/// TALK could not (or heard nothing at all)
 #[no_mangle]
 pub extern "system" fn Java_dev_agentbus_panel_Native_heard(mut env: JNIEnv, _: JObject, ok: jboolean, text: JString) {
     let text = string(&mut env, &text);

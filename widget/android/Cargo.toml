@@ -21,6 +21,8 @@ xkeysym = "0.2"
 hmac = "0.12"
 sha2 = "0.10"
 jni = "0.21"
+# TALK: Whisper on the phone (ears.rs), as sttme runs it on Linux
+whisper-rs = "0.16"
 
 [profile.release]
 strip = true
