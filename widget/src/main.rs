@@ -6502,7 +6502,13 @@ impl App {
                     self.status = "heard".into();
                     beep(BEEP_DONE, "done");
                 }
-                Ok(_) => self.status = "heard nothing".into(),
+                Ok(_) => {
+                    self.status = "heard nothing".into();
+                    // (a phone's status line is easy to miss: the end is heard either way, as with sttme)
+                    if cfg!(droid) {
+                        beep(BEEP_DONE, "done");
+                    }
+                }
                 Err(e) => {
                     play(Snd::Denied);
                     self.status = e;

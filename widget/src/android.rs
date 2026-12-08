@@ -435,6 +435,7 @@ pub extern "system" fn Java_dev_agentbus_panel_Native_listen(_: JNIEnv, _: JObje
     with(|s| {
         s.ear = ears::Ear::default();
         *s.app.trace.lock().unwrap() = Trace::default();
+        beep(BEEP_LISTEN, "listen");
         s.app.needs_redraw = true;
     });
 }

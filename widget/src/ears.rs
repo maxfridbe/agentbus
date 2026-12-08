@@ -35,7 +35,8 @@ impl Ear {
         }
         self.sum += sq;
         let rms = (sq / frame.len().max(1) as f64).sqrt();
-        if rms > TALK_RMS * 1.5 {
+        // (the first 0.9 s hold the phone's own listening cue: not taken for the speaker's voice)
+        if rms > TALK_RMS * 1.5 && self.pcm.len() > 14400 {
             (self.spoke, self.quiet) = (true, 0);
         } else {
             self.quiet += 1;
