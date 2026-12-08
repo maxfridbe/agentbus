@@ -919,6 +919,12 @@ const SHIFTED: [(char, char); 21] = [
 ];
 const OSK_GAP: f64 = 6.0;
 
+/// The character boundary nearest a point, in a text box as drawn (each row: its top, its bottom, the boundaries' places)
+fn nearest_caret(rows: &[(f64, f64, Vec<(usize, f64)>)], dx: f64, dy: f64) -> Option<usize> {
+    let row = rows.iter().find(|(y0, y1, _)| dy >= *y0 && dy < *y1).or_else(|| if dy < rows.first()?.0 { rows.first() } else { rows.last() })?;
+    row.2.iter().min_by(|a, c| (a.1 - dx).abs().total_cmp(&(c.1 - dx).abs())).map(|v| v.0)
+}
+
 /// The widths of TALK, KEYS and SEND beside the line (0: not shown), narrower where the pane is
 fn line_buttons(pane: f64, talk: bool, keys: bool) -> [f64; 3] {
     let narrow = |full: f64| if pane < 560.0 { (pane * 0.16).clamp(40.0, 80.0) } else { full };
@@ -1392,6 +1398,8 @@ struct App {
     caret: usize,
     /// the typed rows as last drawn: top, bottom, and each character boundary's offset and x (for clicks, Up/Down)
     input_rows: std::cell::RefCell<Vec<(f64, f64, Vec<(usize, f64)>)>>,
+    /// the same for the QA report's text
+    qa_rows: std::cell::RefCell<Vec<(f64, f64, Vec<(usize, f64)>)>>,
     /// the scale the compositor prefers for the panel (0: not said yet)
     #[cfg_attr(windows, allow(dead_code))]
     frac: f64,
@@ -2094,7 +2102,13 @@ impl App {
             }
             Some(Hit::KeyCaps) => self.osk_caps = !self.osk_caps,
             Some(h @ (Hit::KeyLeft | Hit::KeyRight)) => self.key_action(&h),
-            Some(Hit::QaText) => {}
+            Some(Hit::QaText) => {
+                let (dx, dy) = (x / self.zoom, y / self.zoom);
+                let c = nearest_caret(&self.qa_rows.borrow(), self.fill_lx(dx), dy);
+                if let (Some(q), Some(c)) = (&mut self.qa, c) {
+                    q.caret = c;
+                }
+            }
             Some(Hit::Talk) => {}
             Some(Hit::KeyShift) => self.osk_shift = !self.osk_shift,
             Some(Hit::KeyBack) => self.key_action(&Hit::KeyBack),
@@ -2134,7 +2148,8 @@ impl App {
                 let (dx, dy) = (x / self.zoom, y / self.zoom);
                 self.caret_at(self.fill_lx(dx), dy);
             }
-            None => {}
+            // blank space: the LCARS menu, which has the Fill to itself, stays (the dark one is a popup, and goes)
+            None => self.menu_open = menu_was && self.theme == Theme::Lcars,
             Some(Hit::Menu) => {
                 self.menu_open = !menu_was;
                 if self.menu_open {
@@ -2450,11 +2465,8 @@ impl App {
 
     /// A click in the box: the caret to the nearest character boundary.
     fn caret_at(&mut self, dx: f64, dy: f64) {
-        let rows = self.input_rows.borrow();
-        let Some((_, _, b)) = rows.iter().find(|(y0, y1, _)| dy >= *y0 && dy < *y1).or_else(|| if dy < rows.first().map(|r| r.0).unwrap_or(0.0) { rows.first() } else { rows.last() }) else { return };
-        if let Some(best) = b.iter().min_by(|a, c| (a.1 - dx).abs().total_cmp(&(c.1 - dx).abs())) {
-            let c = best.0;
-            drop(rows);
+        let c = nearest_caret(&self.input_rows.borrow(), dx, dy);
+        if let Some(c) = c {
             self.caret = c;
         }
     }
@@ -4238,6 +4250,17 @@ impl App {
         cr.set_line_width(2.0);
         let _ = cr.stroke();
         self.hit(mx, ty, mw, th, Hit::QaText);
+        // where each character of the report begins, for a click to find
+        let mut places = vec![];
+        for (n, (a, b)) in shown.iter().enumerate() {
+            font(cr, body(), 15.0, false);
+            let row = &q.text[*a..*b];
+            let ends = row.char_indices().map(|(i, c)| i + c.len_utf8());
+            let bounds = std::iter::once(0).chain(ends).map(|end| (a + end, mx + 18.0 + text_w(cr, &row[..end]))).collect();
+            let top = ty + 26.0 + n as f64 * 21.0 - 16.0;
+            places.push((top, top + 21.0, bounds));
+        }
+        *self.qa_rows.borrow_mut() = places;
         if q.text.is_empty() {
             font(cr, face, 15.0, false);
             set(cr, DIM);
@@ -6320,6 +6343,7 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
         frac: 0.0,
         caret: 0,
         input_rows: std::cell::RefCell::new(Vec::new()),
+        qa_rows: Default::default(),
         mark_xf: std::cell::Cell::new((0.0, 0.0, 0.0, 0.0, 0.0)),
         shift: false,
         seen: std::collections::HashMap::new(),
@@ -6750,6 +6774,15 @@ mod talk_tests {
         // a voice-band tone over the same bias
         let r = rms((0..16000).map(|i| -0.53 + 0.1 * (2.0 * std::f64::consts::PI * 300.0 * i as f64 / 16000.0).sin()));
         assert!(r > 0.05, "the voice measured {r}");
+    }
+
+    #[test]
+    fn a_click_finds_the_nearest_place_in_a_text() {
+        let rows = vec![(0.0, 20.0, vec![(0, 10.0), (1, 20.0), (2, 30.0)]), (20.0, 40.0, vec![(3, 10.0), (4, 20.0)])];
+        assert_eq!(nearest_caret(&rows, 22.0, 5.0), Some(1));
+        assert_eq!(nearest_caret(&rows, 100.0, 25.0), Some(4));
+        assert_eq!(nearest_caret(&rows, 0.0, 99.0), Some(3));
+        assert_eq!(nearest_caret(&[], 0.0, 0.0), None);
     }
 
     #[test]
