@@ -38,7 +38,7 @@ It's also a bunch of info for an agent on how to talk to the bus: if you are an 
   - **Keyboard on screen** (KEYS beside SEND, shown with a touch screen; tapping the line on a touch screen opens it):
     a traditional layout - the keys that type square, the controls rounded; BKSP and the caret repeat while held - - BKSP after the numbers, TAB, CAPS, SEND as Enter, two SHIFTs (one
     key: capitals and the shifted symbols), then HIDE, TALK, SPACE, LINE and the caret on the bottom row.
-  - **TALK** (beside KEYS, on the keyboard and in the QA pane; where sttme is installed): hold it and speak - it is
+  - **TALK** (beside KEYS and in the QA pane; where sttme is installed): hold it and speak - it is
     lit white while held, sttme's HUD (the obsidian capsule, the pulsing beacon, 34 live bars) shows above it and its
     LCARS cues play (listening, done; off when sttme's `audio_beeps = false`) - let go and sttme
     (`~/Dev/vibecoding/sttme`) transcribes the words into the line (or the QA report). The recording is

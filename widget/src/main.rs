@@ -1501,7 +1501,7 @@ impl App {
 
     /// The on-screen keyboard, LCARS and traditional: a typewriter's rows (BKSP at the end of the numbers, TAB and CAPS
     /// and the two SHIFTs where a keyboard has them, SEND as its Enter), square keys in the panel's colours, the actions
-    /// in the strong ones; TALK, SPACE, LINE and the caret on the bottom row. Each lights while pressed.
+    /// in the strong ones; PASTE, SPACE and the caret on the bottom row. Each lights while pressed.
     fn paint_osk(&self, cr: &Cr, x: f64, y: f64, w: f64) {
         // (the label, what it does, its width in keys, its colour); a one-character label types itself
         type K = (&'static str, Option<Hit>, f64, (f64, f64, f64));
@@ -1511,12 +1511,8 @@ impl App {
         let row2: Vec<K> = [("CAPS", Some(Hit::KeyCaps), 1.75, if self.osk_caps { TEXT } else { AMBER })].into_iter().chain(["a", "s", "d", "f", "g", "h", "j", "k", "l", ";", "'"].iter().map(|c| ch(c, BLUE))).chain([("ENTER", Some(Hit::KeyEnter), 2.25, ORANGE)]).collect();
         let shift = if self.osk_shift { TEXT } else { AMBER };
         let row3: Vec<K> = [("SHIFT", Some(Hit::KeyShift), 2.25, shift)].into_iter().chain(["z", "x", "c", "v", "b", "n", "m", ",", ".", "/"].iter().map(|c| ch(c, ROSE))).chain([("SHIFT", Some(Hit::KeyShift), 2.75, shift)]).collect();
-        let talk_col = if self.talk.is_some() { TEXT } else if self.transcribing { AMBER } else { GREEN };
-        let mut row4: Vec<K> = vec![("HIDE", Some(Hit::Keys), 2.0, DIM)];
-        if !self.sttme.is_empty() {
-            row4.push((if self.talk.is_some() { "LISTENING" } else if self.transcribing { "HEARING" } else { "TALK" }, Some(Hit::Talk), 2.5, talk_col));
-        }
-        row4.push(("PASTE", Some(Hit::PasteLine), 2.0, ROSE));
+        // (TALK is beside the line and in QA's buttons: not repeated here)
+        let mut row4: Vec<K> = vec![("HIDE", Some(Hit::Keys), 2.0, DIM), ("PASTE", Some(Hit::PasteLine), 2.0, ROSE)];
         let space_w = 15.0 - row4.iter().map(|k| k.2).sum::<f64>() - 2.0;
         row4.push(("SPACE", Some(Hit::Key(" ".into())), space_w, LILAC));
         row4.push(("<", Some(Hit::KeyLeft), 1.0, AMBER));
