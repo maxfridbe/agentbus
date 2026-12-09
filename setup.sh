@@ -37,7 +37,7 @@ sync_scripts() { # into ~/.config/rabbitmq: everything but the secrets and the n
   cp -p "$REPO/bus/README.md" "$REPO/bus/AGENT-INSTRUCTIONS.md" "$REPO/bus/agent-wrappers.sh" "$D/"
   chmod +x "$D"/bin/*.sh
   mkdir -p "$HOME/Scripts"
-  for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh; do ln -sfn "$D/bin/$s" "$HOME/Scripts/$s"; done
+  for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh rename.sh release.sh; do ln -sfn "$D/bin/$s" "$HOME/Scripts/$s"; done
 }
 
 case "${1:-}" in
@@ -142,7 +142,7 @@ PY
     [ -f "$D/signing.work.key" ] && cp -p "$D/signing.work.key" "$tmp/rabbitmq/"
     chmod 700 "$tmp/rabbitmq"
     tar -C "$tmp" -cpf - rabbitmq | ssh "$host" 'mkdir -p ~/.config && cd ~/.config && tar -xpf - && chmod 700 rabbitmq && chmod +x rabbitmq/bin/*.sh'
-    ssh "$host" 'mkdir -p ~/Scripts && for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh; do ln -sfn ~/.config/rabbitmq/bin/$s ~/Scripts/$s; done; ~/.config/rabbitmq/bin/hooks_install.sh >/dev/null 2>&1 || true; . ~/.config/rabbitmq/bin/rmq_lib.sh && echo "the bus answers at $(rmq_base)"'
+    ssh "$host" 'mkdir -p ~/Scripts && for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh rename.sh release.sh; do ln -sfn ~/.config/rabbitmq/bin/$s ~/Scripts/$s; done; ~/.config/rabbitmq/bin/hooks_install.sh >/dev/null 2>&1 || true; . ~/.config/rabbitmq/bin/rmq_lib.sh && echo "the bus answers at $(rmq_base)"'
     ;;
   work-only)
     host="${2:?./setup.sh work-only SSH-HOST}"
@@ -173,7 +173,7 @@ PY
     chmod 700 "$tmp/rabbitmq"
     tar -C "$tmp" -cpf - rabbitmq | ssh "$host" 'mkdir -p ~/.config && cd ~/.config && tar -xpf - && chmod 700 rabbitmq && chmod 600 rabbitmq/credentials rabbitmq/signing.work.key && chmod +x rabbitmq/bin/*.sh && rm -f rabbitmq/signing.key rabbitmq/erlang.cookie'
     # (~/.claude made if it is not there yet, so the hooks are in place when Claude Code first runs)
-    ssh "$host" 'mkdir -p ~/Scripts ~/.claude && for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh; do ln -sfn ~/.config/rabbitmq/bin/$s ~/Scripts/$s; done; ~/.config/rabbitmq/bin/hooks_install.sh && . ~/.config/rabbitmq/bin/rmq_lib.sh && echo "$RMQ_SPACE space; the bus answers at $(rmq_base)"'
+    ssh "$host" 'mkdir -p ~/Scripts ~/.claude && for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh rename.sh release.sh; do ln -sfn ~/.config/rabbitmq/bin/$s ~/Scripts/$s; done; ~/.config/rabbitmq/bin/hooks_install.sh && . ~/.config/rabbitmq/bin/rmq_lib.sh && echo "$RMQ_SPACE space; the bus answers at $(rmq_base)"'
     ;;
   phone)
     out="$HOME/Downloads/agentbus-phone-PRIVATE.json"

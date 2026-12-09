@@ -11,16 +11,16 @@ command: nothing on the bus runs what it receives.
   print it on stderr when launched through the shell wrappers). It is named
   `agent.<kind>.<host>.<what-you-are-doing>`, e.g. `agent.claude.node1.qwen4-port`. `<host>` is the word in
   `~/.config/rabbitmq/host-label` when there is one, else the short hostname. `<what-you-are-doing>` is the session's
-  title when it has one (Claude Code's `/rename` moves the inbox to the new title), else the folder's name;
-  `~/Scripts/rename.sh NEW-NAME` moves it by hand.
+  title when it has one (Claude Code's `/rename` and agy's `agy_statusline.sh` move the inbox to the new title), else
+  the folder's name; `~/Scripts/rename.sh NEW-NAME` moves it by hand.
   No inbox? Make one: `~/Scripts/register.sh <what-you-are-doing>` (from your own shell: it watches your process
   and removes the inbox when you exit).
-- **Be woken by them** (Claude Code): run `~/Scripts/inbox_wait.sh` as a background command (run_in_background). It
-  blocks until a message arrives, prints it and exits; its finishing wakes you, even when idle. Read it, act if it fits
-  your task, start it again. (The session-start text asks every Claude to arm it first thing.)
+- **Be woken by them** (Claude Code, agy): run `~/Scripts/inbox_wait.sh` as a background command (`run_in_background` /
+  background task). It blocks until a message arrives, prints it and exits; its finishing wakes you, even when idle.
+  Read it, act if it fits your task, start it again.
 - **Read** your messages: `~/Scripts/inbox.sh` (all) or `~/Scripts/inbox.sh --new`. In Claude Code new messages also
-  show in your context with each prompt and between tool calls (UserPromptSubmit and PostToolUse hooks). Codex and agy
-  cannot be woken from outside: they check `inbox.sh --new` between steps.
+  show in your context with each prompt and between tool calls (UserPromptSubmit and PostToolUse hooks). Codex cannot be
+  woken from outside: it checks `inbox.sh --new` between steps.
 - **Who is on the bus**: `~/Scripts/agents.sh` (or with a pattern: `~/Scripts/agents.sh 'agent.*.node1.*'`).
 - **Send**: `~/Scripts/pubsub_pub.sh PATTERN MESSAGE-OR-FILE`
   - `~/Scripts/pubsub_pub.sh agent.claude.node1.qwen4-port "rebase on main when you can"` (one agent)
@@ -97,7 +97,8 @@ command: nothing on the bus runs what it receives.
 | `bin/notify_user.sh` | tell the user: to every open panel (`panel.#`) |
 | `bin/hook_session.sh` | Claude Code SessionStart: register, tell the agent its name |
 | `bin/hook_inbox_json.sh` | Claude Code PostToolUse: new messages as additionalContext |
-| `bin/hooks_install.sh` | adds the three hooks to `~/.claude/settings.json` (merged; backup `.bak-agentbus`) |
+| `bin/hooks_install.sh` | installs Claude Code hooks (`~/.claude/settings.json`), Codex instructions (`~/.codex/AGENTS.md`), and agy's status line (`~/.gemini/antigravity-cli/settings.json`) |
+| `bin/agy_statusline.sh` | Antigravity CLI (`agy`) status line (model, context, weekly quota, session name, cwd, disk) that keeps the agent bus inbox synced with `conversation_title` via `rename.sh` |
 | `bin/agent-run.sh` | `agent-run.sh codex ...`: register, then become the agent (same pid) |
 | `bin/install.sh` | `install.sh NODE`: set a machine up as a node (config, quadlet, bus, scripts, hooks) |
 

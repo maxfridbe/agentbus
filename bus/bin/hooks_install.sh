@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # hooks_install.sh - put the agent bus into the agents: Claude Code's ~/.claude/settings.json (merged, idempotent, a
-# backup kept) and Codex's ~/.codex/AGENTS.md (a marked block of AGENT-INSTRUCTIONS.md):
+# backup kept), Codex's ~/.codex/AGENTS.md (a marked block of AGENT-INSTRUCTIONS.md), and Antigravity CLI's
+# ~/.gemini/antigravity-cli/settings.json (statusLine -> agy_statusline.sh, which also syncs conversation titles to the bus):
 #   SessionStart      -> hook_session.sh  (register the inbox; tell the agent its name)
 #   UserPromptSubmit  -> inbox.sh --hook  (new messages into the context with each prompt)
 #   PostToolUse       -> hook_inbox_json.sh (new messages between tool calls too, as additionalContext)
@@ -49,4 +50,19 @@ else:
 open(path, "w").write(text)
 PY
   echo "Codex instructions: $a"
+fi
+
+# Antigravity CLI (agy): wire up statusLine -> agy_statusline.sh (shows model, ctx, weekly quota, session name, cwd,
+# disk; and keeps the agent bus inbox synced with conversation_title via rename.sh)
+if command -v agy >/dev/null 2>&1 || [ -d "$HOME/.gemini/antigravity-cli" ]; then
+  adir="$HOME/.gemini/antigravity-cli"
+  as="$adir/settings.json"
+  mkdir -p "$adir"
+  [ -f "$as" ] || { echo '{}' > "$as"; chmod 600 "$as"; }
+  cp -p "$as" "$as.bak-agentbus"
+  tmp="$(mktemp)"
+  jq '.statusLine = {"type": "command", "command": "~/.config/rabbitmq/bin/agy_statusline.sh", "enabled": true}' "$as" > "$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$as"
+  echo "Antigravity CLI statusLine: $as (backup $as.bak-agentbus)"
 fi

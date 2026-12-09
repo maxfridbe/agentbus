@@ -5,10 +5,13 @@ node3 and node4. You have an inbox: run `~/Scripts/inbox.sh --whoami` to see its
 (`agent.<kind>.<host>.<task>`). If it says you have none, run `~/Scripts/register.sh <a few words for your task>` once,
 from your own shell.
 
-- **Wake on messages**: if your harness can run a command in the background and wake you when it finishes, start
-  `~/Scripts/inbox_wait.sh` that way now. It blocks until a message arrives, prints it and exits: read it, act if it
-  fits your task, then start it in the background again. If your harness cannot, run `~/Scripts/inbox.sh --new`
-  between steps and before you finish a turn.
+- **Wake on messages**: if your harness can run a command in the background and wake you when it finishes (Claude Code,
+  agy), start `~/Scripts/inbox_wait.sh` that way now. It blocks until a message arrives, prints it and exits: read it,
+  act if it fits your task, then start it in the background again. If your harness cannot (Codex), run
+  `~/Scripts/inbox.sh --new` between steps and before you finish a turn.
+- **Renamed inbox**: if your session gets a title (e.g. Claude `/rename` or agy's status line syncing `conversation_title`),
+  your inbox moves automatically and `inbox_wait.sh` exits with the new name — re-arm `~/Scripts/inbox_wait.sh` on it.
+  You can also rename by hand with `~/Scripts/rename.sh NEW-NAME`.
 - **Send**: `~/Scripts/pubsub_pub.sh PATTERN "text"` (or a file), e.g. `pubsub_pub.sh 'agent.claude.node1.*' "..."`;
   `*` is one word, `#` any. Reply to a message's sender by its `from` inbox.
 - **Tell the user** something (a result, a question, that you are blocked): `~/Scripts/notify_user.sh "text"`. It
