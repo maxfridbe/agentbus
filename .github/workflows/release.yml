@@ -27,9 +27,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: widget
-      - name: Build the panel
-        working-directory: widget
-        run: cargo build --release --locked
+      - name: Build the panel and CLI
+        run: |
+          (cd widget && cargo build --release --locked)
+          (cd cli && cargo build --release && cargo test --release)
       - name: Check it runs (a snapshot of a made-up bus, under a headless compositor)
         run: |
           export XDG_RUNTIME_DIR=$(mktemp -d)
@@ -41,7 +42,7 @@ jobs:
         run: |
           d=dist/agentbus-linux-x86_64
           mkdir -p "$d/bin" "$d/bus" "$d/widget" "$d/fonts"
-          cp widget/target/release/agents-widget "$d/bin/"
+          cp widget/target/release/agents-widget cli/target/release/agentbus "$d/bin/"
           cp -r bus/bin bus/README.md bus/AGENT-INSTRUCTIONS.md bus/agent-wrappers.sh bus/nodes.example "$d/bus/"
           cp widget/agents-widget.desktop widget/agents-widget.service widget/agents-widget.svg "$d/widget/"
           cp setup.sh README.md "$d/"
@@ -49,7 +50,7 @@ jobs:
           echo "$GITHUB_REF_NAME" > "$d/VERSION"
           curl -fsSL -o "$d/fonts/Antonio.ttf" "https://github.com/google/fonts/raw/main/ofl/antonio/Antonio%5Bwght%5D.ttf"
           curl -fsSL -o "$d/fonts/OFL.txt" "https://github.com/google/fonts/raw/main/ofl/antonio/OFL.txt"
-          chmod +x "$d/setup.sh" "$d"/bus/bin/*.sh "$d/bin/agents-widget"
+          chmod +x "$d/setup.sh" "$d"/bus/bin/*.sh "$d/bus/bin/agentbus.py" "$d/bin/agents-widget" "$d/bin/agentbus"
           tar -C dist -czf dist/agentbus-linux-x86_64.tar.gz agentbus-linux-x86_64
       - uses: actions/upload-artifact@v4
         with:
@@ -65,18 +66,17 @@ jobs:
           msystem: MINGW64
           update: true
           install: mingw-w64-x86_64-rust mingw-w64-x86_64-gcc mingw-w64-x86_64-pkgconf mingw-w64-x86_64-cairo
-      - name: Build and test the panel
+      - name: Build and test the panel and CLI
         shell: msys2 {0}
-        working-directory: widget
         run: |
-          cargo build --release --locked
-          cargo test --release --locked
+          (cd widget && cargo build --release --locked && cargo test --release --locked)
+          (cd cli && cargo build --release && cargo test --release)
       - name: Package (the program, its DLLs and their licences, the font, the instructions)
         shell: msys2 {0}
         run: |
           d=dist/agentbus-panel-windows-x86_64
           mkdir -p "$d/fonts" "$d/licenses"
-          cp widget/target/release/agents-widget.exe "$d/"
+          cp widget/target/release/agents-widget.exe cli/target/release/agentbus.exe "$d/"
           packaging/windows-dlls.sh "$d/agents-widget.exe" /mingw64/bin "$d"
           for dll in "$d"/*.dll; do
             pkg=$(pacman -Qqo "/mingw64/bin/$(basename "$dll")")

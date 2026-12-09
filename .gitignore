@@ -4,4 +4,5 @@ signing.key
 erlang.cookie
 *.cookie
 widget/target/
+cli/target/
 __pycache__/

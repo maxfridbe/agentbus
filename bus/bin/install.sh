@@ -124,7 +124,7 @@ api PUT /policies/updates/updates-keep '{"pattern": "^agents\\.updates$", "apply
 
 # ---- the scripts where agents look for them ----
 mkdir -p "$HOME/Scripts"
-for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh rename.sh release.sh bus_update.sh; do ln -sfn "$D/bin/$s" "$HOME/Scripts/$s"; done
+for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh rename.sh release.sh bus_update.sh agentbus.sh agentbus.py; do ln -sfn "$D/bin/$s" "$HOME/Scripts/$s"; done
 chmod +x "$D"/bin/*.sh
 
 # ---- codex and agy register through agent-run.sh (shell functions from agent-wrappers.sh) ----

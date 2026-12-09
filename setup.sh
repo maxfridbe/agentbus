@@ -15,6 +15,7 @@
 #                                   `updates-write` kept here only) and derive updates.pub from your signing passphrase.
 #   ./setup.sh publish-update [...] sign and publish bus scripts/docs to the `updates` channel (prompts for passphrase)
 #                                   and notify agents/panels that an update is waiting.
+#   ./setup.sh cli                  build the native Rust `agentbus` CLI into ~/.local/bin and link ~/Scripts/agentbus.
 #   ./setup.sh widget               build agents-widget (Rust) into ~/.local/bin, run it as a user service (its inbox
 #                                   held, replies notified), bind niri's Mod+Z to show and hide it.
 #   ./setup.sh client SSH-HOST      another machine on the bus with no broker of its own (a small one: a tablet): the
@@ -41,7 +42,7 @@ sync_scripts() { # into ~/.config/rabbitmq: everything but the secrets and the n
   cp -p "$REPO/bus/README.md" "$REPO/bus/AGENT-INSTRUCTIONS.md" "$REPO/bus/agent-wrappers.sh" "$D/"
   chmod +x "$D"/bin/*.sh
   mkdir -p "$HOME/Scripts"
-  for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh rename.sh release.sh bus_update.sh; do ln -sfn "$D/bin/$s" "$HOME/Scripts/$s"; done
+  for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh rename.sh release.sh bus_update.sh agentbus.sh agentbus.py; do ln -sfn "$D/bin/$s" "$HOME/Scripts/$s"; done
 }
 
 case "${1:-}" in
@@ -113,6 +114,17 @@ case "${1:-}" in
       fi
     done
     ;;
+  cli)
+    bin="$REPO/bin/agentbus"
+    if [ ! -x "$bin" ]; then
+      (cd "$REPO/cli" && cargo build --release)
+      bin="$REPO/cli/target/release/agentbus"
+    fi
+    mkdir -p "$HOME/.local/bin" "$HOME/Scripts"
+    install -m 755 "$bin" "$HOME/.local/bin/agentbus"
+    ln -sfn "$HOME/.local/bin/agentbus" "$HOME/Scripts/agentbus"
+    echo "agentbus installed at ~/.local/bin/agentbus (linked to ~/Scripts/agentbus)"
+    ;;
   widget)
     # a release download has the panel built (bin/agents-widget); a checkout builds it (Rust)
     bin="$REPO/bin/agents-widget"
@@ -175,7 +187,7 @@ PY
     [ -f "$D/updates.pub" ] && cp -p "$D/updates.pub" "$tmp/rabbitmq/"
     chmod 700 "$tmp/rabbitmq"
     tar -C "$tmp" -cpf - rabbitmq | ssh "$host" 'mkdir -p ~/.config && cd ~/.config && tar -xpf - && chmod 700 rabbitmq && chmod +x rabbitmq/bin/*.sh'
-    ssh "$host" 'mkdir -p ~/Scripts && for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh rename.sh release.sh bus_update.sh; do ln -sfn ~/.config/rabbitmq/bin/$s ~/Scripts/$s; done; ~/.config/rabbitmq/bin/hooks_install.sh >/dev/null 2>&1 || true; . ~/.config/rabbitmq/bin/rmq_lib.sh && echo "the bus answers at $(rmq_base)"'
+    ssh "$host" 'mkdir -p ~/Scripts && for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh rename.sh release.sh bus_update.sh agentbus.sh agentbus.py; do ln -sfn ~/.config/rabbitmq/bin/$s ~/Scripts/$s; done; ~/.config/rabbitmq/bin/hooks_install.sh >/dev/null 2>&1 || true; . ~/.config/rabbitmq/bin/rmq_lib.sh && echo "the bus answers at $(rmq_base)"'
     ;;
   work-only)
     host="${2:?./setup.sh work-only SSH-HOST}"
@@ -208,7 +220,7 @@ PY
     chmod 700 "$tmp/rabbitmq"
     tar -C "$tmp" -cpf - rabbitmq | ssh "$host" 'mkdir -p ~/.config && cd ~/.config && tar -xpf - && chmod 700 rabbitmq && chmod 600 rabbitmq/credentials rabbitmq/signing.work.key && chmod +x rabbitmq/bin/*.sh && rm -f rabbitmq/signing.key rabbitmq/erlang.cookie'
     # (~/.claude made if it is not there yet, so the hooks are in place when Claude Code first runs)
-    ssh "$host" 'mkdir -p ~/Scripts ~/.claude && for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh rename.sh release.sh bus_update.sh; do ln -sfn ~/.config/rabbitmq/bin/$s ~/Scripts/$s; done; ~/.config/rabbitmq/bin/hooks_install.sh && . ~/.config/rabbitmq/bin/rmq_lib.sh && echo "$RMQ_SPACE space; the bus answers at $(rmq_base)"'
+    ssh "$host" 'mkdir -p ~/Scripts ~/.claude && for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh rename.sh release.sh bus_update.sh agentbus.sh agentbus.py; do ln -sfn ~/.config/rabbitmq/bin/$s ~/Scripts/$s; done; ~/.config/rabbitmq/bin/hooks_install.sh && . ~/.config/rabbitmq/bin/rmq_lib.sh && echo "$RMQ_SPACE space; the bus answers at $(rmq_base)"'
     ;;
   phone)
     out="$HOME/Downloads/agentbus-phone-PRIVATE.json"

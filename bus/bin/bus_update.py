@@ -54,7 +54,7 @@ ALLOWED_TOP = {"README.md", "AGENT-INSTRUCTIONS.md", "agent-wrappers.sh"}
 SCRIPTS_LINKS = [
     "register.sh", "pubsub_pub.sh", "inbox.sh", "inbox_wait.sh",
     "agents.sh", "notify_user.sh", "bugs.sh", "rename.sh",
-    "release.sh", "bus_update.sh",
+    "release.sh", "bus_update.sh", "agentbus.sh", "agentbus.py",
 ]
 
 # ---- Pure-Python RFC 8032 Ed25519 (stdlib only, works on Python 3.8+) ------------------------------------------------

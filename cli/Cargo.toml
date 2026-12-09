@@ -1,0 +1,18 @@
+[package]
+name = "agentbus"
+version = "0.1.0"
+edition = "2021"
+description = "Unified native CLI for the agent bus (Linux and Windows)"
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+hmac = "0.12"
+serde_json = "1.0"
+sha2 = "0.10"
+ureq = { version = "3.2.0", default-features = false }
+
+[profile.release]
+strip = true
+opt-level = 3
+lto = true
