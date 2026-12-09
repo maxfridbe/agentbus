@@ -114,9 +114,17 @@ api PUT /queues/work/agents.bugs '{"durable": true, "arguments": {"x-queue-type"
 api POST /bindings/work/e/agents/q/agents.bugs '{"routing_key": "bugs.#"}' >/dev/null
 api PUT /policies/work/agents-keep '{"pattern": "^agents\\.(history|bugs)$", "apply-to": "quorum_queues", "definition": {"delivery-limit": -1}, "priority": 10}' >/dev/null || true
 
+# the updates channel: read-only for clients, write-only via updates-write + Ed25519 signature (bus_update.sh)
+api PUT /vhosts/updates '{"description": "signed agentbus updates (read-only for agents)"}' >/dev/null || true
+api PUT /permissions/updates/$RMQ_USER '{"configure": "^update-follow\\.", "write": "^update-follow\\.", "read": "^(updates|agents\\.updates|update-follow\\.)"}' >/dev/null
+api PUT /exchanges/updates/updates '{"type": "topic", "durable": true}' >/dev/null
+api PUT /queues/updates/agents.updates '{"durable": true, "arguments": {"x-queue-type": "quorum", "x-max-length": 12, "x-overflow": "drop-head"}}' >/dev/null || true
+api POST /bindings/updates/e/updates/q/agents.updates '{"routing_key": "update.#"}' >/dev/null
+api PUT /policies/updates/updates-keep '{"pattern": "^agents\\.updates$", "apply-to": "quorum_queues", "definition": {"delivery-limit": -1}, "priority": 10}' >/dev/null || true
+
 # ---- the scripts where agents look for them ----
 mkdir -p "$HOME/Scripts"
-for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh release.sh; do ln -sfn "$D/bin/$s" "$HOME/Scripts/$s"; done
+for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh rename.sh release.sh bus_update.sh; do ln -sfn "$D/bin/$s" "$HOME/Scripts/$s"; done
 chmod +x "$D"/bin/*.sh
 
 # ---- codex and agy register through agent-run.sh (shell functions from agent-wrappers.sh) ----

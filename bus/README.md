@@ -94,6 +94,9 @@ command: nothing on the bus runs what it receives.
 | `bin/amqp_consume.py --bind history.# --tap` | (the panel's live view) every message on the bus while it is open |
 | `bin/bugs.sh` (`bugs.py`) | bug reports: file, list, show, status |
 | `bin/release.sh` (`release.py`) | program builds over the bus: `publish NAME FILE` keeps it in `agents.releases` (quorum, last 12); each agents-widget runs `follow agents-widget` and installs a newer build over itself (then shows UPDATE), at once when online, else at its next start; `list`, `fetch` |
+| `bin/bus_update.sh` (`bus_update.py`) | signed agent bus script updates over the read-only `updates` vhost (`agents.updates`): `init` derives `updates.pub` from a passphrase (Ed25519 via scrypt, private key never stored), `publish` signs & streams an update and notifies agents, `fetch`/`follow`/`list` verify and apply |
+| `updates.pub` | public Ed25519 key + scrypt salt used to verify bus updates (not secret; copied to all hosts including `work-only`) |
+| `credentials.updates-write` | RabbitMQ write login for the `updates` vhost (kept only on publishing machine(s), never copied to clients) |
 | `bin/notify_user.sh` | tell the user: to every open panel (`panel.#`) |
 | `bin/hook_session.sh` | Claude Code SessionStart: register, tell the agent its name |
 | `bin/hook_inbox_json.sh` | Claude Code PostToolUse: new messages as additionalContext |
