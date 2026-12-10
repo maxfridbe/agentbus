@@ -1279,12 +1279,56 @@ fn hull_c(cr: &Cr, n_end: f64, h: f64, sw: f64, nh: f64, sh: f64, ro: f64, ri: f
     cr.close_path();
 }
 
+/// Morphing C Hull: at `arm_p == 0` it is the card's L-elbow (west bar with bottom cap, no south arm);
+/// as `arm_p` grows to `1` the bottom elbow bends out and extends the south arm to `s_end`.
+#[allow(clippy::too_many_arguments)]
+fn hull_c_morph(cr: &Cr, n_end: f64, h: f64, sw: f64, nh: f64, sh: f64, ro_top: f64, ri_top: f64, ro_bot: f64, ri_bot: f64, s_end: f64, arm_p: f64) {
+    use std::f64::consts::PI;
+    let ro_top = ro_top.min(h / 2.0);
+    let ri_top = ri_top.min((h - nh) / 2.0).max(0.0);
+    cr.new_path();
+    cr.move_to(ro_top, 0.0);
+    cr.line_to(n_end, 0.0);
+    cr.line_to(n_end, nh);
+    cr.line_to(sw + ri_top, nh);
+    if ri_top > 0.01 {
+        cr.arc_negative(sw + ri_top, nh + ri_top, ri_top, -PI / 2.0, PI);
+    }
+    if arm_p <= 0.01 {
+        let r = sw / 2.0;
+        let yb = (h - r).max(nh + ri_top);
+        cr.line_to(sw, yb);
+        cr.arc(r, yb, r, 0.0, PI);
+    } else {
+        let sh = sh.min((h - nh - ri_top).max(0.0));
+        let ri_bot = ri_bot.min((h - nh - sh - ri_top).max(0.0));
+        let ro_bot = ro_bot.min(h - ro_top).max(0.0);
+        cr.line_to(sw, (h - sh - ri_bot).max(nh + ri_top));
+        if ri_bot > 0.01 {
+            cr.arc_negative(sw + ri_bot, h - sh - ri_bot, ri_bot, PI, PI / 2.0);
+        }
+        cr.line_to(s_end.max(sw + ri_bot), h - sh);
+        cr.line_to(s_end.max(sw + ri_bot), h);
+        cr.line_to(ro_bot, h);
+        if ro_bot > 0.01 {
+            cr.arc(ro_bot, h - ro_bot, ro_bot, PI / 2.0, PI);
+        }
+    }
+    cr.line_to(0.0, ro_top);
+    cr.arc(ro_top, ro_top, ro_top, PI, 1.5 * PI);
+    cr.close_path();
+}
+
 fn ease_out(t: f64) -> f64 {
     1.0 - (1.0 - t).powi(3)
 }
 
 fn ease_in(t: f64) -> f64 {
     t * t * t
+}
+
+fn ease_in_out(t: f64) -> f64 {
+    if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 }
 }
 
 /// A rectangle with its own corner radii: top-left, top-right, bottom-right, bottom-left.
@@ -1657,6 +1701,9 @@ struct ForwardBar {
     scroll: f64,
 }
 
+/// Duration of the LCARS card-to-C viewer expand/retract animation (0.7× of the original 0.42s).
+const VIEWER_ANIM_S: f64 = 0.60;
+
 /// A message or a file opened in the viewer (an LCARS interrupt of the messages' pane)
 struct Viewer {
     title: String,
@@ -1672,9 +1719,12 @@ struct Viewer {
     dragging: bool,
     /// index in `self.cards()` when opened from the message list (for PREV / NEXT)
     msg_idx: Option<usize>,
-    /// card rect in Fill coordinates that the viewer expands out of, and when it opened
+    /// card rect in Fill coordinates that the viewer expands out of, its color, and when it opened
     origin: Option<(f64, f64, f64, f64)>,
+    card_color: Option<(f64, f64, f64)>,
     opened: std::time::Instant,
+    /// when closing started, duration, and `(ep, arm_p)` at that instant so closing reverses smoothly
+    closing: Option<(std::time::Instant, f64, f64, f64)>,
 }
 
 /// The live tap's reader: amqp_consume.py (Linux); a poller of the management API (Windows)
@@ -2732,7 +2782,7 @@ impl App {
     }
 
     fn interrupted(&self) -> bool {
-        self.menu_open || self.viewer.is_some() || self.qa.is_some() || self.form.is_some()
+        self.menu_open || self.qa.is_some() || self.form.is_some()
     }
 
     /// QA: open the pane for the conversation's target, with a picture of the panel as it is now.
@@ -3056,7 +3106,16 @@ impl App {
         } else {
             std::time::Instant::now()
         };
-        self.viewer = Some(Viewer { title, text, image, path: file, size: prev_size, scroll: 0.0, sel: None, dragging: false, msg_idx, origin: if is_nav { None } else { origin }, opened });
+        let card_color = msg_idx.and_then(|idx| {
+            let cards = self.cards();
+            cards.get(idx).map(|c| {
+                let base = self.color_of(&c.from);
+                let k = ((cards.len() - 1 - idx) as f64 * 0.07).min(0.55);
+                let grey = (0.36, 0.36, 0.38);
+                (base.0 + (grey.0 - base.0) * k, base.1 + (grey.1 - base.1) * k, base.2 + (grey.2 - base.2) * k)
+            })
+        });
+        self.viewer = Some(Viewer { title, text, image, path: file, size: prev_size, scroll: 0.0, sel: None, dragging: false, msg_idx, origin: if is_nav { None } else { origin }, card_color, opened, closing: None });
         self.needs_redraw = true;
     }
 
@@ -3431,7 +3490,19 @@ impl App {
     }
 
     fn close_viewer(&mut self) {
-        if self.viewer.take().is_some() {
+        self.forward = None;
+        if self.theme == Theme::Lcars {
+            if let Some(v) = &mut self.viewer {
+                if v.closing.is_none() {
+                    let t = v.opened.elapsed().as_secs_f64().min(VIEWER_ANIM_S);
+                    let start_ep = ease_out((t / 0.50).clamp(0.0, 1.0));
+                    let start_arm_p = ease_out(((t - 0.14) / 0.46).clamp(0.0, 1.0));
+                    let dur = (t * 1.25).clamp(0.24, 0.78);
+                    v.closing = Some((std::time::Instant::now(), dur, start_ep, start_arm_p));
+                    self.needs_redraw = true;
+                }
+            }
+        } else if self.viewer.take().is_some() {
             self.needs_redraw = true;
         }
     }
@@ -4187,12 +4258,15 @@ impl App {
         let _ = cr.save();
         cr.rectangle(fx, fy, (arm_end - fx).max(0.0), fh);
         cr.clip();
+        let whole = (fx, fy, fw, fh);
+        let viewer_closing = self.viewer.as_ref().is_some_and(|v| v.closing.is_some());
+        let closing_idx = if viewer_closing { self.viewer.as_ref().and_then(|v| v.msg_idx) } else { None };
+        if self.viewer.is_none() || viewer_closing {
         let _ = cr.save();
-        self.no_hits.set(away > 0.0);
+        self.no_hits.set(away > 0.0 || viewer_closing);
         cr.translate(away * fw * 1.05, 0.0);
         // LIVE: the traffic in a section of its own, in LIVE's green (the messages laid out inside it); an interrupt
         // still takes the whole Fill
-        let whole = (fx, fy, fw, fh);
         let (fx, fy, fw, fh) = if self.live {
             let (cx, cy, cw, ch) = self.paint_section_north(cr, (fx, fy, fw, fh), GREEN, "ALL PANELS", &[(self.mine_label(), Hit::View(false), LILAC)], "EVERY MESSAGE SENT ON THE BUS");
             (cx - 28.0, cy - 20.0, cw + 56.0, ch + 30.0)
@@ -4296,6 +4370,10 @@ impl App {
             let _ = (text_h, img_h, other_file);
             let card_h = ch;
             let y = bottom - card_h;
+            if closing_idx == Some(n) {
+                bottom = y - 12.0;
+                continue;
+            }
             let newest = n + 1 == cards.len();
             let (mx, mw) = (cx, cw);
             self.hit(mx, y, mw, card_h, Hit::OpenCard(title.clone(), body.clone(), file.clone(), Some(n), Some((mx, y, mw, card_h))));
@@ -4527,8 +4605,9 @@ impl App {
         prof("input");
         let _ = cr.restore();
         self.no_hits.set(false);
+        }
         // the drag handle between the rail and the messages: a grip on hover, the rail's width follows a drag
-        if self.on_handle || self.dragging_rail {
+        if self.viewer.is_none() && (self.on_handle || self.dragging_rail) {
             let gy = fy + fh / 2.0 - 30.0;
             rounded(cr, fx + 3.0, gy, 6.0, 60.0, 3.0);
             set(cr, if self.dragging_rail { TEXT } else { chrome });
@@ -4548,20 +4627,22 @@ impl App {
         } else if self.form.is_some() {
             // (its own hits only: what is under it is covered)
             self.paint_form(cr, fx, fy, fw, fh);
-        } else if self.viewer.is_some() {
-            // Two-phase card-to-C-viewer expansion: other elements fade out while the clicked card expands into the full pane and grows the bottom of the C
-            let vt = self.viewer.as_ref().map(|v| v.opened.elapsed().as_secs_f64()).unwrap_or(1.0);
-            let fade_other = (1.0 - ease_out((vt / 0.14).clamp(0.0, 1.0))).clamp(0.0, 1.0);
-            if fade_other > 0.01 {
-                cr.set_source_rgba(0.0, 0.0, 0.0, 1.0 - fade_other);
-                cr.rectangle(fx, fy, fw, fh);
-                let _ = cr.fill();
-            } else {
-                set(cr, BLACK);
-                cr.rectangle(fx, fy, fw, fh);
-                let _ = cr.fill();
+        } else if let Some(v) = &self.viewer {
+            let vt = v.opened.elapsed().as_secs_f64().min(VIEWER_ANIM_S);
+            if let Some((t0, dur, _, _)) = v.closing {
+                // Fade the background list items in slowly behind the shrinking card so nothing pops at the end
+                let u = (t0.elapsed().as_secs_f64() / dur.max(0.01)).clamp(0.0, 1.0);
+                let bg_in = ease_in_out(((u - 0.15) / 0.85).clamp(0.0, 1.0));
+                let veil = (1.0 - bg_in).clamp(0.0, 1.0);
+                if veil > 0.005 {
+                    cr.set_source_rgba(0.0, 0.0, 0.0, veil);
+                    cr.rectangle(fx, fy, fw, fh);
+                    let _ = cr.fill();
+                }
+                self.no_hits.set(true);
             }
             self.paint_viewer(cr, fx, fy, fw, fh, vt);
+            self.no_hits.set(false);
         } else if self.qa.is_some() && away >= 0.999 {
             // the keyboard under the report when it shows (not while a picture is being marked)
             let kb = self.osk && self.qa.as_ref().is_some_and(|q| q.marking.is_none());
@@ -4884,6 +4965,7 @@ impl App {
         }
         let title = if lcars { v.title.to_uppercase().replace('→', "TO") } else { v.title.clone() };
         let (bx, by, bw, bh);
+        let mut anim_ep = 1.0;
         if lcars {
             let what = if v.image.is_some() {
                 "PICTURE".to_string()
@@ -4893,23 +4975,65 @@ impl App {
             };
             let right_c = mirrored();
             let g = 7.0;
-            let (rail, arm, ro, ri, cap) = (44.0, 30.0, 26.0, 14.0, 30.0);
-            // Expand smoothly from the clicked card's rect into the full pane while growing the bottom arm of the C
-            let ep = ease_out(((t - 0.04) / 0.34).clamp(0.0, 1.0));
-            let arm_p = ease_out(((t - 0.12) / 0.30).clamp(0.0, 1.0));
-            let (efx, efy, efw, efh) = match v.origin {
-                Some((ox, oy, ow, oh)) if ep < 1.0 => (
-                    ox + (fx - ox) * ep,
-                    oy + (fy - oy) * ep,
-                    ow + (fw - ow) * ep,
-                    oh + (fh - oh) * ep,
+            // Morph smoothly from the exact clicked card geometry (L-elbow: 6px bar, 24px head, SURFACE2 body, card color)
+            // into the full LCARS C-viewer (44px rail, 30px arms, chrome color, growing bottom arm) — and ease gently back on close
+            let (ep, arm_p, is_closing) = match v.closing {
+                Some((t0, dur, start_ep, start_arm_p)) => {
+                    let u = (t0.elapsed().as_secs_f64() / dur.max(0.01)).clamp(0.0, 1.0);
+                    let a = start_arm_p * (1.0 - ease_in_out((u / 0.85).clamp(0.0, 1.0)));
+                    let e = start_ep * (1.0 - ease_in_out(u));
+                    (e, a, true)
+                }
+                None => (
+                    ease_out((t / 0.50).clamp(0.0, 1.0)),
+                    ease_out(((t - 0.14) / 0.46).clamp(0.0, 1.0)),
+                    false,
                 ),
-                _ => (fx, fy, fw, fh),
             };
-            let (sx, sy, sww, shh) = (efx + g, efy + g, (efw - 2.0 * g).max(rail + cap + 20.0), (efh - 2.0 * g).max(2.0 * arm + 24.0));
-            let col = self.chrome_now();
-            let end = sww - cap - GUT;
-            let south_min = (rail + ri).min(end);
+            anim_ep = ep;
+            let target_rect = (fx + g, fy + g, (fw - 2.0 * g).max(80.0), (fh - 2.0 * g).max(80.0));
+            let origin_rect = v.origin.unwrap_or((fx + fw * 0.12, fy + fh * 0.25, fw * 0.76, fh * 0.50));
+            let (sx, sy, sww, shh) = if ep < 1.0 {
+                (
+                    origin_rect.0 + (target_rect.0 - origin_rect.0) * ep,
+                    origin_rect.1 + (target_rect.1 - origin_rect.1) * ep,
+                    origin_rect.2 + (target_rect.2 - origin_rect.2) * ep,
+                    origin_rect.3 + (target_rect.3 - origin_rect.3) * ep,
+                )
+            } else {
+                target_rect
+            };
+            let rail = GUT + (44.0 - GUT) * ep;
+            let arm = 24.0 + (30.0 - 24.0) * ep;
+            let sh_arm = 30.0 * arm_p;
+            let ro_top = 14.4 + (26.0 - 14.4) * ep;
+            let ri_top = 8.4 + (14.0 - 8.4) * ep;
+            let ro_bot = (rail / 2.0) + (26.0 - rail / 2.0) * arm_p;
+            let ri_bot = 14.0 * arm_p;
+            let cap = (arm / 2.0) + (30.0 - arm / 2.0) * ep;
+            let cap_gap = GUT * ep;
+            let chrome_c = self.chrome_now();
+            let col = match v.card_color {
+                Some(cc) if ep < 1.0 => (
+                    cc.0 + (chrome_c.0 - cc.0) * ep,
+                    cc.1 + (chrome_c.1 - cc.1) * ep,
+                    cc.2 + (chrome_c.2 - cc.2) * ep,
+                ),
+                _ => chrome_c,
+            };
+            // Card body surface (SURFACE2) darkens smoothly into the viewer's BLACK background
+            if ep < 0.99 {
+                let bg_k = 1.0 - ep;
+                set(cr, (SURFACE2.0 * bg_k, SURFACE2.1 * bg_k, SURFACE2.2 * bg_k));
+                if right_c {
+                    rounded_corners(cr, sx, sy + arm, (sww - rail).max(0.0), (shh - arm - sh_arm).max(0.0), [0.0, 0.0, 0.0, 10.0 * bg_k]);
+                } else {
+                    rounded_corners(cr, sx + rail, sy + arm, (sww - rail).max(0.0), (shh - arm - sh_arm).max(0.0), [0.0, 0.0, 10.0 * bg_k, 0.0]);
+                }
+                let _ = cr.fill();
+            }
+            let end = (sww - cap - cap_gap).max(rail + ri_top);
+            let south_min = (rail + ri_bot).min(end);
             let south_end = south_min + (end - south_min) * arm_p;
             let _ = cr.save();
             if right_c {
@@ -4919,100 +5043,120 @@ impl App {
             } else {
                 cr.translate(sx, sy);
             }
-            hull_c(cr, end, shh, rail, arm, arm, ro, ri, south_end);
+            hull_c_morph(cr, end, shh, rail, arm, sh_arm, ro_top, ri_top, ro_bot, ri_bot, south_end, arm_p);
             set(cr, col);
             let _ = cr.fill();
             pill_right(cr, sww - cap, 0.0, cap, arm);
             let _ = cr.fill();
-            if arm_p > 0.05 {
-                pill_right(cr, (south_end + GUT).min(sww - cap), shh - arm, cap, arm);
+            if arm_p > 0.08 {
+                let scap = (sh_arm / 2.0).max(cap * arm_p);
+                pill_right(cr, (south_end + cap_gap).min(sww - scap), shh - sh_arm, scap, sh_arm);
                 let _ = cr.fill();
             }
             let _ = cr.restore();
 
+            let show_controls = !is_closing && ep > 0.65;
+            let show_south = arm_p > 0.03;
             font(cr, LCARS_FONT, 16.0, false);
             if right_c {
                 // Actions on north arm from west cap eastward; title on east side before vertical rail
-                let mut x = sx + cap + GUT;
-                for (label, hit, color) in &controls {
-                    let abw = text_w(cr, label) + 30.0;
-                    set(cr, BLACK);
-                    cr.rectangle(x - GUT, sy, GUT, arm);
-                    let _ = cr.fill();
-                    self.section_action(cr, x, sy, abw, arm, *color, label, hit.clone());
-                    x += abw + GUT;
+                let mut x = sx + cap + cap_gap;
+                if show_controls {
+                    for (label, hit, color) in &controls {
+                        let abw = text_w(cr, label) + 30.0;
+                        set(cr, BLACK);
+                        cr.rectangle(x - GUT, sy, GUT, arm);
+                        let _ = cr.fill();
+                        self.section_action(cr, x, sy, abw, arm, *color, label, hit.clone());
+                        x += abw + GUT;
+                    }
+                    if !controls.is_empty() {
+                        set(cr, BLACK);
+                        cr.rectangle(x - GUT, sy, GUT, arm);
+                        let _ = cr.fill();
+                    }
                 }
-                if !controls.is_empty() {
-                    set(cr, BLACK);
-                    cr.rectangle(x - GUT, sy, GUT, arm);
-                    let _ = cr.fill();
-                }
-                font(cr, LCARS_FONT, 20.0, false);
+                font(cr, LCARS_FONT, 16.0 + 4.0 * ep, false);
                 set(cr, BLACK);
-                let avail_t = (sx + sww - rail - ri - 6.0 - x - 12.0).max(0.0);
+                let avail_t = (sx + sww - rail - ri_top - 6.0 - x - 12.0).max(0.0);
                 let tstr = ellipsize(cr, &title, avail_t);
-                cr.move_to(sx + sww - rail - ri - 6.0 - text_w(cr, &tstr), sy + arm - 7.0);
+                cr.move_to(sx + sww - rail - ri_top - 6.0 - text_w(cr, &tstr), sy + arm - 6.0 - ep);
                 let _ = show_m(cr, &tstr);
-                // FORWARD on south arm at its west end after the cap
-                font(cr, LCARS_FONT, 16.0, false);
-                let fw_btn = text_w(cr, "FORWARD") + 30.0;
-                let (fx0, fy0) = (sx + cap + GUT, sy + shh - arm);
-                set(cr, BLACK);
-                cr.rectangle(fx0 - GUT, fy0, GUT, arm);
-                cr.rectangle(fx0 + fw_btn, fy0, GUT, arm);
-                let _ = cr.fill();
-                self.section_action(cr, fx0, fy0, fw_btn, arm, GREEN, "FORWARD", Hit::ViewForward);
-                font(cr, LCARS_FONT, 15.0, false);
-                set(cr, BLACK);
-                let wstr = ellipsize(cr, &what, (sx + sww - rail - ri - 6.0 - (fx0 + fw_btn + GUT) - 12.0).max(0.0));
-                cr.move_to(sx + sww - rail - ri - 6.0 - text_w(cr, &wstr), sy + shh - 9.0);
-                let _ = show_m(cr, &wstr);
-                (bx, by, bw, bh) = (sx + 14.0, sy + arm + 10.0, sww - rail - 16.0 - 14.0, shh - 2.0 * arm - 20.0);
+                // FORWARD on south arm at its west end after the cap (clipped to the growing/retracting south arm)
+                if show_south {
+                    let _ = cr.save();
+                    cr.rectangle(sx + sww - south_end, sy + shh - sh_arm, south_end, sh_arm);
+                    let _ = cr.clip();
+                    font(cr, LCARS_FONT, 16.0, false);
+                    let fw_btn = text_w(cr, "FORWARD") + 30.0;
+                    let (fx0, fy0) = (sx + cap + GUT, sy + shh - sh_arm);
+                    set(cr, BLACK);
+                    cr.rectangle(fx0 - GUT, fy0, GUT, sh_arm);
+                    cr.rectangle(fx0 + fw_btn, fy0, GUT, sh_arm);
+                    let _ = cr.fill();
+                    self.section_action(cr, fx0, fy0, fw_btn, sh_arm, GREEN, "FORWARD", Hit::ViewForward);
+                    font(cr, LCARS_FONT, 15.0, false);
+                    set(cr, BLACK);
+                    let wstr = ellipsize(cr, &what, (sx + sww - rail - ri_bot - 6.0 - (fx0 + fw_btn + GUT) - 12.0).max(0.0));
+                    cr.move_to(sx + sww - rail - ri_bot - 6.0 - text_w(cr, &wstr), sy + shh - 9.0);
+                    let _ = show_m(cr, &wstr);
+                    let _ = cr.restore();
+                }
+                (bx, by, bw, bh) = (sx + 14.0, sy + arm + 6.0 + 4.0 * ep, (sww - rail - 30.0).max(0.0), (shh - arm - sh_arm - 12.0 - 8.0 * ep).max(0.0));
             } else {
                 let mut x = sx + end;
-                for (label, hit, color) in &controls {
-                    let abw = text_w(cr, label) + 30.0;
-                    x -= abw;
-                    set(cr, BLACK);
-                    cr.rectangle(x + abw, sy, GUT, arm);
-                    let _ = cr.fill();
-                    self.section_action(cr, x, sy, abw, arm, *color, label, hit.clone());
-                    x -= GUT;
+                if show_controls {
+                    for (label, hit, color) in &controls {
+                        let abw = text_w(cr, label) + 30.0;
+                        x -= abw;
+                        set(cr, BLACK);
+                        cr.rectangle(x + abw, sy, GUT, arm);
+                        let _ = cr.fill();
+                        self.section_action(cr, x, sy, abw, arm, *color, label, hit.clone());
+                        x -= GUT;
+                    }
+                    if !controls.is_empty() {
+                        set(cr, BLACK);
+                        cr.rectangle(x, sy, GUT, arm);
+                        let _ = cr.fill();
+                    }
                 }
-                if !controls.is_empty() {
+                font(cr, LCARS_FONT, 16.0 + 4.0 * ep, false);
+                set(cr, BLACK);
+                let tx = sx + rail + ri_top + 6.0;
+                cr.move_to(tx, sy + arm - 6.0 - ep);
+                let _ = show_m(cr, &ellipsize(cr, &title, (x - tx - 12.0).max(0.0)));
+                // FORWARD on south arm at its east end before the cap (clipped to the growing/retracting south arm)
+                if show_south {
+                    let _ = cr.save();
+                    cr.rectangle(sx, sy + shh - sh_arm, south_end, sh_arm);
+                    let _ = cr.clip();
+                    font(cr, LCARS_FONT, 16.0, false);
+                    let fw_btn = text_w(cr, "FORWARD") + 30.0;
+                    let (fx0, fy0) = (sx + end - fw_btn, sy + shh - sh_arm);
                     set(cr, BLACK);
-                    cr.rectangle(x, sy, GUT, arm);
+                    cr.rectangle(fx0 - GUT, fy0, GUT, sh_arm);
+                    cr.rectangle(sx + end, fy0, GUT, sh_arm);
                     let _ = cr.fill();
+                    self.section_action(cr, fx0, fy0, fw_btn, sh_arm, GREEN, "FORWARD", Hit::ViewForward);
+                    font(cr, LCARS_FONT, 15.0, false);
+                    set(cr, BLACK);
+                    cr.move_to(sx + rail + ri_bot + 6.0, sy + shh - 9.0);
+                    let _ = show_m(cr, &ellipsize(cr, &what, (fx0 - GUT - (sx + rail + ri_bot + 6.0) - 12.0).max(0.0)));
+                    let _ = cr.restore();
                 }
-                font(cr, LCARS_FONT, 20.0, false);
-                set(cr, BLACK);
-                cr.move_to(sx + rail + ri + 6.0, sy + arm - 7.0);
-                let _ = show_m(cr, &ellipsize(cr, &title, (x - sx - rail - ri - 18.0).max(0.0)));
-                // FORWARD on south arm at its east end before the cap
-                font(cr, LCARS_FONT, 16.0, false);
-                let fw_btn = text_w(cr, "FORWARD") + 30.0;
-                let (fx0, fy0) = (sx + end - fw_btn, sy + shh - arm);
-                set(cr, BLACK);
-                cr.rectangle(fx0 - GUT, fy0, GUT, arm);
-                cr.rectangle(sx + end, fy0, GUT, arm);
-                let _ = cr.fill();
-                self.section_action(cr, fx0, fy0, fw_btn, arm, GREEN, "FORWARD", Hit::ViewForward);
-                font(cr, LCARS_FONT, 15.0, false);
-                set(cr, BLACK);
-                cr.move_to(sx + rail + ri + 6.0, sy + shh - 9.0);
-                let _ = show_m(cr, &ellipsize(cr, &what, (fx0 - GUT - (sx + rail + ri + 6.0) - 12.0).max(0.0)));
-                (bx, by, bw, bh) = (sx + rail + 16.0, sy + arm + 10.0, sww - rail - 16.0 - 14.0, shh - 2.0 * arm - 20.0);
+                (bx, by, bw, bh) = (sx + rail + 12.0 + 4.0 * ep, sy + arm + 6.0 + 4.0 * ep, (sww - rail - 26.0 - 4.0 * ep).max(0.0), (shh - arm - sh_arm - 12.0 - 8.0 * ep).max(0.0));
             }
 
-            // PREV / NEXT buttons on the vertical bar of the C (left when normal C, right when backward C)
+            // PREV / NEXT buttons on the vertical bar of the C (only once the rail has widened)
             let rx = if right_c { sx + sww - rail } else { sx };
-            let rtop = sy + arm + ri + 8.0;
-            let rbot = sy + shh - arm - ri - 8.0;
+            let rtop = sy + arm + ri_top + 8.0;
+            let rbot = sy + shh - sh_arm - ri_bot - 8.0;
             let ravail = (rbot - rtop).max(0.0);
             let total_cards = self.cards().len();
             let has_prev = v.msg_idx.is_some_and(|i| i > 0);
             let has_next = v.msg_idx.is_some_and(|i| i + 1 < total_cards);
-            if v.msg_idx.is_some() && ravail >= 70.0 {
+            if show_controls && v.msg_idx.is_some() && ravail >= 70.0 {
                 let btn_h = ((ravail - GUT * 3.0) / 2.0).clamp(32.0, 64.0);
                 let mid = rtop + (ravail - (2.0 * btn_h + GUT)) / 2.0;
                 // PREV (older)
@@ -5035,10 +5179,10 @@ impl App {
                     cr.move_to(rx + (rail - text_w(cr, &cnt)) / 2.0, rtop + 12.0);
                     let _ = show_m(cr, &cnt);
                 }
-            } else {
+            } else if show_controls {
                 font(cr, LCARS_FONT, 13.0, false);
                 set(cr, BLACK);
-                cr.move_to(rx + (rail - text_w(cr, "02")) / 2.0, sy + arm + ri + 16.0);
+                cr.move_to(rx + (rail - text_w(cr, "02")) / 2.0, sy + arm + ri_top + 16.0);
                 let _ = show_m(cr, "02");
             }
         } else {
@@ -5086,12 +5230,14 @@ impl App {
             }
             self.view_lines.borrow_mut().clear();
         } else if let Some(text) = &v.text {
-            let st = self.md_style(v.size);
+            let eff_size = if lcars { 14.0 + (v.size - 14.0) * anim_ep } else { v.size };
+            let eff_scroll = if lcars { v.scroll * anim_ep } else { v.scroll };
+            let st = self.md_style(eff_size);
             let text: String = text.chars().take(300_000).collect();
             let lines = md::layout(cr, &text, bw - 22.0, &st);
             let total = md::height(&lines);
             self.view_max.set((total - bh + 20.0).max(0.0));
-            let mut y = by + 6.0 - v.scroll;
+            let mut y = by + 6.0 - eff_scroll;
             let mut rows = Vec::with_capacity(lines.len());
             let (sa, sb) = v.sel.map(|(a, b)| (a.min(b), a.max(b))).unwrap_or((usize::MAX, 0));
             for (i, l) in lines.iter().enumerate() {
@@ -5108,10 +5254,10 @@ impl App {
             }
             *self.view_lines.borrow_mut() = rows;
             // where in it you are
-            if total > bh {
+            if total > bh && anim_ep > 0.85 {
                 let frac = bh / total;
                 let th = (bh * frac).max(24.0);
-                let ty = by + (bh - th) * (v.scroll / self.view_max.get().max(1.0));
+                let ty = by + (bh - th) * (eff_scroll / self.view_max.get().max(1.0));
                 rounded(cr, bx + bw - 6.0, ty, 6.0, th, 3.0);
                 set(cr, if lcars { LILAC } else { accent_light() });
                 let _ = cr.fill();
@@ -5119,18 +5265,6 @@ impl App {
         }
         let _ = cr.restore();
         self.hit_clip.set(None);
-        // revealed like the menu: painted throughout, dim, a little bright, then itself
-        if t < 0.68 {
-            let r = (t / 0.68).clamp(0.0, 1.0);
-            let b = if r < 0.55 { 0.58 + 0.54 * ease_out(r / 0.55) } else { 1.12 - 0.12 * ease_out((r - 0.55) / 0.45) };
-            if b < 1.0 {
-                cr.set_source_rgba(0.0, 0.0, 0.0, 1.0 - b);
-            } else {
-                cr.set_source_rgba(1.0, 1.0, 1.0, (b - 1.0) * 0.5);
-            }
-            cr.rectangle(fx, fy, fw, fh);
-            let _ = cr.fill();
-        }
     }
 
     /// A section of the main Hull (the LCARS grammar): one gutter inside the Fill, its own C in
@@ -6030,7 +6164,7 @@ impl App {
             || self.view_slide.is_some_and(|(_, _, _, t)| now.duration_since(t) < Duration::from_millis(280))
             || self.space_slide.as_ref().is_some_and(|(_, _, _, t)| now.duration_since(*t) < Duration::from_millis(280))
             || self.forward.as_ref().is_some_and(|f| now.duration_since(f.opened) < Duration::from_millis(280))
-            || self.viewer.as_ref().is_some_and(|v| now.duration_since(v.opened) < Duration::from_millis(460))
+            || self.viewer.as_ref().is_some_and(|v| v.closing.is_some() || now.duration_since(v.opened) < Duration::from_millis(640))
             || (!self.held && self.pressed.is_some_and(|(_, t)| now.duration_since(t) < Duration::from_millis(260)))
             || now.duration_since(self.chrome.2) < Duration::from_millis(520)
             || self.talk.is_some()
@@ -6820,7 +6954,7 @@ impl App {
         // labels - the full text's line item did not close)
         let edge = self.rail_edge();
         let outward = if mirrored() { edge - dx } else { dx - edge };
-        if self.theme == Theme::Lcars && !self.live && !self.interrupted() && (-6.0..=18.0).contains(&outward) && dy > 76.0 && dy < h - 64.0 {
+        if self.theme == Theme::Lcars && !self.live && !self.interrupted() && self.viewer.is_none() && (-6.0..=18.0).contains(&outward) && dy > 76.0 && dy < h - 64.0 {
             self.dragging_rail = true;
             self.finger = Some((id, pos, pos, Finger::Rail));
             self.needs_redraw = true;
@@ -6991,7 +7125,7 @@ impl App {
 
         let (dx, dy) = (pos.0 / self.zoom, pos.1 / self.zoom);
         // the drag handle: the gap between the west rail and the messages (LCARS, nothing interrupting)
-        if self.theme == Theme::Lcars && !self.live && !self.interrupted() {
+        if self.theme == Theme::Lcars && !self.live && !self.interrupted() && self.viewer.is_none() {
             let h = self.height as f64 / self.zoom;
             let near = (dx - self.rail_edge()).abs() <= 9.0 && dy > 76.0 && dy < h - 64.0;
             match kind {
@@ -8005,6 +8139,10 @@ impl App {
                 self.anim = None;
                 self.needs_redraw = true;
             }
+        }
+        if self.viewer.as_ref().is_some_and(|v| v.closing.is_some_and(|(t0, dur, _, _)| t0.elapsed().as_secs_f64() >= dur)) {
+            self.viewer = None;
+            self.needs_redraw = true;
         }
         // the list eases toward where it is scrolled to
         let (px, to) = (self.scroll_px.get(), self.scroll_to.get());
