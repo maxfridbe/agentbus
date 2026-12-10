@@ -6,25 +6,22 @@ use super::*;
 
 const NAME: usize = 0;
 const SERVERS: usize = 1;
-const USER: usize = 2;
-const PASS: usize = 3;
-const KEY: usize = 4;
-const WORK_KEY: usize = 5;
-const FIELDS: [(&str, &str, bool); 6] = [
+const PERSONAL: usize = 2;
+const WORK: usize = 3;
+const OTHER: usize = 4;
+const FIELDS: [(&str, &str, bool); 5] = [
     ("NAME", "this device is on the bus as panel.<name>", false),
-    ("SERVERS", "one or more addresses, a space between", false),
-    ("USER", "RMQ_USER in credentials", false),
-    ("PASSWORD", "RMQ_PASS in credentials", true),
-    ("SIGNING KEY", "signing.key", true),
-    ("WORK KEY", "signing.work.key, if there is one", true),
+    ("RABBITMQ", "one or more server addresses, a space between", false),
+    ("PERSONAL", "personal space password (blank to omit)", true),
+    ("WORK", "work space password (blank to omit)", true),
+    ("OTHER SPACES", "extra spaces as name:password (e.g. bob:secret)", true),
 ];
 
 #[derive(Default)]
 pub(crate) struct Form {
-    text: [String; 6],
+    text: [String; 5],
     focus: usize,
     caret: usize,
-    only: bool,
     note: String,
     busy: bool,
 }
@@ -58,13 +55,59 @@ fn servers(text: &str) -> Vec<String> {
     text.split(|c: char| c.is_whitespace() || c == ',').filter(|s| !s.is_empty()).map(str::to_string).collect()
 }
 
+fn parse_spaces(personal: &str, work: &str, other: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if !personal.trim().is_empty() {
+        out.push(("personal".into(), personal.trim().to_string()));
+    }
+    if !work.trim().is_empty() {
+        out.push(("work".into(), work.trim().to_string()));
+    }
+    for tok in other.split(|c: char| c.is_whitespace() || c == ',').filter(|s| !s.is_empty()) {
+        if let Some((k, v)) = tok.split_once(':') {
+            let sp = clean_name(k);
+            let pw = v.trim();
+            if !sp.is_empty() && !pw.is_empty() && !RESERVED_CONFIG_KEYS.contains(&sp.as_str()) {
+                out.push((sp, pw.to_string()));
+            }
+        }
+    }
+    out
+}
+
 impl App {
     pub(crate) fn open_form(&mut self) {
-        let cred = read("credentials");
-        let value = |k: &str| cred.lines().find_map(|l| l.trim().strip_prefix(k)).unwrap_or("").trim().to_string();
-        let nodes: Vec<String> = read("nodes").lines().filter(|l| !l.trim_start().starts_with('#')).filter_map(|l| l.split_whitespace().nth(1).map(str::to_string)).collect();
-        let text = [host_label(), nodes.join(" "), value("RMQ_USER="), value("RMQ_PASS="), read("signing.key"), read("signing.work.key")];
-        self.form = Some(Form { text, focus: SERVERS, caret: 0, only: work_only(), ..Default::default() });
+        let (mut srvs, mut personal, mut work, mut extras) = (Vec::new(), String::new(), String::new(), Vec::new());
+        if let Some(obj) = load_json_config() {
+            if let Some(rmq) = obj.get("rabbitmq") {
+                match rmq {
+                    serde_json::Value::Array(arr) => {
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                srvs.push(s.to_string());
+                            }
+                        }
+                    }
+                    serde_json::Value::String(s) => srvs.push(s.clone()),
+                    _ => {}
+                }
+            }
+            for (k, v) in &obj {
+                if RESERVED_CONFIG_KEYS.contains(&k.as_str()) {
+                    continue;
+                }
+                let Some(pw) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+                match k.as_str() {
+                    "personal" => personal = pw.to_string(),
+                    "work" => work = pw.to_string(),
+                    _ => extras.push(format!("{k}:{pw}")),
+                }
+            }
+        } else {
+            srvs = read("nodes").lines().filter(|l| !l.trim_start().starts_with('#')).filter_map(|l| l.split_whitespace().nth(1).map(str::to_string)).collect();
+        }
+        let text = [host_label(), srvs.join(" "), personal, work, extras.join(" ")];
+        self.form = Some(Form { text, focus: SERVERS, caret: 0, ..Default::default() });
         self.form_focus(SERVERS);
         self.menu_open = false;
         self.viewer = None;
@@ -153,11 +196,6 @@ impl App {
                 #[cfg(droid)]
                 android::pick_file();
             }
-            Hit::FormOnly => {
-                if let Some(f) = &mut self.form {
-                    f.only = !f.only;
-                }
-            }
             Hit::FormSave => self.form_save(),
             Hit::FormClose => self.form_close(),
             _ => {}
@@ -165,24 +203,44 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// The clipboard holds a whole bus file (setup.sh phone): its fields filled in
-    /// The fields from a bus file's text
+    /// The fields from a bus config JSON (`{rabbitmq, personal, work, ...}`)
     pub(crate) fn form_fill(&mut self, text: &str) {
         let Some(f) = &mut self.form else { return };
         let Some(v) = bus_file(text) else {
-            f.note = if text.trim().is_empty() { "the clipboard is empty".into() } else { "that is not a bus file (setup.sh phone makes one)".into() };
+            f.note = if text.trim().is_empty() { "the clipboard is empty".into() } else { "that is not a bus config JSON (setup.sh phone makes one)".into() };
             return;
         };
-        let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+        if let Some(obj) = v.as_object() {
+            if let Some(rmq) = obj.get("rabbitmq") {
+                f.text[SERVERS] = match rmq {
+                    serde_json::Value::Array(arr) => arr.iter().filter_map(|n| n.as_str()).collect::<Vec<_>>().join(" "),
+                    serde_json::Value::String(s) => s.clone(),
+                    _ => String::new(),
+                };
+                f.text[PERSONAL].clear();
+                f.text[WORK].clear();
+                let mut extras = Vec::new();
+                for (k, val) in obj {
+                    if RESERVED_CONFIG_KEYS.contains(&k.as_str()) {
+                        continue;
+                    }
+                    let Some(pw) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+                    match k.as_str() {
+                        "personal" => f.text[PERSONAL] = pw.to_string(),
+                        "work" => f.text[WORK] = pw.to_string(),
+                        _ => extras.push(format!("{k}:{pw}")),
+                    }
+                }
+                f.text[OTHER] = extras.join(" ");
+                f.caret = f.text[f.focus].len();
+                f.note = "filled in: TEST AND SAVE".into();
+                return;
+            }
+        }
         let nodes: Vec<&str> = v["nodes"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).collect();
         f.text[SERVERS] = nodes.join(" ");
-        f.text[USER] = s("user");
-        f.text[PASS] = s("pass");
-        f.text[KEY] = s("key");
-        f.text[WORK_KEY] = s("work_key");
-        f.only = s("space_only") == "work";
         f.caret = f.text[f.focus].len();
-        f.note = "filled in: TEST AND SAVE".into();
+        f.note = "filled server(s); enter space password(s) and TEST AND SAVE".into();
     }
 
     fn form_file(&mut self) {
@@ -201,9 +259,9 @@ impl App {
             *t = t.trim().to_string();
         }
         let nodes = servers(&f.text[SERVERS]);
-        let keyed = if f.only { !f.text[WORK_KEY].is_empty() || !f.text[KEY].is_empty() } else { !f.text[KEY].is_empty() };
-        if nodes.is_empty() || f.text[USER].is_empty() || f.text[PASS].is_empty() || !keyed {
-            f.note = "needed: a server, a user, a password and a signing key".into();
+        let spaces = parse_spaces(&f.text[PERSONAL], &f.text[WORK], &f.text[OTHER]);
+        if nodes.is_empty() || spaces.is_empty() {
+            f.note = "needed: a rabbitmq server and at least one space password".into();
             return;
         }
         if f.busy {
@@ -211,9 +269,9 @@ impl App {
         }
         f.busy = true;
         f.note = "trying...".into();
-        let (user, pass, only, tx) = (f.text[USER].clone(), f.text[PASS].clone(), f.only, self.tx.clone());
+        let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Tried(try_login(&nodes, &user, &pass, only)));
+            let _ = tx.send(Msg::Tried(try_login(&nodes, &spaces)));
         });
     }
 
@@ -227,29 +285,23 @@ impl App {
             return;
         }
         let name = clean_name(&f.text[NAME]);
-        let nodes: String = servers(&f.text[SERVERS]).iter().enumerate().map(|(i, s)| format!("node{} {s}\n", i + 1)).collect();
-        // a work-only login keeps one key, and nothing of the personal space
-        let (key, work_key) = if f.only {
-            (String::new(), if f.text[WORK_KEY].is_empty() { f.text[KEY].clone() } else { f.text[WORK_KEY].clone() })
+        let srvs = servers(&f.text[SERVERS]);
+        let spaces = parse_spaces(&f.text[PERSONAL], &f.text[WORK], &f.text[OTHER]);
+        let mut obj = serde_json::Map::new();
+        if srvs.len() == 1 {
+            obj.insert("rabbitmq".into(), serde_json::Value::String(srvs[0].clone()));
         } else {
-            (f.text[KEY].clone(), f.text[WORK_KEY].clone())
-        };
+            obj.insert("rabbitmq".into(), serde_json::json!(srvs));
+        }
+        for (sp, pw) in &spaces {
+            obj.insert(sp.clone(), serde_json::Value::String(pw.clone()));
+        }
+        let json = serde_json::to_string_pretty(&serde_json::Value::Object(obj)).unwrap_or_default();
         let written = fs::create_dir_all(bus_dir())
             .and_then(|_| write("host-label", &name))
-            .and_then(|_| write("nodes", nodes.trim()))
-            .and_then(|_| write("credentials", &format!("RMQ_USER={}\nRMQ_PASS={}", f.text[USER], f.text[PASS])))
-            .and_then(|_| write("signing.key", &key))
-            .and_then(|_| write("signing.work.key", &work_key))
-            .and_then(|_| write("space-only", if f.only { "work" } else { "" }));
+            .and_then(|_| write("config.json", &json));
         match written {
             Ok(()) => {
-                if f.only {
-                    for e in fs::read_dir(inbox_dir(false)).into_iter().flatten().flatten() {
-                        if e.path().extension().is_some_and(|x| x == "jsonl") {
-                            let _ = fs::remove_file(e.path());
-                        }
-                    }
-                }
                 f.note = "saved: starting again".into();
                 #[cfg(api_bus)]
                 sys::restart(self);
@@ -277,9 +329,9 @@ impl App {
         set(cr, AMBER);
         cr.move_to(mx, fy + 30.0);
         let _ = show_m(cr, "SERVER AND KEYS");
-        // six rows share the height the keyboard leaves
+        // rows share the height the keyboard leaves
         let room = fh - 40.0 - 100.0 - osk_h;
-        let row = (room / 6.0).clamp(34.0, 62.0);
+        let row = (room / FIELDS.len() as f64).clamp(34.0, 62.0);
         let box_h = (row - 18.0).clamp(24.0, 40.0);
         let mut y = fy + 40.0;
         let paste_w = 70.0;
@@ -320,11 +372,10 @@ impl App {
         }
         let mut x = mx;
         let buttons = [
-            (if f.only { "WORK ONLY: YES" } else { "WORK ONLY: NO" }, if f.only { AMBER } else { LILAC }, Hit::FormOnly),
-            ("PASTE BUS FILE", LILAC, Hit::FormFile),
+            ("PASTE CONFIG", LILAC, Hit::FormFile),
             ("KEYS", if self.osk { AMBER } else { LILAC }, Hit::Keys),
             #[cfg(droid)]
-            ("OPEN BUS FILE", LILAC, Hit::FormOpen),
+            ("OPEN CONFIG", LILAC, Hit::FormOpen),
             ("BACK", BLUE, Hit::FormClose),
             ("TEST AND SAVE", GREEN, Hit::FormSave),
         ];
@@ -363,17 +414,21 @@ impl App {
     }
 }
 
-/// Does one of the servers answer and take the login, in each space it is for?
-fn try_login(nodes: &[String], user: &str, pass: &str, only: bool) -> Result<(), String> {
+/// Does one of the servers answer and take each space's `agents-<space>` login?
+fn try_login(nodes: &[String], spaces: &[(String, String)]) -> Result<(), String> {
     use base64::Engine as _;
-    let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}")));
-    let spaces: &[bool] = if only { &[true] } else { &[false, true] };
     let mut last = String::from("no server");
-    for node in nodes {
+    for raw in nodes {
+        let host = parse_rabbitmq_host(raw);
+        if host.is_empty() {
+            continue;
+        }
         let mut answered = Ok(());
-        for work in spaces {
-            if let Err(e) = get_json(node, &format!("/queues/{}?columns=name", space_vhost(*work)), &auth) {
-                answered = Err(format!("{node}, {} space: {e}", if *work { "work" } else { "personal" }));
+        for (sp, pw) in spaces {
+            let derived = derive_space_keys(sp, pw).0;
+            let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("agents-{sp}:{derived}")));
+            if let Err(e) = get_json(&host, &format!("/queues/{sp}?columns=name"), &auth) {
+                answered = Err(format!("{host}, {sp} space: {e}"));
                 break;
             }
         }
@@ -385,7 +440,7 @@ fn try_login(nodes: &[String], user: &str, pass: &str, only: bool) -> Result<(),
     Err(last)
 }
 
-/// A bus file's contents out of whatever was copied: the JSON in it, with the changes a phone's viewer or clipboard may
+/// A bus config's contents out of whatever was copied: the JSON in it, with the changes a phone's viewer or clipboard may
 /// have made (curly quotes, odd spaces) undone
 fn bus_file(text: &str) -> Option<serde_json::Value> {
     let text: String = text
@@ -400,7 +455,9 @@ fn bus_file(text: &str) -> Option<serde_json::Value> {
     let json = text.get(text.find('{')?..=text.rfind('}')?)?;
     // (a viewer that wraps long lines puts line breaks inside the strings: dropped)
     let v: serde_json::Value = serde_json::from_str(json).or_else(|_| serde_json::from_str(&json.replace(['\r', '\n'], ""))).ok()?;
-    (v["nodes"].is_array() && v["user"].is_string()).then_some(v)
+    let is_new = v.get("rabbitmq").is_some();
+    let is_legacy = v["nodes"].is_array() && v["user"].is_string();
+    (is_new || is_legacy).then_some(v)
 }
 
 #[cfg(test)]
@@ -409,7 +466,9 @@ mod tests {
 
     #[test]
     fn bus_files_as_copied() {
-        let plain = "{\n  \"nodes\": [\"10.0.0.1\", \"node2\"],\n  \"user\": \"agents\",\n  \"pass\": \"p\"\n}\n";
+        let modern = "{\n  \"rabbitmq\": \"100.0.0.1\",\n  \"personal\": \"p\",\n  \"bob\": \"b\"\n}\n";
+        assert_eq!(bus_file(modern).unwrap()["bob"], "b");
+        let plain = "{\n  \"nodes\": [\"100.0.0.1\", \"node2\"],\n  \"user\": \"agents\",\n  \"pass\": \"p\"\n}\n";
         assert_eq!(bus_file(plain).unwrap()["user"], "agents");
         assert!(bus_file(&format!("\u{feff}file:\n{plain}")).is_some());
         assert!(bus_file(&plain.replace('"', "\u{201c}").replace("  ", "\u{a0}\u{a0}")).is_some());

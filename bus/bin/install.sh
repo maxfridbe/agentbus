@@ -92,27 +92,26 @@ curl -fsS -m 3 -u "$RMQ_USER:$RMQ_PASS" "http://$ip:15672/api/overview" >/dev/nu
 
 # ---- the bus (cluster-wide: declaring it again is a no-op) ----
 api() { curl -fsS -m 15 -u "$RMQ_USER:$RMQ_PASS" -X "$1" -H 'content-type: application/json' ${3:+--data-binary "$3"} "http://$ip:15672/api$2"; }
-api PUT /exchanges/%2F/agents '{"type": "topic", "durable": true}' >/dev/null
-# every message sent, kept on every node (a quorum queue), the last 5000
-api PUT /queues/%2F/agents.history '{"durable": true, "arguments": {"x-queue-type": "quorum", "x-max-length": 5000, "x-overflow": "drop-head"}}' >/dev/null || true
-api POST /bindings/%2F/e/agents/q/agents.history '{"routing_key": "history.#"}' >/dev/null
-# the bug reports (bugs.sh): kept, never dropped; read without removing (no delivery limit on either queue)
-api PUT /queues/%2F/agents.bugs '{"durable": true, "arguments": {"x-queue-type": "quorum", "x-max-length": 20000, "x-overflow": "reject-publish"}}' >/dev/null || true
-api POST /bindings/%2F/e/agents/q/agents.bugs '{"routing_key": "bugs.#"}' >/dev/null
-# program builds (release.sh): the last few of each, read without removing; each panel installs the newest
-api PUT /queues/%2F/agents.releases '{"durable": true, "arguments": {"x-queue-type": "quorum", "x-max-length": 12, "x-overflow": "drop-head"}}' >/dev/null || true
-api POST /bindings/%2F/e/agents/q/agents.releases '{"routing_key": "release.#"}' >/dev/null
-api PUT /policies/%2F/agents-keep '{"pattern": "^agents\\.(history|bugs|releases)$", "apply-to": "quorum_queues", "definition": {"delivery-limit": -1}, "priority": 10}' >/dev/null || true
-
-# the work space: its own vhost with the same exchange, history and bugs (rmq_lib.sh: RMQ_SPACE / .agent-space)
-api PUT /vhosts/work '{"description": "work agents (the personal ones are in /)"}' >/dev/null || true
-api PUT /permissions/work/$RMQ_USER '{"configure": ".*", "write": ".*", "read": ".*"}' >/dev/null
-api PUT /exchanges/work/agents '{"type": "topic", "durable": true}' >/dev/null
-api PUT /queues/work/agents.history '{"durable": true, "arguments": {"x-queue-type": "quorum", "x-max-length": 5000, "x-overflow": "drop-head"}}' >/dev/null || true
-api POST /bindings/work/e/agents/q/agents.history '{"routing_key": "history.#"}' >/dev/null
-api PUT /queues/work/agents.bugs '{"durable": true, "arguments": {"x-queue-type": "quorum", "x-max-length": 20000, "x-overflow": "reject-publish"}}' >/dev/null || true
-api POST /bindings/work/e/agents/q/agents.bugs '{"routing_key": "bugs.#"}' >/dev/null
-api PUT /policies/work/agents-keep '{"pattern": "^agents\\.(history|bugs)$", "apply-to": "quorum_queues", "definition": {"delivery-limit": -1}, "priority": 10}' >/dev/null || true
+ensure_space() {
+  local sp="$1" pw="${2:-}"
+  api PUT "/vhosts/$sp" "{\"description\": \"agent bus space $sp\"}" >/dev/null || true
+  api PUT "/permissions/$sp/$RMQ_USER" '{"configure": ".*", "write": ".*", "read": ".*"}' >/dev/null
+  api PUT "/exchanges/$sp/agents" '{"type": "topic", "durable": true}' >/dev/null
+  api PUT "/queues/$sp/agents.history" '{"durable": true, "arguments": {"x-queue-type": "quorum", "x-max-length": 5000, "x-overflow": "drop-head"}}' >/dev/null || true
+  api POST "/bindings/$sp/e/agents/q/agents.history" '{"routing_key": "history.#"}' >/dev/null
+  api PUT "/queues/$sp/agents.bugs" '{"durable": true, "arguments": {"x-queue-type": "quorum", "x-max-length": 20000, "x-overflow": "reject-publish"}}' >/dev/null || true
+  api POST "/bindings/$sp/e/agents/q/agents.bugs" '{"routing_key": "bugs.#"}' >/dev/null
+  api PUT "/queues/$sp/agents.releases" '{"durable": true, "arguments": {"x-queue-type": "quorum", "x-max-length": 12, "x-overflow": "drop-head"}}' >/dev/null || true
+  api POST "/bindings/$sp/e/agents/q/agents.releases" '{"routing_key": "release.#"}' >/dev/null
+  api PUT "/policies/$sp/agents-keep" '{"pattern": "^agents\\.(history|bugs|releases)$", "apply-to": "quorum_queues", "definition": {"delivery-limit": -1}, "priority": 10}' >/dev/null || true
+  if [ -n "$pw" ]; then
+    local derived_pw
+    derived_pw="$(RMQ_KDF_SPACE="$sp" RMQ_KDF_PASS="$pw" python3 "$D/bin/amqp_consume.py" --kdf-env | cut -f1)"
+    api PUT "/users/agents-$sp" "$(jq -nc --arg p "$derived_pw" '{password: $p, tags: "management,monitoring"}')" >/dev/null
+    api PUT "/permissions/$sp/agents-$sp" '{"configure": ".*", "write": ".*", "read": ".*"}' >/dev/null
+    api PUT "/permissions/updates/agents-$sp" '{"configure": "^update-follow\\.", "write": "^update-follow\\.", "read": "^(updates|agents\\.updates|update-follow\\.)"}' >/dev/null || true
+  fi
+}
 
 # the updates channel: read-only for clients, write-only via updates-write + Ed25519 signature (bus_update.sh)
 api PUT /vhosts/updates '{"description": "signed agentbus updates (read-only for agents)"}' >/dev/null || true
@@ -122,10 +121,24 @@ api PUT /queues/updates/agents.updates '{"durable": true, "arguments": {"x-queue
 api POST /bindings/updates/e/updates/q/agents.updates '{"routing_key": "update.#"}' >/dev/null
 api PUT /policies/updates/updates-keep '{"pattern": "^agents\\.updates$", "apply-to": "quorum_queues", "definition": {"delivery-limit": -1}, "priority": 10}' >/dev/null || true
 
+# default spaces (personal, work) + any additional spaces defined in config.json
+ensure_space personal
+ensure_space work
+if [ -f "$D/config.json" ]; then
+  while IFS=$'\t' read -r sp pw; do
+    [ -n "$sp" ] && [ -n "$pw" ] && ensure_space "$sp" "$pw"
+  done < <(jq -r 'to_entries[] | select((.key | IN("rabbitmq","name","host","host_label","updates_pub") | not) and (.value | type == "string") and (.value | length > 0)) | [.key, .value] | @tsv' "$D/config.json")
+fi
+
 # ---- the scripts where agents look for them ----
-mkdir -p "$HOME/Scripts"
+mkdir -p "$HOME/Scripts" "$HOME/.local/bin"
 for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh rename.sh release.sh bus_update.sh agentbus.sh agentbus.py; do ln -sfn "$D/bin/$s" "$HOME/Scripts/$s"; done
-chmod +x "$D"/bin/*.sh
+chmod +x "$D"/bin/*.sh "$D/bin/agentbus.py"
+if [ -f "$D/bin/agentbus" ]; then
+  chmod +x "$D/bin/agentbus"
+  ln -sfn "$D/bin/agentbus" "$HOME/Scripts/agentbus"
+  ln -sfn "$D/bin/agentbus" "$HOME/.local/bin/agentbus"
+fi
 
 # ---- codex and agy register through agent-run.sh (shell functions from agent-wrappers.sh) ----
 line='[ -f "$HOME/.config/rabbitmq/agent-wrappers.sh" ] && . "$HOME/.config/rabbitmq/agent-wrappers.sh"  # agent bus'

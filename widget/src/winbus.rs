@@ -21,17 +21,17 @@ use super::*;
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
-/// The queues this panel made: (vhost, name), deleted when it closes
-static MINE: Mutex<Vec<(&str, String)>> = Mutex::new(Vec::new());
+/// The queues this panel made: (space, vhost, name), deleted when it closes
+static MINE: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
 
-fn auth() -> Option<String> {
-    let (user, pass) = credentials()?;
+fn auth(space: &str) -> Option<String> {
+    let (user, pass) = credentials_for(space)?;
     Some(format!("Basic {}", B64.encode(format!("{user}:{pass}"))))
 }
 
 /// One call of the management API, on the first node that answers
-fn api(method: &str, path: &str, body: Option<&serde_json::Value>) -> Result<serde_json::Value, String> {
-    let auth = auth().ok_or("no credentials: the bus is not set up on this machine (INSTALL.md)")?;
+fn api(space: &str, method: &str, path: &str, body: Option<&serde_json::Value>) -> Result<serde_json::Value, String> {
+    let auth = auth(space).ok_or("no config.json/credentials: the bus is not set up on this machine (INSTALL.md)")?;
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).timeout_connect(Some(Duration::from_secs(3))).build().into();
     let mut last = String::from("no nodes listed");
     for (_, ip) in nodes() {
@@ -56,10 +56,14 @@ fn api(method: &str, path: &str, body: Option<&serde_json::Value>) -> Result<ser
     Err(last)
 }
 
-/// The space's key: work has its own (signing.work.key) once there is one
-fn signing_key(work: bool) -> Option<String> {
+/// The space's signing key: derived via combo KDF (agentbus-kdf-v2) from config.json, else legacy signing*.key
+fn signing_key(space: &str) -> Option<String> {
+    if let Some(obj) = load_json_config() {
+        let pw = obj.get(space).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())?;
+        return Some(derive_space_keys(space, pw).1);
+    }
     let own = bus_dir().join("signing.work.key");
-    let path = if work && own.is_file() { own } else { bus_dir().join("signing.key") };
+    let path = if space == "work" && own.is_file() { own } else { bus_dir().join("signing.key") };
     fs::read_to_string(path).ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty())
 }
 
@@ -75,55 +79,55 @@ fn sign(key: &str, ts: &str, routing_key: &str, body: &[u8]) -> String {
 }
 
 /// A queue of ours, bound to the exchange by `binding`
-fn declare(work: bool, name: &str, binding: &str) -> Result<(), String> {
-    let vh = space_vhost(work);
+fn declare(space: &str, name: &str, binding: &str) -> Result<(), String> {
+    let vh = space_vhost(space);
     // (a phone sleeps: its inbox is kept an hour unread, not two minutes)
     let expires = if cfg!(droid) && name.starts_with("panel.") { 3_600_000 } else { 120_000 };
     let args = serde_json::json!({"x-expires": expires, "x-queue-type": "classic", "agent-host": host_label(), "agent-dir": home().display().to_string(), "agent-kind": "user"});
-    api("PUT", &format!("/queues/{vh}/{name}"), Some(&serde_json::json!({"durable": true, "auto_delete": false, "arguments": args})))?;
-    api("POST", &format!("/bindings/{vh}/e/agents/q/{name}"), Some(&serde_json::json!({"routing_key": binding})))?;
+    api(space, "PUT", &format!("/queues/{vh}/{name}"), Some(&serde_json::json!({"durable": true, "auto_delete": false, "arguments": args})))?;
+    api(space, "POST", &format!("/bindings/{vh}/e/agents/q/{name}"), Some(&serde_json::json!({"routing_key": binding})))?;
     let mut mine = MINE.lock().unwrap();
-    if !mine.iter().any(|(v, n)| *v == vh && n == name) {
-        mine.push((vh, name.to_string()));
+    if !mine.iter().any(|(_, v, n)| v == &vh && n == name) {
+        mine.push((space.to_string(), vh, name.to_string()));
     }
     Ok(())
 }
 
 /// The queue read every second into the inbox file `log` until told to stop
-fn follow(work: bool, name: String, binding: String, log: PathBuf, stop: Arc<AtomicBool>) {
+fn follow(space: String, name: String, binding: String, log: PathBuf, stop: Arc<AtomicBool>) {
     std::thread::spawn(move || {
-        let vh = space_vhost(work);
+        let vh = space_vhost(&space);
         let ask = serde_json::json!({"count": 20, "ackmode": "ack_requeue_false", "encoding": "auto"});
         while !stop.load(Ordering::Relaxed) {
-            match api("POST", &format!("/queues/{vh}/{name}/get"), Some(&ask)) {
+            match api(&space, "POST", &format!("/queues/{vh}/{name}/get"), Some(&ask)) {
                 Ok(v) => {
                     for m in v.as_array().into_iter().flatten() {
-                        take(work, m, &log);
+                        take(&space, m, &log);
                     }
                 }
                 // the queue or the node went away: declared anew, on whichever node answers
                 Err(_) => {
                     std::thread::sleep(Duration::from_secs(3));
                     if !stop.load(Ordering::Relaxed) {
-                        let _ = declare(work, &name, &binding);
+                        let _ = declare(&space, &name, &binding);
                     }
                 }
             }
             std::thread::sleep(Duration::from_millis(1000));
         }
-        let _ = api("DELETE", &format!("/queues/{vh}/{name}"), None);
+        let _ = api(&space, "DELETE", &format!("/queues/{vh}/{name}"), None);
     });
 }
 
 /// One delivered message: checked, its file kept, a line in the inbox
-fn take(work: bool, m: &serde_json::Value, log: &std::path::Path) {
+fn take(space: &str, m: &serde_json::Value, log: &std::path::Path) {
     let s = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
     let payload = s(&m["payload"]);
     let body = if m["payload_encoding"] == "base64" { B64.decode(payload).unwrap_or_default() } else { payload.into_bytes() };
     let h = &m["properties"]["headers"];
     let (ts, sig) = (s(&h["x-ts"]), s(&h["x-sig"]));
     let routing_key = s(&m["routing_key"]);
-    let Some(key) = signing_key(work) else { return };
+    let Some(key) = signing_key(space) else { return };
     if sig.is_empty() || sign(&key, &ts, &routing_key, &body) != sig {
         return; // unsigned or wrongly signed: dropped
     }
@@ -134,7 +138,7 @@ fn take(work: bool, m: &serde_json::Value, log: &std::path::Path) {
     if let Some(name) = file {
         let safe: String = name.rsplit(['/', '\\']).next().unwrap_or("file").chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
         let safe: String = safe.chars().skip(safe.len().saturating_sub(80)).collect();
-        let dir = inbox_dir(work).join("files");
+        let dir = inbox_dir(space).join("files");
         let _ = fs::create_dir_all(&dir);
         let path = dir.join(format!("{at}-{}-{safe}", &hex(&Sha256::digest(&body))[..8]));
         if !path.exists() {
@@ -153,16 +157,16 @@ fn take(work: bool, m: &serde_json::Value, log: &std::path::Path) {
 }
 
 /// The panel's inbox in a space: panel.<host>; "" when the bus is not reachable
-pub(crate) fn register(work: bool) -> String {
+pub(crate) fn register(space: &str) -> String {
     let name = format!("panel.{}", host_label());
-    if declare(work, &name, &name).is_err() {
+    if declare(space, &name, &name).is_err() {
         return String::new();
     }
-    let dir = inbox_dir(work);
+    let dir = inbox_dir(space);
     let _ = fs::create_dir_all(&dir);
     let log = dir.join(format!("{name}.jsonl"));
     let _ = fs::OpenOptions::new().create(true).append(true).open(&log);
-    follow(work, name.clone(), name.clone(), log, Arc::new(AtomicBool::new(false)));
+    follow(space.to_string(), name.clone(), name.clone(), log, Arc::new(AtomicBool::new(false)));
     name
 }
 
@@ -175,21 +179,21 @@ impl Poller {
     }
 }
 
-pub(crate) fn tap(work: bool) -> Option<Poller> {
+pub(crate) fn tap(space: &str) -> Option<Poller> {
     // a queue of its own each time: the one before may still be on its way out
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let name = format!("{}.{}", tap_name(), N.fetch_add(1, Ordering::Relaxed));
-    let log = inbox_dir(work).join(format!("{}.jsonl", tap_name()));
+    let log = inbox_dir(space).join(format!("{}.jsonl", tap_name()));
     let stop = Arc::new(AtomicBool::new(false));
-    declare(work, &name, "history.#").ok()?;
-    follow(work, name, "history.#".into(), log, stop.clone());
+    declare(space, &name, "history.#").ok()?;
+    follow(space.to_string(), name, "history.#".into(), log, stop.clone());
     Some(Poller(stop))
 }
 
 /// The panel's queues go with it
 pub(crate) fn unregister() {
-    for (vh, name) in MINE.lock().unwrap().drain(..) {
-        let _ = api("DELETE", &format!("/queues/{vh}/{name}"), None);
+    for (sp, vh, name) in MINE.lock().unwrap().drain(..) {
+        let _ = api(&sp, "DELETE", &format!("/queues/{vh}/{name}"), None);
     }
 }
 
@@ -203,7 +207,7 @@ fn matches(pattern: &[&str], name: &[&str]) -> bool {
 }
 
 /// pubsub_pub.sh: the text, or a file's contents, signed, to every inbox the pattern matches, and once to the history
-pub(crate) fn publish(work: bool, pattern: &str, what: &OsStr, from: &str) -> Output {
+pub(crate) fn publish(space: &str, pattern: &str, what: &OsStr, from: &str) -> Output {
     let done = |ok: bool, out: String, err: String| Output { status: ExitStatus::from_raw(if ok { 0 } else if cfg!(unix) { 256 } else { 1 }), stdout: out.into_bytes(), stderr: err.into_bytes() };
     let fail = |e: String| done(false, String::new(), e);
     let path = std::path::Path::new(what);
@@ -215,13 +219,13 @@ pub(crate) fn publish(work: bool, pattern: &str, what: &OsStr, from: &str) -> Ou
     } else {
         (what.to_string_lossy().into_owned().into_bytes(), "text".to_string())
     };
-    let Some(key) = signing_key(work) else { return fail("no signing.key: the bus is not set up on this machine".into()) };
+    let Some(key) = signing_key(space) else { return fail("no signing key: the bus is not set up on this machine".into()) };
     let (payload, encoding) = match std::str::from_utf8(&body) {
         Ok(t) if !t.chars().any(|c| c.is_control() && !"\t\r\n".contains(c)) => (t.to_string(), "string"),
         _ => (B64.encode(&body), "base64"),
     };
-    let vh = space_vhost(work);
-    let queues = match api("GET", &format!("/queues/{vh}?columns=name"), None) {
+    let vh = space_vhost(space);
+    let queues = match api(space, "GET", &format!("/queues/{vh}?columns=name"), None) {
         Ok(v) => v,
         Err(e) => return fail(e),
     };
@@ -230,7 +234,7 @@ pub(crate) fn publish(work: bool, pattern: &str, what: &OsStr, from: &str) -> Ou
         let headers = serde_json::json!({"x-ts": ts, "x-sig": sign(&key, &ts, routing_key, &body), "x-from": from, "x-kind": kind, "x-pattern": pattern});
         let req = serde_json::json!({"routing_key": routing_key, "payload": payload, "payload_encoding": encoding,
             "properties": {"delivery_mode": 2, "content_type": "text/plain", "timestamp": ts.parse::<i64>().unwrap_or(0), "headers": headers}});
-        api("POST", &format!("/exchanges/{vh}/agents/publish"), Some(&req)).is_ok_and(|r| r["routed"] == true)
+        api(space, "POST", &format!("/exchanges/{vh}/agents/publish"), Some(&req)).is_ok_and(|r| r["routed"] == true)
     };
     let words: Vec<&str> = pattern.split('.').collect();
     let mut sent = Vec::new();
@@ -265,8 +269,8 @@ fn bug_id(secs: u64, salt: &[u8]) -> String {
     format!("bug-{y:04}{m:02}{d:02}-{:02}{:02}{:02}-{}", t / 3600, t / 60 % 60, t % 60, &hex(&Sha256::digest(salt))[..4])
 }
 
-pub(crate) fn file_bug(work: bool, target: &str, text: &str, files: &[PathBuf], from: &str) -> Result<String, String> {
-    let key = signing_key(work).ok_or("no signing.key: the bus is not set up on this machine")?;
+pub(crate) fn file_bug(space: &str, target: &str, text: &str, files: &[PathBuf], from: &str) -> Result<String, String> {
+    let key = signing_key(space).ok_or("no signing key: the bus is not set up on this machine")?;
     let mut attached = Vec::new();
     for p in files {
         let data = fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -285,13 +289,13 @@ pub(crate) fn file_bug(work: bool, target: &str, text: &str, files: &[PathBuf], 
     let headers = serde_json::json!({"x-ts": ts, "x-sig": sign(&key, &ts, &rk, body.as_bytes()), "x-from": from, "x-kind": "bug", "x-pattern": rk});
     let req = serde_json::json!({"routing_key": rk, "payload": body, "payload_encoding": "string",
         "properties": {"delivery_mode": 2, "content_type": "application/json", "timestamp": secs, "headers": headers}});
-    let r = api("POST", &format!("/exchanges/{}/agents/publish", space_vhost(work)), Some(&req))?;
+    let r = api(space, "POST", &format!("/exchanges/{}/agents/publish", space_vhost(space)), Some(&req))?;
     if r["routed"] != true {
         return Err("the bug queue did not take it".into());
     }
     let first: String = text.trim().lines().next().unwrap_or("(no text)").chars().take(200).collect();
     let note = format!("**Bug {id}** filed against you by `{from}`: {first}\n\n{} file(s). Read it: `~/Scripts/bugs.sh show {id}`; set its status: `~/Scripts/bugs.sh status {id} tracking|question|done \"note\"`", files.len());
-    publish(work, target, OsStr::new(&note), from);
+    publish(space, target, OsStr::new(&note), from);
     Ok(id)
 }
 
@@ -301,15 +305,15 @@ fn record(payload: &str) -> Option<serde_json::Value> {
 }
 
 /// Every report with its status folded in (read and put back, long ones cut short: nothing is removed)
-fn reports(work: bool) -> Vec<serde_json::Value> {
-    let vh = space_vhost(work);
+fn reports(space: &str) -> Vec<serde_json::Value> {
+    let vh = space_vhost(space);
     // never without the policy that lifts the delivery limit: reading would wear the reports out
-    let kept = api("GET", &format!("/queues/{vh}/agents.bugs"), None).is_ok_and(|q| q["effective_policy_definition"]["delivery-limit"].as_i64() == Some(-1));
+    let kept = api(space, "GET", &format!("/queues/{vh}/agents.bugs"), None).is_ok_and(|q| q["effective_policy_definition"]["delivery-limit"].as_i64() == Some(-1));
     if !kept {
         return Vec::new();
     }
     let ask = serde_json::json!({"count": 100000, "ackmode": "ack_requeue_true", "encoding": "auto", "truncate": 20000});
-    let Ok(got) = api("POST", &format!("/queues/{vh}/agents.bugs/get"), Some(&ask)) else { return Vec::new() };
+    let Ok(got) = api(space, "POST", &format!("/queues/{vh}/agents.bugs/get"), Some(&ask)) else { return Vec::new() };
     let records: Vec<serde_json::Value> = got.as_array().into_iter().flatten().filter_map(|m| record(m["payload"].as_str()?)).collect();
     fold(records)
 }
@@ -334,12 +338,12 @@ fn fold(mut records: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
     bugs
 }
 
-pub(crate) fn list_bugs(work: bool, target: &str) -> Vec<serde_json::Value> {
-    reports(work).into_iter().filter(|b| b["to"] == target).collect()
+pub(crate) fn list_bugs(space: &str, target: &str) -> Vec<serde_json::Value> {
+    reports(space).into_iter().filter(|b| b["to"] == target).collect()
 }
 
-pub(crate) fn show_bug(work: bool, id: &str) -> String {
-    let Some(b) = reports(work).into_iter().find(|b| b["id"] == id) else { return format!("no report {id}") };
+pub(crate) fn show_bug(space: &str, id: &str) -> String {
+    let Some(b) = reports(space).into_iter().find(|b| b["id"] == id) else { return format!("no report {id}") };
     let s = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
     let mut out = format!("# {id}  ({})\n\nto: {}\nfrom: {}\n\n{}\n", s(&b["status"]), s(&b["to"]), s(&b["from"]), s(&b["text"]));
     for h in b["history"].as_array().into_iter().flatten() {
@@ -390,15 +394,15 @@ mod tests {
         fs::write(cfg.join("host-label"), "wintest").unwrap();
         std::env::set_var("USERPROFILE", &tmp);
 
-        assert_eq!(register(false), "panel.wintest");
-        let sent = publish(false, "panel.*", OsStr::new("hello from a test"), "agent.claude.t1.test");
+        assert_eq!(register("personal"), "panel.wintest");
+        let sent = publish("personal", "panel.*", OsStr::new("hello from a test"), "agent.claude.t1.test");
         assert!(sent.status.success(), "{}", String::from_utf8_lossy(&sent.stderr));
         let file = tmp.join("blob.bin");
         fs::write(&file, [0u8, 1, 2, 255]).unwrap();
-        assert!(publish(false, "panel.wintest", file.as_os_str(), "agent.claude.t1.test").status.success());
-        assert!(!publish(false, "agent.nobody", OsStr::new("x"), "me").status.success());
+        assert!(publish("personal", "panel.wintest", file.as_os_str(), "agent.claude.t1.test").status.success());
+        assert!(!publish("personal", "agent.nobody", OsStr::new("x"), "me").status.success());
 
-        let log = inbox_dir(false).join("panel.wintest.jsonl");
+        let log = inbox_dir("personal").join("panel.wintest.jsonl");
         let mut text = String::new();
         for _ in 0..40 {
             std::thread::sleep(Duration::from_millis(250));
@@ -415,7 +419,7 @@ mod tests {
         assert_eq!(fs::read(kept).unwrap(), [0u8, 1, 2, 255]);
 
         unregister();
-        assert!(api("GET", "/queues/%2F/panel.wintest", None).is_err());
+        assert!(api("personal", "GET", "/queues/%2F/panel.wintest", None).is_err());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

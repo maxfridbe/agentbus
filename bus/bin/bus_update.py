@@ -54,7 +54,7 @@ ALLOWED_TOP = {"README.md", "AGENT-INSTRUCTIONS.md", "agent-wrappers.sh"}
 SCRIPTS_LINKS = [
     "register.sh", "pubsub_pub.sh", "inbox.sh", "inbox_wait.sh",
     "agents.sh", "notify_user.sh", "bugs.sh", "rename.sh",
-    "release.sh", "bus_update.sh", "agentbus.sh", "agentbus.py",
+    "release.sh", "bus_update.sh", "agentbus.sh", "agentbus.py", "agentbus",
 ]
 
 # ---- Pure-Python RFC 8032 Ed25519 (stdlib only, works on Python 3.8+) ------------------------------------------------
@@ -190,6 +190,10 @@ def sign_payload(ts, version, sha256_hex):
     return f"agentbus-update-v1\n{ts}\n{version}\n{sha256_hex}\n".encode("utf-8")
 
 
+def sign_rotation_payload(ts, new_pub_sha256):
+    return f"agentbus-key-rotation-v1\n{ts}\n{new_pub_sha256}\n".encode("utf-8")
+
+
 # ---- Credentials & RabbitMQ management API --------------------------------------------------------------------------
 
 def load_creds(path):
@@ -263,13 +267,13 @@ def prompt_passphrase(confirm=False):
 def verify_message(msg, pub_cfg):
     props = msg.get("properties") or {}
     hd = props.get("headers") or {}
-    if hd.get("x-kind") != "agentbus-update":
+    kind = hd.get("x-kind")
+    if kind not in ("agentbus-update", "agentbus-key-rotation"):
         return None
     ts = str(hd.get("x-ts", ""))
-    ver = str(hd.get("x-version", ""))
     sha = str(hd.get("x-sha256", ""))
     sig_b64 = str(hd.get("x-ed25519-sig", ""))
-    if not (ts and ver and sha and sig_b64):
+    if not (ts and sha and sig_b64):
         return None
     enc = msg.get("payload_encoding", "string")
     raw = base64.b64decode(msg.get("payload", "")) if enc == "base64" else msg.get("payload", "").encode()
@@ -280,9 +284,30 @@ def verify_message(msg, pub_cfg):
         pk = bytes.fromhex(pub_cfg["pubkey"])
     except Exception:
         return None
+    if kind == "agentbus-key-rotation":
+        if not ed25519_verify(pk, sign_rotation_payload(ts, sha), sig):
+            return None
+        try:
+            new_pub = json.loads(raw.decode("utf-8"))
+            if "pubkey" not in new_pub or "salt" not in new_pub:
+                return None
+        except Exception:
+            return None
+        return {
+            "kind": "rotation",
+            "ts": int(ts),
+            "sha256": sha,
+            "from": str(hd.get("x-from", "")),
+            "new_pub": new_pub,
+            "raw": raw,
+        }
+    ver = str(hd.get("x-version", ""))
+    if not ver:
+        return None
     if not ed25519_verify(pk, sign_payload(ts, ver, sha), sig):
         return None
     return {
+        "kind": "update",
         "ts": int(ts),
         "version": ver,
         "sha256": sha,
@@ -324,7 +349,7 @@ def apply_bundle(item):
                     os.makedirs(os.path.dirname(dest), exist_ok=True)
                     with open(dest, "wb") as out:
                         out.write(f.read())
-                    if m.mode & 0o111 or dest.endswith(".sh"):
+                    if m.mode & 0o111 or dest.endswith(".sh") or dest.endswith("agentbus.py") or dest.endswith("/agentbus"):
                         os.chmod(dest, 0o755)
                     else:
                         os.chmod(dest, 0o644)
@@ -342,7 +367,7 @@ def apply_bundle(item):
                 os.chmod(tmp_dst, os.stat(src).st_mode & 0o777)
                 os.replace(tmp_dst, dst)
 
-    # Refresh ~/Scripts symlinks
+    # Refresh ~/Scripts symlinks (and ~/.local/bin/agentbus when native binary is present)
     scripts_dir = os.path.expanduser("~/Scripts")
     os.makedirs(scripts_dir, exist_ok=True)
     for s in SCRIPTS_LINKS:
@@ -355,6 +380,17 @@ def apply_bundle(item):
                 os.symlink(target, link)
             except OSError:
                 pass
+    rust_bin = os.path.join(D, "bin", "agentbus")
+    if os.path.exists(rust_bin):
+        local_bin = os.path.expanduser("~/.local/bin")
+        os.makedirs(local_bin, exist_ok=True)
+        link = os.path.join(local_bin, "agentbus")
+        try:
+            if os.path.islink(link) or os.path.exists(link):
+                os.unlink(link)
+            os.symlink(rust_bin, link)
+        except OSError:
+            pass
 
     # Refresh hooks (Claude, Codex, agy)
     hooks = os.path.join(D, "bin", "hooks_install.sh")
@@ -431,6 +467,13 @@ def build_bundle(repo_dir):
             p = os.path.join(bin_dir, fn)
             if os.path.isfile(p) and not fn.endswith(".pyc"):
                 tf.add(p, arcname=f"bin/{fn}")
+        for cand in (
+            os.path.join(repo_dir, "bin", "agentbus"),
+            os.path.join(repo_dir, "cli", "target", "release", "agentbus"),
+        ):
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                tf.add(cand, arcname="bin/agentbus")
+                break
     return buf.getvalue()
 
 
@@ -454,9 +497,10 @@ def notify_agents(version, note):
     if note:
         msg += f" ({note})"
     msg += ". Run `~/Scripts/bus_update.sh fetch` to apply."
-    for space in ("personal", "work"):
-        if space == "work" and not os.path.exists(os.path.join(D, "signing.work.key")):
-            continue
+    spaces = wire.config_spaces()
+    if not spaces:
+        spaces = ["personal"] + (["work"] if os.path.exists(os.path.join(D, "signing.work.key")) else [])
+    for space in spaces:
         env = dict(os.environ, RMQ_SPACE=space)
         for target in ("agent.#", "panel.#"):
             subprocess.run([pub, target, msg], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
@@ -535,6 +579,76 @@ def peek_updates():
     return msgs or []
 
 
+def write_pub(cfg, path=PUB_PATH):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".new"
+    with open(tmp, "w") as f:
+        json.dump(cfg, f, indent=2)
+        f.write("\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def cmd_rotate(_args):
+    old_pub = load_pub()
+    old_pw = os.environ.get("BUS_UPDATE_OLD_PASSPHRASE")
+    if old_pw is None:
+        old_pw = getpass.getpass("Current update signing passphrase: ")
+    old_seed = derive_seed(old_pw, old_pub["salt"], old_pub.get("n", SCRYPT_N), old_pub.get("r", SCRYPT_R), old_pub.get("p", SCRYPT_P))
+    if ed25519_pubkey(old_seed).hex() != old_pub["pubkey"]:
+        del old_seed, old_pw
+        sys.exit("wrong current passphrase: does not match updates.pub")
+
+    new_pw = os.environ.get("BUS_UPDATE_NEW_PASSPHRASE")
+    if new_pw is None:
+        new_pw = getpass.getpass("New update signing passphrase: ")
+        if not new_pw:
+            sys.exit("empty new passphrase")
+        new_pw2 = getpass.getpass("Confirm new passphrase: ")
+        if new_pw != new_pw2:
+            sys.exit("new passphrases do not match")
+
+    new_salt = os.urandom(16).hex()
+    new_seed = derive_seed(new_pw, new_salt)
+    new_pk = ed25519_pubkey(new_seed)
+    del new_seed, new_pw
+
+    new_pub = {
+        "kdf": "scrypt",
+        "n": SCRYPT_N,
+        "r": SCRYPT_R,
+        "p": SCRYPT_P,
+        "salt": new_salt,
+        "pubkey": new_pk.hex(),
+    }
+    raw = (json.dumps(new_pub, indent=2) + "\n").encode("utf-8")
+    ts = str(int(time.time()))
+    sha = hashlib.sha256(raw).hexdigest()
+    sig = ed25519_sign(old_seed, sign_rotation_payload(ts, sha))
+    del old_seed, old_pw
+
+    headers = {
+        "x-kind": "agentbus-key-rotation",
+        "x-ts": ts,
+        "x-sha256": sha,
+        "x-ed25519-sig": base64.b64encode(sig).decode(),
+        "x-from": f"host.{wire.host_label()}",
+    }
+    api(
+        "POST",
+        f"/exchanges/{VHOST}/{EXCHANGE}/publish",
+        {
+            "routing_key": ROUTING_KEY,
+            "payload": base64.b64encode(raw).decode(),
+            "payload_encoding": "base64",
+            "properties": {"delivery_mode": 2, "timestamp": int(ts), "headers": headers},
+        },
+        use_write=True,
+    )
+    write_pub(new_pub)
+    print(f"rotated update signing key -> pubkey {new_pk.hex()[:16]}... (published signed rotation to updates channel)")
+
+
 def cmd_list(_args):
     pub_cfg = load_pub()
     state = read_state()
@@ -548,8 +662,12 @@ def cmd_list(_args):
         if not item:
             print("INVALID SIGNATURE (ignored)")
             continue
-        mark = " [installed]" if item["sha256"] == cur_sha else ""
         t = time.strftime("%Y-%m-%d %H:%M", time.localtime(item["ts"]))
+        if item["kind"] == "rotation":
+            pub_cfg = item["new_pub"]
+            print(f"{t}  [KEY ROTATION]  pubkey:{pub_cfg['pubkey'][:16]}  from:{item['from']}")
+            continue
+        mark = " [installed]" if item["sha256"] == cur_sha else ""
         note = f"  {item['note']}" if item["note"] else ""
         print(f"{t}  {item['version']}  sha256:{item['sha256'][:12]}  from:{item['from']}{mark}{note}")
 
@@ -562,16 +680,31 @@ def cmd_fetch(args):
     cur_ts = int(state.get("ts", 0))
     cur_sha = state.get("sha256", "")
 
-    valid = []
-    for m in peek_updates():
+    msgs = sorted(
+        peek_updates(),
+        key=lambda m: int(((m.get("properties") or {}).get("headers") or {}).get("x-ts", 0) or 0),
+    )
+    newest = None
+    rotated = False
+    for m in msgs:
         item = verify_message(m, pub_cfg)
-        if item:
-            valid.append(item)
-    if not valid:
-        print("no validly signed updates found")
+        if not item:
+            continue
+        if item["kind"] == "rotation":
+            if item["new_pub"].get("pubkey") != pub_cfg.get("pubkey"):
+                pub_cfg = item["new_pub"]
+                if not check_only:
+                    write_pub(pub_cfg)
+                rotated = True
+        elif item["kind"] == "update":
+            if newest is None or item["ts"] >= newest["ts"]:
+                newest = item
+    if rotated:
+        print(f"updated signing public key -> {pub_cfg['pubkey'][:16]}...")
+    if not newest:
+        if not rotated:
+            print("no validly signed updates found")
         return
-    valid.sort(key=lambda x: x["ts"])
-    newest = valid[-1]
     if not force and (newest["sha256"] == cur_sha or newest["ts"] <= cur_ts):
         print(f"up to date ({state.get('version', newest['version'])}, sha256:{newest['sha256'][:12]})")
         return
@@ -652,6 +785,12 @@ def cmd_follow(args):
                     if not item:
                         print("rejected unsigned/invalid update message", file=sys.stderr, flush=True)
                         continue
+                    if item["kind"] == "rotation":
+                        pub_cfg = item["new_pub"]
+                        if not notify_only:
+                            write_pub(pub_cfg)
+                        print(f"rotated signing public key -> {pub_cfg['pubkey'][:16]}...", flush=True)
+                        continue
                     if notify_only:
                         print(f"update available: {item['version']} (sha256:{item['sha256'][:12]})", flush=True)
                     else:
@@ -691,6 +830,8 @@ def main():
     cmds = {
         "init": cmd_init,
         "publish": cmd_publish,
+        "rotate": cmd_rotate,
+        "passwd": cmd_rotate,
         "list": cmd_list,
         "fetch": cmd_fetch,
         "follow": cmd_follow,

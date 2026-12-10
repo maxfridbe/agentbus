@@ -8,9 +8,13 @@ description = "A panel (Wayland overlay; a window on Windows) of the agent bus: 
 anyhow = "1.0"
 base64 = "0.22"
 cairo-rs = { version = "0.22.0", features = ["png"] }
+hmac = "0.12"
 libc = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+scrypt = { version = "0.11", default-features = false }
 serde_json = "1.0"
+sha2 = "0.10"
+sha3 = "0.10"
 ureq = "3.2.0"
 xkeysym = "0.2"
 
@@ -28,8 +32,6 @@ winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 softbuffer = { version = "0.4", default-features = false }
 arboard = "3"
 zip = { version = "2", default-features = false, features = ["deflate"] }
-hmac = "0.12"
-sha2 = "0.10"
 windows-sys = { version = "0.59", features = ["Win32_Media_Audio", "Win32_Graphics_Gdi", "Win32_Foundation", "Win32_System_Threading", "Win32_Security", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]

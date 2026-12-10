@@ -17,7 +17,8 @@ use anyhow::{bail, Context, Result};
 use base64::Engine;
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
+use sha3::Sha3_512;
 
 /// Default HTTP timeout in seconds for RabbitMQ management API calls.
 ///
@@ -35,12 +36,26 @@ const WAIT_POLL_MS: u64 = 250;
 const RMQ_MGMT_PORT: u16 = 15672;
 
 type HmacSha256 = Hmac<Sha256>;
+type HmacSha512 = Hmac<Sha512>;
+
+/// scrypt log2(N) parameter (2^15 = 32768) matching `bus/bin/amqp_consume.py`.
+const SCRYPT_LOG_N: u8 = 15;
+/// scrypt block size parameter matching `bus/bin/amqp_consume.py`.
+const SCRYPT_R: u32 = 8;
+/// scrypt parallelization parameter matching `bus/bin/amqp_consume.py`.
+const SCRYPT_P: u32 = 1;
+
+/// Reserved keys in `config.json` that are metadata rather than space passwords.
+const RESERVED_CONFIG_KEYS: &[&str] = &["rabbitmq", "name", "host", "host_label", "updates_pub"];
 
 struct BusConfig {
     dir: PathBuf,
     space: String,
+    vhost: String,
     user: String,
     pass: String,
+    derived_key: Option<Vec<u8>>,
+    use_json_config: bool,
     nodes: Vec<(String, String)>,
 }
 
@@ -132,8 +147,194 @@ fn host_label(dir: &Path) -> String {
         .to_ascii_lowercase()
 }
 
+/// Derives `(rmq_pass_64hex, sign_key_128hex)` using `agentbus-kdf-v2`:
+/// `scrypt(N=32768, r=8, p=1, dklen=64)` + dual-family `HMAC-SHA-512 XOR SHA3-512`
+/// with domain separation, cached locally at `~/.cache/agent-inbox/.kdf-v2-cache.json`.
+fn derive_space_keys(space: &str, password: &str) -> (String, String) {
+    let mut ck = Sha3_512::new();
+    ck.update(space.as_bytes());
+    ck.update([0u8]);
+    ck.update(password.as_bytes());
+    let cache_key = hex_encode(&ck.finalize());
+    let cache_path = home_dir()
+        .join(".cache")
+        .join("agent-inbox")
+        .join(".kdf-v2-cache.json");
+
+    let mut cache_map = fs::read_to_string(&cache_path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Map<String, Value>>(&t).ok())
+        .unwrap_or_default();
+    if let Some(hit) = cache_map.get(&cache_key) {
+        if let (Some(rmq), Some(sign)) = (hit["rmq"].as_str(), hit["sign"].as_str()) {
+            if !rmq.is_empty() && !sign.is_empty() {
+                return (rmq.to_string(), sign.to_string());
+            }
+        }
+    }
+
+    let salt = format!("agentbus-kdf-v2:{space}");
+    let params = scrypt::Params::new(SCRYPT_LOG_N, SCRYPT_R, SCRYPT_P, 64)
+        .expect("static scrypt parameters are valid");
+    let mut seed = [0u8; 64];
+    scrypt::scrypt(password.as_bytes(), salt.as_bytes(), &params, &mut seed)
+        .expect("scrypt output buffer is 64 bytes");
+
+    let combo = |domain: &str| -> String {
+        let mut mac = HmacSha512::new_from_slice(&seed).expect("HMAC accepts any key size");
+        mac.update(domain.as_bytes());
+        let a = mac.finalize().into_bytes();
+
+        let mut h3 = Sha3_512::new();
+        h3.update(seed);
+        h3.update([0u8]);
+        h3.update(domain.as_bytes());
+        let b = h3.finalize();
+
+        let mut out = [0u8; 64];
+        for i in 0..64 {
+            out[i] = a[i] ^ b[i];
+        }
+        hex_encode(&out)
+    };
+
+    let rmq_pass = combo(&format!("rmq-v2:{space}"))[..64].to_string();
+    let sign_key = combo(&format!("sign-v2:{space}"));
+
+    if let Some(parent) = cache_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    cache_map.insert(
+        cache_key,
+        json!({ "rmq": rmq_pass, "sign": sign_key }),
+    );
+    if let Ok(serialized) = serde_json::to_string(&Value::Object(cache_map)) {
+        let tmp = cache_path.with_extension("json.new");
+        if fs::write(&tmp, serialized).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            }
+            let _ = fs::rename(&tmp, &cache_path);
+        }
+    }
+
+    (rmq_pass, sign_key)
+}
+
+fn parse_rabbitmq_host(raw: &str) -> String {
+    let mut h = raw.trim();
+    if let Some((_, rest)) = h.split_once("://") {
+        h = rest;
+    }
+    if let Some((_, rest)) = h.rsplit_once('@') {
+        h = rest;
+    }
+    if let Some((host, _)) = h.split_once('/') {
+        h = host;
+    }
+    if let Some((host, _)) = h.split_once(':') {
+        h = host;
+    }
+    h.trim().to_string()
+}
+
+fn config_json_path(dir: &Path) -> PathBuf {
+    if let Ok(p) = env::var("AGENTBUS_CONFIG") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    dir.join("config.json")
+}
+
 fn load_config(override_space: Option<&str>) -> Result<BusConfig> {
     let dir = rmq_dir();
+    let cfg_path = config_json_path(&dir);
+
+    if cfg_path.is_file() {
+        let text = fs::read_to_string(&cfg_path)
+            .with_context(|| format!("failed to read {}", cfg_path.display()))?;
+        let val: Value = serde_json::from_str(&text)
+            .with_context(|| format!("invalid JSON in {}", cfg_path.display()))?;
+        let obj = val
+            .as_object()
+            .context("config.json root must be a JSON object")?;
+
+        let spaces: Vec<(String, String)> = obj
+            .iter()
+            .filter(|(k, _)| !RESERVED_CONFIG_KEYS.contains(&k.as_str()))
+            .filter_map(|(k, v)| {
+                let s = v.as_str()?.trim();
+                if s.is_empty() {
+                    None
+                } else {
+                    Some((k.clone(), s.to_string()))
+                }
+            })
+            .collect();
+        if spaces.is_empty() {
+            bail!("no spaces configured in {}", cfg_path.display());
+        }
+
+        let detected = detect_space(&dir, override_space);
+        let (space, pass) = if let Some((s, p)) = spaces.iter().find(|(s, _)| s == &detected) {
+            (s.clone(), p.clone())
+        } else if override_space.is_some() {
+            bail!("space '{detected}' not configured in {}", cfg_path.display());
+        } else if let Some((s, p)) = spaces.iter().find(|(s, _)| s == "personal") {
+            (s.clone(), p.clone())
+        } else {
+            spaces[0].clone()
+        };
+
+        let mut nodes = Vec::new();
+        if let Some(rmq) = obj.get("rabbitmq") {
+            match rmq {
+                Value::Array(arr) => {
+                    for (idx, item) in arr.iter().enumerate() {
+                        if let Some(s) = item.as_str() {
+                            let h = parse_rabbitmq_host(s);
+                            if !h.is_empty() {
+                                nodes.push((format!("node{}", idx + 1), h));
+                            }
+                        }
+                    }
+                }
+                Value::String(s) => {
+                    for (idx, part) in s
+                        .split(|c: char| c.is_whitespace() || c == ',')
+                        .filter(|p| !p.is_empty())
+                        .enumerate()
+                    {
+                        let h = parse_rabbitmq_host(part);
+                        if !h.is_empty() {
+                            nodes.push((format!("node{}", idx + 1), h));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if nodes.is_empty() {
+            bail!("config.json missing 'rabbitmq' host(s)");
+        }
+
+        let user = format!("agents-{space}");
+        let (rmq_pass, sign_key) = derive_space_keys(&space, &pass);
+        return Ok(BusConfig {
+            dir,
+            vhost: space.clone(),
+            space,
+            user,
+            pass: rmq_pass,
+            derived_key: Some(sign_key.into_bytes()),
+            use_json_config: true,
+            nodes,
+        });
+    }
+
     let space = detect_space(&dir, override_space);
 
     let creds_text = fs::read_to_string(dir.join("credentials"))
@@ -175,27 +376,34 @@ fn load_config(override_space: Option<&str>) -> Result<BusConfig> {
     let me_alt = format!("{me}-1");
     nodes.sort_by_key(|(n, _)| if *n == me || *n == me_alt { 0 } else { 1 });
 
+    let vhost = if space == "work" {
+        "work".to_string()
+    } else {
+        "%2F".to_string()
+    };
+
     Ok(BusConfig {
         dir,
         space,
+        vhost,
         user,
         pass,
+        derived_key: None,
+        use_json_config: false,
         nodes,
     })
 }
 
 impl BusConfig {
     fn vhost(&self) -> &str {
-        if self.space == "work" {
-            "work"
-        } else {
-            "%2F"
-        }
+        &self.vhost
     }
 
     fn inbox_dir(&self) -> PathBuf {
         let base = home_dir().join(".cache").join("agent-inbox");
-        if self.space == "work" {
+        if self.use_json_config {
+            base.join(&self.space)
+        } else if self.space == "work" {
             base.join("work")
         } else {
             base
@@ -203,6 +411,9 @@ impl BusConfig {
     }
 
     fn signing_key(&self) -> Result<Vec<u8>> {
+        if let Some(k) = &self.derived_key {
+            return Ok(k.clone());
+        }
         if self.space == "work" {
             let wk = self.dir.join("signing.work.key");
             if wk.is_file() {
@@ -598,6 +809,8 @@ Commands:
   bugs [args...]                    Manage bug reports (forwards to bugs.sh)
   release [args...]                 Manage program builds (forwards to release.sh)
   update [args...]                  Manage signed bus updates (forwards to bus_update.sh)
+  updatepassword                    Rotate update signing passphrase (forwards to bus_update.sh rotate)
+  space [args...]                   Manage spaces and combo-KDF passwords (forwards to agentbus.py space)
   help [COMMAND]                    Show help for a command
 
 Run `agentbus <command> -h` for command-specific help."
@@ -617,7 +830,9 @@ fn print_cmd_help(cmd: &str) {
         "rename" => println!("Usage: agentbus rename [OPTIONS] NEW-NAME  — move inbox to a new friendly name."),
         "bugs" => println!("Usage: agentbus bugs <list|show|file|status> [args...]  — manage bug reports."),
         "release" => println!("Usage: agentbus release <list|fetch|publish|follow> [args...]  — manage program builds."),
-        "update" => println!("Usage: agentbus update <init|publish|list|fetch|follow|self-test> [args...]  — manage signed updates."),
+        "update" => println!("Usage: agentbus update <init|publish|rotate|list|fetch|follow|self-test> [args...]  — manage signed updates."),
+        "updatepassword" => println!("Usage: agentbus updatepassword  — rotate the update signing passphrase."),
+        "space" => println!("Usage: agentbus space <list|add|passwd|rm|sync|push|export|derive> [args...]  — manage spaces and combo-KDF passwords."),
         _ => print_usage(),
     }
 }
@@ -776,6 +991,16 @@ fn main() -> Result<()> {
         "bugs" => forward_helper(&cfg, "bugs.sh", rest)?,
         "release" => forward_helper(&cfg, "release.sh", rest)?,
         "update" => forward_helper(&cfg, "bus_update.sh", rest)?,
+        "updatepassword" => {
+            let mut forwarded = vec!["rotate".to_string()];
+            forwarded.extend_from_slice(rest);
+            forward_helper(&cfg, "bus_update.sh", &forwarded)?;
+        }
+        "space" => {
+            let mut forwarded = vec!["space".to_string()];
+            forwarded.extend_from_slice(rest);
+            forward_helper(&cfg, "agentbus.py", &forwarded)?;
+        }
         other => bail!("unknown command: {other} (run `agentbus -h` for help)"),
     }
     Ok(())
@@ -798,5 +1023,18 @@ mod tests {
     fn hmac_signing_matches_expected_hex_length() {
         let sig = sign_msg(b"secret", "1700000000", "agent.agy.host.task", b"hello").unwrap();
         assert_eq!(sig.len(), 64);
+    }
+
+    #[test]
+    fn combo_kdf_v2_matches_python_reference_vector() {
+        let (rmq_pass, sign_key) = derive_space_keys("bob", "bobpassword");
+        assert_eq!(
+            rmq_pass,
+            "d038a93f92f44a7144833a36777b133d3507ece7a8d669308e8b3ca5502f2cb5"
+        );
+        assert_eq!(
+            sign_key,
+            "fa1886b4cf30fe2b05730a3897c80739cf1d488b03f9e079fb2c05a9233522fa0c0c10c4f6bbacf7519b7ad8158fd334a485465d8d6587027a6576b196daf997"
+        );
     }
 }

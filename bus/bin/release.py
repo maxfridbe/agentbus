@@ -35,8 +35,9 @@ sys.path.insert(0, os.path.join(D, "bin"))
 import amqp_consume as wire  # noqa: E402  (the AMQP connection, signing, node list)
 
 QUEUE = "agents.releases"
-INBOX = os.path.expanduser("~/.cache/agent-inbox")
-KEY = open(os.path.join(D, "signing.key")).read().strip().encode()
+INBOX = os.environ.get("RMQ_INBOX_DIR", os.path.expanduser("~/.cache/agent-inbox"))
+VH = os.environ.get("RMQ_VHOST", "personal" if wire.load_config() else "%2F")
+KEY = wire.signing_key()
 
 
 def api(method, path, body=None):
@@ -60,9 +61,9 @@ def api(method, path, body=None):
 
 
 def ensure_queue():
-    api("PUT", "/queues/%2F/" + QUEUE, {"durable": True, "arguments": {
+    api("PUT", f"/queues/{VH}/" + QUEUE, {"durable": True, "arguments": {
         "x-queue-type": "quorum", "x-max-length": 12, "x-overflow": "drop-head"}})
-    api("POST", "/bindings/%2F/e/agents/q/" + QUEUE, {"routing_key": "release.#"})
+    api("POST", f"/bindings/{VH}/e/agents/q/" + QUEUE, {"routing_key": "release.#"})
 
 
 def log(msg):
@@ -79,7 +80,7 @@ def publish(name, path):
     headers = {"x-ts": ts, "x-sig": wire.sign(KEY, ts, rk, body), "x-from": f"host.{wire.host_label()}",
                "x-kind": "release", "x-name": name, "x-sha256": hashlib.sha256(raw).hexdigest(), "x-size": str(len(raw))}
     ensure_queue()
-    r = api("POST", "/exchanges/%2F/agents/publish", {"routing_key": rk, "payload": base64.b64encode(body).decode(),
+    r = api("POST", f"/exchanges/{VH}/agents/publish", {"routing_key": rk, "payload": base64.b64encode(body).decode(),
              "payload_encoding": "base64", "properties": {"delivery_mode": 2, "timestamp": int(ts), "headers": headers}})
     print(f"published {name}: {len(raw)} bytes ({len(body)} gzipped), sha256 {headers['x-sha256'][:16]}, routed {r.get('routed')}")
 
@@ -134,7 +135,7 @@ def kept():
         ensure_queue()  # (a queue made on one side of a split is gone once the cluster heals)
     except IOError:
         pass
-    out = api("POST", f"/queues/%2F/{QUEUE}/get", {"count": 100, "ackmode": "ack_requeue_true", "encoding": "base64", "truncate": 50000000})
+    out = api("POST", f"/queues/{VH}/{QUEUE}/get", {"count": 100, "ackmode": "ack_requeue_true", "encoding": "base64", "truncate": 50000000})
     rows = []
     for m in out or []:
         hd = (m.get("properties") or {}).get("headers") or {}

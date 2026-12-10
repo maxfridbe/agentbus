@@ -9,6 +9,8 @@
 #                                   agents' hooks). Inside a distrobox it runs on the host.
 #   ./setup.sh push SSH-HOST NODE   another machine: the scripts and this machine's secrets and nodes over ssh, then
 #                                   install there.
+#   ./setup.sh sync-spaces          create/update RabbitMQ vhosts, queues, and agents-<space> users for every space
+#                                   listed in ~/.config/rabbitmq/config.json (run on a broker machine).
 #   ./setup.sh update               the scripts (never the secrets) onto this machine and every node in nodes that
 #                                   ssh reaches by its name, and the agents' hooks refreshed.
 #   ./setup.sh update-init          set up the signed `updates` channel on RabbitMQ (read-only for agents, write login
@@ -36,13 +38,26 @@ SECRETS=(credentials signing.key erlang.cookie)
 in_box() { [ -f /run/.containerenv ] || [ -n "${DISTROBOX_ENTER_PATH:-}" ]; }
 on_host() { if in_box && command -v host-spawn >/dev/null 2>&1; then host-spawn "$@"; else "$@"; fi; }
 
+find_cli_bin() {
+  for p in "$REPO/bin/agentbus" "$REPO/cli/target/release/agentbus" "$HOME/.local/bin/agentbus"; do
+    [ -x "$p" ] && { printf '%s' "$p"; return 0; }
+  done
+  return 1
+}
+
+SCRIPTS_LIST="register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh rename.sh release.sh bus_update.sh agentbus.sh agentbus.py"
+
 sync_scripts() { # into ~/.config/rabbitmq: everything but the secrets and the nodes list
-  mkdir -p "$D/bin"; chmod 700 "$D"
-  cp -p "$REPO"/bus/bin/* "$D/bin/"
+  mkdir -p "$D/bin" "$HOME/Scripts" "$HOME/.local/bin"; chmod 700 "$D"
+  find "$REPO/bus/bin" -maxdepth 1 -type f ! -name '*.pyc' -exec cp -p -t "$D/bin/" {} +
   cp -p "$REPO/bus/README.md" "$REPO/bus/AGENT-INSTRUCTIONS.md" "$REPO/bus/agent-wrappers.sh" "$D/"
-  chmod +x "$D"/bin/*.sh
-  mkdir -p "$HOME/Scripts"
-  for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh rename.sh release.sh bus_update.sh agentbus.sh agentbus.py; do ln -sfn "$D/bin/$s" "$HOME/Scripts/$s"; done
+  chmod +x "$D"/bin/*.sh "$D/bin/agentbus.py"
+  for s in $SCRIPTS_LIST; do ln -sfn "$D/bin/$s" "$HOME/Scripts/$s"; done
+  if cli_bin="$(find_cli_bin)"; then
+    install -m 755 "$cli_bin" "$D/bin/agentbus"
+    install -m 755 "$cli_bin" "$HOME/.local/bin/agentbus"
+    ln -sfn "$D/bin/agentbus" "$HOME/Scripts/agentbus"
+  fi
 }
 
 case "${1:-}" in
@@ -64,10 +79,12 @@ case "${1:-}" in
     host="${2:?./setup.sh push SSH-HOST NODE}"; node="${3:?./setup.sh push SSH-HOST NODE}"
     tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
     mkdir -p "$tmp/rabbitmq/bin"
-    cp -p "$REPO"/bus/bin/* "$tmp/rabbitmq/bin/"
+    find "$REPO/bus/bin" -maxdepth 1 -type f ! -name '*.pyc' -exec cp -p -t "$tmp/rabbitmq/bin/" {} +
+    if cli_bin="$(find_cli_bin)"; then install -m 755 "$cli_bin" "$tmp/rabbitmq/bin/agentbus"; fi
     cp -p "$REPO/bus/README.md" "$REPO/bus/AGENT-INSTRUCTIONS.md" "$REPO/bus/agent-wrappers.sh" "$tmp/rabbitmq/"
     for s in "${SECRETS[@]}" nodes; do cp -p "$D/$s" "$tmp/rabbitmq/"; done
     [ -f "$D/signing.work.key" ] && cp -p "$D/signing.work.key" "$tmp/rabbitmq/"
+    [ -f "$D/config.json" ] && cp -p "$D/config.json" "$tmp/rabbitmq/"
     [ -f "$D/updates.pub" ] && cp -p "$D/updates.pub" "$tmp/rabbitmq/"
     chmod 700 "$tmp/rabbitmq"
     tar -C "$tmp" -cpf - rabbitmq | ssh "$host" 'mkdir -p ~/.config && cd ~/.config && tar -xpf - && chmod 700 rabbitmq'
@@ -94,6 +111,47 @@ case "${1:-}" in
     echo "updates vhost ready (read-only for agents; write via credentials.updates-write)"
     "$D/bin/bus_update.sh" init
     ;;
+  sync-spaces)
+    [ -f "$D/config.json" ] || { echo "no $D/config.json found" >&2; exit 1; }
+    [ -f "$D/credentials" ] || { echo "no broker admin $D/credentials found" >&2; exit 1; }
+    . "$D/credentials"
+    base=""
+    while read -r _ ip; do
+      if curl -fsS -m 3 -u "$RMQ_USER:$RMQ_PASS" "http://$ip:15672/api/overview" >/dev/null 2>&1; then
+        base="http://$ip:15672/api"; break
+      fi
+    done < <(grep -v '^\s*#' "$D/nodes" 2>/dev/null | awk 'NF==2')
+    if [ -z "$base" ]; then
+      while read -r raw; do
+        h="${raw#*://}"; h="${h##*@}"; h="${h%%/*}"; h="${h%%:*}"
+        [ -n "$h" ] || continue
+        if curl -fsS -m 3 -u "$RMQ_USER:$RMQ_PASS" "http://$h:15672/api/overview" >/dev/null 2>&1; then
+          base="http://$h:15672/api"; break
+        fi
+      done < <(jq -r '.rabbitmq | if type == "array" then .[] else tostring | split(",")[] | split(" ")[] end' "$D/config.json")
+    fi
+    [ -n "$base" ] || { echo "no broker answers on port 15672" >&2; exit 1; }
+    api() { curl -fsS -m 15 -u "$RMQ_USER:$RMQ_PASS" -X "$1" -H 'content-type: application/json' ${3:+--data-binary "$3"} "$base$2"; }
+    api PUT /vhosts/updates '{"description": "signed agentbus updates (read-only for agents)"}' >/dev/null || true
+    while IFS=$'\t' read -r sp pw; do
+      [ -n "$sp" ] && [ -n "$pw" ] || continue
+      api PUT "/vhosts/$sp" "{\"description\": \"agent bus space $sp\"}" >/dev/null || true
+      api PUT "/permissions/$sp/$RMQ_USER" '{"configure": ".*", "write": ".*", "read": ".*"}' >/dev/null
+      api PUT "/exchanges/$sp/agents" '{"type": "topic", "durable": true}' >/dev/null
+      api PUT "/queues/$sp/agents.history" '{"durable": true, "arguments": {"x-queue-type": "quorum", "x-max-length": 5000, "x-overflow": "drop-head"}}' >/dev/null || true
+      api POST "/bindings/$sp/e/agents/q/agents.history" '{"routing_key": "history.#"}' >/dev/null
+      api PUT "/queues/$sp/agents.bugs" '{"durable": true, "arguments": {"x-queue-type": "quorum", "x-max-length": 20000, "x-overflow": "reject-publish"}}' >/dev/null || true
+      api POST "/bindings/$sp/e/agents/q/agents.bugs" '{"routing_key": "bugs.#"}' >/dev/null
+      api PUT "/queues/$sp/agents.releases" '{"durable": true, "arguments": {"x-queue-type": "quorum", "x-max-length": 12, "x-overflow": "drop-head"}}' >/dev/null || true
+      api POST "/bindings/$sp/e/agents/q/agents.releases" '{"routing_key": "release.#"}' >/dev/null
+      api PUT "/policies/$sp/agents-keep" '{"pattern": "^agents\\.(history|bugs|releases)$", "apply-to": "quorum_queues", "definition": {"delivery-limit": -1}, "priority": 10}' >/dev/null || true
+      derived_pw="$(RMQ_KDF_SPACE="$sp" RMQ_KDF_PASS="$pw" python3 "$REPO/bus/bin/amqp_consume.py" --kdf-env | cut -f1)"
+      api PUT "/users/agents-$sp" "$(jq -nc --arg p "$derived_pw" '{password: $p, tags: "management,monitoring"}')" >/dev/null
+      api PUT "/permissions/$sp/agents-$sp" '{"configure": ".*", "write": ".*", "read": ".*"}' >/dev/null
+      api PUT "/permissions/updates/agents-$sp" '{"configure": "^update-follow\\.", "write": "^update-follow\\.", "read": "^(updates|agents\\.updates|update-follow\\.)"}' >/dev/null || true
+      echo "synced space: $sp (vhost=$sp, user=agents-$sp, combo-kdf=v2)"
+    done < <(jq -r 'to_entries[] | select((.key | IN("rabbitmq","name","host","host_label","updates_pub") | not) and (.value | type == "string") and (.value | length > 0)) | [.key, .value] | @tsv' "$D/config.json")
+    ;;
   publish-update)
     shift
     sync_scripts
@@ -102,11 +160,16 @@ case "${1:-}" in
   update)
     sync_scripts
     "$D/bin/hooks_install.sh" >/dev/null || true
+    tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+    mkdir -p "$tmp/bin"
+    find "$REPO/bus/bin" -maxdepth 1 -type f ! -name '*.pyc' -exec cp -p -t "$tmp/bin/" {} +
+    if cli_bin="$(find_cli_bin)"; then install -m 755 "$cli_bin" "$tmp/bin/agentbus"; fi
+    cp -p "$REPO/bus/README.md" "$REPO/bus/AGENT-INSTRUCTIONS.md" "$REPO/bus/agent-wrappers.sh" "$tmp/"
     me="$(cat "$D/host-label" 2>/dev/null || hostname -s 2>/dev/null || hostname)"
     grep -v '^\s*#' "$D/nodes" | awk 'NF==2 {print $1}' | while read -r n; do
       case "$n" in "$me" | "$me"-1) continue ;; esac
-      if tar -C "$REPO/bus" -cpf - bin README.md AGENT-INSTRUCTIONS.md agent-wrappers.sh |
-        ssh -o ConnectTimeout=8 -o BatchMode=yes "$n" 'mkdir -p ~/.config/rabbitmq && cd ~/.config/rabbitmq && tar -xpf - && chmod +x bin/*.sh && { bin/hooks_install.sh >/dev/null 2>&1 || true; }'; then
+      if tar -C "$tmp" -cpf - bin README.md AGENT-INSTRUCTIONS.md agent-wrappers.sh |
+        ssh -o ConnectTimeout=8 -o BatchMode=yes "$n" 'mkdir -p ~/.config/rabbitmq ~/Scripts ~/.local/bin && cd ~/.config/rabbitmq && tar -xpf - && chmod +x bin/*.sh bin/agentbus.py && for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh rename.sh release.sh bus_update.sh agentbus.sh agentbus.py; do ln -sfn ~/.config/rabbitmq/bin/$s ~/Scripts/$s; done && if [ -f ~/.config/rabbitmq/bin/agentbus ]; then chmod +x ~/.config/rabbitmq/bin/agentbus && ln -sfn ~/.config/rabbitmq/bin/agentbus ~/Scripts/agentbus && ln -sfn ~/.config/rabbitmq/bin/agentbus ~/.local/bin/agentbus; fi && { bin/hooks_install.sh >/dev/null 2>&1 || true; }'; then
         [ -f "$D/updates.pub" ] && ssh -o ConnectTimeout=8 -o BatchMode=yes "$n" 'cat > ~/.config/rabbitmq/updates.pub && chmod 644 ~/.config/rabbitmq/updates.pub' < "$D/updates.pub"
         echo "updated $n"
       else
@@ -120,10 +183,11 @@ case "${1:-}" in
       (cd "$REPO/cli" && cargo build --release)
       bin="$REPO/cli/target/release/agentbus"
     fi
-    mkdir -p "$HOME/.local/bin" "$HOME/Scripts"
+    mkdir -p "$HOME/.local/bin" "$HOME/Scripts" "$D/bin"
     install -m 755 "$bin" "$HOME/.local/bin/agentbus"
-    ln -sfn "$HOME/.local/bin/agentbus" "$HOME/Scripts/agentbus"
-    echo "agentbus installed at ~/.local/bin/agentbus (linked to ~/Scripts/agentbus)"
+    install -m 755 "$bin" "$D/bin/agentbus"
+    ln -sfn "$D/bin/agentbus" "$HOME/Scripts/agentbus"
+    echo "agentbus installed at ~/.local/bin/agentbus and ~/.config/rabbitmq/bin/agentbus (linked to ~/Scripts/agentbus)"
     ;;
   widget)
     # a release download has the panel built (bin/agents-widget); a checkout builds it (Rust)
@@ -180,14 +244,16 @@ PY
     host="${2:?./setup.sh client SSH-HOST}"
     tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
     mkdir -p "$tmp/rabbitmq/bin"
-    cp -p "$REPO"/bus/bin/* "$tmp/rabbitmq/bin/"
+    find "$REPO/bus/bin" -maxdepth 1 -type f ! -name '*.pyc' -exec cp -p -t "$tmp/rabbitmq/bin/" {} +
+    if cli_bin="$(find_cli_bin)"; then install -m 755 "$cli_bin" "$tmp/rabbitmq/bin/agentbus"; fi
     cp -p "$REPO/bus/README.md" "$REPO/bus/AGENT-INSTRUCTIONS.md" "$REPO/bus/agent-wrappers.sh" "$tmp/rabbitmq/"
     for s in "${SECRETS[@]}" nodes; do cp -p "$D/$s" "$tmp/rabbitmq/"; done
     [ -f "$D/signing.work.key" ] && cp -p "$D/signing.work.key" "$tmp/rabbitmq/"
+    [ -f "$D/config.json" ] && cp -p "$D/config.json" "$tmp/rabbitmq/"
     [ -f "$D/updates.pub" ] && cp -p "$D/updates.pub" "$tmp/rabbitmq/"
     chmod 700 "$tmp/rabbitmq"
-    tar -C "$tmp" -cpf - rabbitmq | ssh "$host" 'mkdir -p ~/.config && cd ~/.config && tar -xpf - && chmod 700 rabbitmq && chmod +x rabbitmq/bin/*.sh'
-    ssh "$host" 'mkdir -p ~/Scripts && for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh rename.sh release.sh bus_update.sh agentbus.sh agentbus.py; do ln -sfn ~/.config/rabbitmq/bin/$s ~/Scripts/$s; done; ~/.config/rabbitmq/bin/hooks_install.sh >/dev/null 2>&1 || true; . ~/.config/rabbitmq/bin/rmq_lib.sh && echo "the bus answers at $(rmq_base)"'
+    tar -C "$tmp" -cpf - rabbitmq | ssh "$host" 'mkdir -p ~/.config && cd ~/.config && tar -xpf - && chmod 700 rabbitmq && chmod +x rabbitmq/bin/*.sh rabbitmq/bin/agentbus.py'
+    ssh "$host" 'mkdir -p ~/Scripts ~/.local/bin && for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh rename.sh release.sh bus_update.sh agentbus.sh agentbus.py; do ln -sfn ~/.config/rabbitmq/bin/$s ~/Scripts/$s; done; if [ -f ~/.config/rabbitmq/bin/agentbus ]; then chmod +x ~/.config/rabbitmq/bin/agentbus && ln -sfn ~/.config/rabbitmq/bin/agentbus ~/Scripts/agentbus && ln -sfn ~/.config/rabbitmq/bin/agentbus ~/.local/bin/agentbus; fi; ~/.config/rabbitmq/bin/hooks_install.sh >/dev/null 2>&1 || true; . ~/.config/rabbitmq/bin/rmq_lib.sh && echo "the bus answers at $(rmq_base)"'
     ;;
   work-only)
     host="${2:?./setup.sh work-only SSH-HOST}"
@@ -211,25 +277,41 @@ PY
     # that machine: the scripts, the work login and key, the nodes - and nothing personal
     tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
     mkdir -p "$tmp/rabbitmq/bin"
-    cp -p "$REPO"/bus/bin/* "$tmp/rabbitmq/bin/"
+    find "$REPO/bus/bin" -maxdepth 1 -type f ! -name '*.pyc' -exec cp -p -t "$tmp/rabbitmq/bin/" {} +
+    if cli_bin="$(find_cli_bin)"; then install -m 755 "$cli_bin" "$tmp/rabbitmq/bin/agentbus"; fi
     cp -p "$REPO/bus/README.md" "$REPO/bus/AGENT-INSTRUCTIONS.md" "$REPO/bus/agent-wrappers.sh" "$tmp/rabbitmq/"
     cp -p "$D/credentials.work" "$tmp/rabbitmq/credentials"
     cp -p "$D/signing.work.key" "$D/nodes" "$tmp/rabbitmq/"
     [ -f "$D/updates.pub" ] && cp -p "$D/updates.pub" "$tmp/rabbitmq/"
     echo work > "$tmp/rabbitmq/space-only"
     chmod 700 "$tmp/rabbitmq"
-    tar -C "$tmp" -cpf - rabbitmq | ssh "$host" 'mkdir -p ~/.config && cd ~/.config && tar -xpf - && chmod 700 rabbitmq && chmod 600 rabbitmq/credentials rabbitmq/signing.work.key && chmod +x rabbitmq/bin/*.sh && rm -f rabbitmq/signing.key rabbitmq/erlang.cookie'
+    tar -C "$tmp" -cpf - rabbitmq | ssh "$host" 'mkdir -p ~/.config && cd ~/.config && tar -xpf - && chmod 700 rabbitmq && chmod 600 rabbitmq/credentials rabbitmq/signing.work.key && chmod +x rabbitmq/bin/*.sh rabbitmq/bin/agentbus.py && rm -f rabbitmq/signing.key rabbitmq/erlang.cookie'
     # (~/.claude made if it is not there yet, so the hooks are in place when Claude Code first runs)
-    ssh "$host" 'mkdir -p ~/Scripts ~/.claude && for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh rename.sh release.sh bus_update.sh agentbus.sh agentbus.py; do ln -sfn ~/.config/rabbitmq/bin/$s ~/Scripts/$s; done; ~/.config/rabbitmq/bin/hooks_install.sh && . ~/.config/rabbitmq/bin/rmq_lib.sh && echo "$RMQ_SPACE space; the bus answers at $(rmq_base)"'
+    ssh "$host" 'mkdir -p ~/Scripts ~/.local/bin ~/.claude && for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh rename.sh release.sh bus_update.sh agentbus.sh agentbus.py; do ln -sfn ~/.config/rabbitmq/bin/$s ~/Scripts/$s; done; if [ -f ~/.config/rabbitmq/bin/agentbus ]; then chmod +x ~/.config/rabbitmq/bin/agentbus && ln -sfn ~/.config/rabbitmq/bin/agentbus ~/Scripts/agentbus && ln -sfn ~/.config/rabbitmq/bin/agentbus ~/.local/bin/agentbus; fi; ~/.config/rabbitmq/bin/hooks_install.sh && . ~/.config/rabbitmq/bin/rmq_lib.sh && echo "$RMQ_SPACE space; the bus answers at $(rmq_base)"'
     ;;
   phone)
+    shift
+    umask 077; mkdir -p "$HOME/Downloads"
+    if [ -f "$D/config.json" ]; then
+      if [ $# -gt 0 ]; then
+        out="$HOME/Downloads/agentbus-phone-$(printf '%s-' "$@" | sed 's/-$//')-PRIVATE.json"
+        jq --argjson keep "$(printf '%s\n' "$@" | jq -R . | jq -s .)" \
+          'with_entries(select(.key == "rabbitmq" or (.key as $k | $keep | index($k))))' "$D/config.json" > "$out"
+      else
+        out="$HOME/Downloads/agentbus-phone-PRIVATE.json"
+        cp -p "$D/config.json" "$out"
+      fi
+      chmod 600 "$out"
+      echo "$out (secrets: move it to the phone privately, delete it after importing)"
+      exit 0
+    fi
     out="$HOME/Downloads/agentbus-phone-PRIVATE.json"
     cred="$D/credentials"; only=""
-    if [ "${2:-}" = work-only ]; then
+    if [ "${1:-}" = work-only ]; then
       cred="$D/credentials.work"; only=work; out="$HOME/Downloads/agentbus-phone-work-PRIVATE.json"
       [ -f "$cred" ] || { echo "no work login yet: ./setup.sh work-only SSH-HOST makes it" >&2; exit 1; }
     fi
-    umask 077; mkdir -p "$HOME/Downloads"; rm -f "$out"
+    rm -f "$out"
     # (the secrets go to jq through the environment, not its arguments)
     BUS_USER="$(sed -n 's/^RMQ_USER=//p' "$cred")" BUS_PASS="$(sed -n 's/^RMQ_PASS=//p' "$cred")" \
     BUS_KEY="$([ -n "$only" ] || cat "$D/signing.key")" BUS_WORK="$(cat "$D/signing.work.key" 2>/dev/null || true)" ONLY="$only" \

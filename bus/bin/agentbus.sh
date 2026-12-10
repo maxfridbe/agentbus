@@ -27,7 +27,9 @@ Commands:
   rename [OPTIONS] NEW-NAME         Move the current inbox to a new friendly name
   bugs <list|show|file|status> ...  Manage bug reports (agents.bugs)
   release <list|fetch|publish|follow> ...  Manage program builds (agents.releases)
-  update <init|publish|list|fetch|follow|self-test> ...  Manage signed bus updates
+  update <init|publish|rotate|list|fetch|follow|self-test> ...  Manage signed bus updates
+  updatepassword                    Rotate the update signing passphrase (signs new key with old key)
+  space <list|add|passwd|rm|sync|push|export|derive> ...  Manage spaces and combo-KDF passwords
   help [COMMAND]                    Show help for a command
 
 Run `agentbus.sh <command> -h` for command-specific help.
@@ -47,7 +49,9 @@ cmd_help() {
     rename)   echo "Usage: agentbus.sh rename [--pid PID] [--title TITLE] NEW-NAME  — rename your inbox." ;;
     bugs)     echo "Usage: agentbus.sh bugs <file|list|show|status> [args...]  — manage bug reports on agents.bugs." ;;
     release)  echo "Usage: agentbus.sh release <publish|fetch|follow|list> [args...]  — manage program builds on agents.releases." ;;
-    update)   echo "Usage: agentbus.sh update <init|publish|list|fetch|follow|self-test> [args...]  — manage signed bus updates." ;;
+    update)   echo "Usage: agentbus.sh update <init|publish|rotate|list|fetch|follow|self-test> [args...]  — manage signed bus updates." ;;
+    updatepassword) echo "Usage: agentbus.sh updatepassword  — rotate the update signing passphrase (verifies current passphrase, publishes signed key rotation)." ;;
+    space)    echo "Usage: agentbus.sh space <list|add|passwd|rm|sync|push|export|derive> [args...]  — manage spaces and combo-KDF passwords." ;;
     ""|help)  usage ;;
     *)        echo "Unknown command: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -129,6 +133,8 @@ case "$cmd" in
   bugs)          exec "$BIN/bugs.sh" "$@" ;;
   release)       exec "$BIN/release.sh" "$@" ;;
   update)        exec "$BIN/bus_update.sh" "$@" ;;
+  updatepassword) exec "$BIN/bus_update.sh" rotate "$@" ;;
+  space)          exec python3 "$BIN/agentbus.py" space "$@" ;;
   *)
     echo "Unknown command: $cmd" >&2
     usage >&2

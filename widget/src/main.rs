@@ -121,47 +121,216 @@ fn bus_dir() -> PathBuf {
     home().join(".config/rabbitmq")
 }
 
-/// The space the panel shows: personal (vhost /) or work (vhost work). Every bus call below names it explicitly.
-static WORK: AtomicBool = AtomicBool::new(false);
-/// set when the space changed: the bus readers read again at once
+/// Reserved keys in `config.json` that are metadata rather than space passwords.
+const RESERVED_CONFIG_KEYS: &[&str] = &["rabbitmq", "name", "host", "host_label", "updates_pub"];
+
+fn config_json_path() -> PathBuf {
+    if let Ok(p) = std::env::var("AGENTBUS_CONFIG") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    bus_dir().join("config.json")
+}
+
+fn load_json_config() -> Option<serde_json::Map<String, serde_json::Value>> {
+    let text = fs::read_to_string(config_json_path()).ok()?;
+    serde_json::from_str::<serde_json::Value>(&text).ok()?.as_object().cloned()
+}
+
+fn parse_rabbitmq_host(raw: &str) -> String {
+    let mut h = raw.trim();
+    if let Some((_, rest)) = h.split_once("://") {
+        h = rest;
+    }
+    if let Some((_, rest)) = h.rsplit_once('@') {
+        h = rest;
+    }
+    if let Some((host, _)) = h.split_once('/') {
+        h = host;
+    }
+    if let Some((host, _)) = h.split_once(':') {
+        h = host;
+    }
+    h.trim().to_string()
+}
+
+/// Configured spaces in display order (from `config.json`, else legacy `personal`/`work`).
+fn configured_spaces() -> Vec<String> {
+    if let Some(obj) = load_json_config() {
+        let spaces: Vec<String> = obj
+            .iter()
+            .filter(|(k, _)| !RESERVED_CONFIG_KEYS.contains(&k.as_str()))
+            .filter_map(|(k, v)| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(|_| k.clone()))
+            .collect();
+        if !spaces.is_empty() {
+            return spaces;
+        }
+    }
+    if work_only() {
+        vec!["work".into()]
+    } else {
+        vec!["personal".into(), "work".into()]
+    }
+}
+
+fn default_space() -> String {
+    let spaces = configured_spaces();
+    if spaces.iter().any(|s| s == "personal") {
+        "personal".into()
+    } else {
+        spaces.into_iter().next().unwrap_or_else(|| "personal".into())
+    }
+}
+
+/// The space the panel currently shows (e.g. `personal`, `work`, `bob`).
+fn space_cell() -> &'static std::sync::Mutex<String> {
+    static CELL: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| std::sync::Mutex::new(default_space()))
+}
+
+/// Set when the space changed: the bus readers read again at once.
 static SPACE_CHANGED: AtomicBool = AtomicBool::new(false);
 
-/// A work-only machine (setup.sh work-only): it has no personal login or key, so no personal side
+fn current_space() -> String {
+    space_cell().lock().unwrap().clone()
+}
+
+fn set_current_space(space: &str) {
+    *space_cell().lock().unwrap() = space.to_string();
+}
+
+/// Legacy work-only marker (when `config.json` is not used).
 fn work_only() -> bool {
-    bus_dir().join("space-only").is_file()
+    load_json_config().is_none() && bus_dir().join("space-only").is_file()
 }
 
 fn is_work() -> bool {
-    WORK.load(Ordering::Relaxed)
+    current_space() == "work"
 }
 
-fn space_name(work: bool) -> &'static str {
-    if work { "work" } else { "personal" }
+/// The vhost as it goes in a management API path.
+fn space_vhost(space: &str) -> String {
+    if load_json_config().is_some() {
+        space.to_string()
+    } else if space == "work" {
+        "work".into()
+    } else {
+        "%2F".into()
+    }
 }
 
-/// The vhost as it goes in a management API path
-fn space_vhost(work: bool) -> &'static str {
-    if work { "work" } else { "%2F" }
+fn base_inbox_dir() -> PathBuf {
+    home().join(".cache/agent-inbox")
 }
 
-/// A space's inboxes folder: ~/.cache/agent-inbox (personal), ~/.cache/agent-inbox/work
-fn inbox_dir(work: bool) -> PathBuf {
-    let d = home().join(".cache/agent-inbox");
-    if work { d.join("work") } else { d }
+/// A space's inboxes folder: `~/.cache/agent-inbox/<space>` (with `config.json`), else legacy layout.
+fn inbox_dir(space: &str) -> PathBuf {
+    let d = base_inbox_dir();
+    if load_json_config().is_some() {
+        d.join(space)
+    } else if space == "work" {
+        d.join("work")
+    } else {
+        d
+    }
 }
 
 #[cfg(linux_desk)]
-/// A bus script (~/Scripts/NAME) run in the given space: RMQ_SPACE set explicitly, never inherited
-fn bus_script(name: &str, work: bool) -> Command {
+/// A bus script (`~/Scripts/NAME`) run in the given space: `RMQ_SPACE` set explicitly, never inherited.
+fn bus_script(name: &str, space: &str) -> Command {
     let mut c = Command::new(home().join("Scripts").join(name));
-    c.env("RMQ_SPACE", space_name(work));
+    c.env("RMQ_SPACE", space);
     c
 }
 
-fn credentials() -> Option<(String, String)> {
+/// Derives `(rmq_pass_64hex, sign_key_128hex)` using `agentbus-kdf-v2`:
+/// `scrypt(N=32768, r=8, p=1, dklen=64)` + dual-family `HMAC-SHA-512 XOR SHA3-512`,
+/// cached locally at `~/.cache/agent-inbox/.kdf-v2-cache.json` (mode 0600).
+fn derive_space_keys(space: &str, password: &str) -> (String, String) {
+    use hmac::{Hmac, Mac};
+    use sha2::{Digest, Sha512};
+    use sha3::Sha3_512;
+
+    let to_hex = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
+    let mut ck = Sha3_512::new();
+    ck.update(space.as_bytes());
+    ck.update([0u8]);
+    ck.update(password.as_bytes());
+    let cache_key = to_hex(&ck.finalize());
+    let cache_path = base_inbox_dir().join(".kdf-v2-cache.json");
+
+    let mut cache_map = fs::read_to_string(&cache_path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&t).ok())
+        .unwrap_or_default();
+    if let Some(hit) = cache_map.get(&cache_key) {
+        if let (Some(rmq), Some(sign)) = (hit["rmq"].as_str(), hit["sign"].as_str()) {
+            if !rmq.is_empty() && !sign.is_empty() {
+                return (rmq.to_string(), sign.to_string());
+            }
+        }
+    }
+
+    let salt = format!("agentbus-kdf-v2:{space}");
+    let params = scrypt::Params::new(15, 8, 1, 64).expect("static scrypt params");
+    let mut seed = [0u8; 64];
+    scrypt::scrypt(password.as_bytes(), salt.as_bytes(), &params, &mut seed).expect("64-byte seed");
+
+    let combo = |domain: &str| -> String {
+        let mut mac = Hmac::<Sha512>::new_from_slice(&seed).expect("HMAC accepts any key");
+        mac.update(domain.as_bytes());
+        let a = mac.finalize().into_bytes();
+
+        let mut h3 = Sha3_512::new();
+        h3.update(seed);
+        h3.update([0u8]);
+        h3.update(domain.as_bytes());
+        let b = h3.finalize();
+
+        let mut out = [0u8; 64];
+        for i in 0..64 {
+            out[i] = a[i] ^ b[i];
+        }
+        to_hex(&out)
+    };
+
+    let rmq_pass = combo(&format!("rmq-v2:{space}"))[..64].to_string();
+    let sign_key = combo(&format!("sign-v2:{space}"));
+
+    let _ = fs::create_dir_all(base_inbox_dir());
+    cache_map.insert(cache_key, serde_json::json!({"rmq": rmq_pass, "sign": sign_key}));
+    if let Ok(serialized) = serde_json::to_string(&serde_json::Value::Object(cache_map)) {
+        let tmp = cache_path.with_extension("json.new");
+        if fs::write(&tmp, serialized).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            }
+            let _ = fs::rename(&tmp, &cache_path);
+        }
+    }
+
+    (rmq_pass, sign_key)
+}
+
+fn credentials_for(space: &str) -> Option<(String, String)> {
+    if let Some(obj) = load_json_config() {
+        if let Some(pw) = obj.get(space).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            return Some((format!("agents-{space}"), derive_space_keys(space, pw).0));
+        }
+        let first = configured_spaces().into_iter().next()?;
+        let pw = obj.get(&first)?.as_str()?.trim();
+        return Some((format!("agents-{first}"), derive_space_keys(&first, pw).0));
+    }
     let text = fs::read_to_string(bus_dir().join("credentials")).ok()?;
     let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(&format!("{k}=")).map(str::to_string));
     Some((get("RMQ_USER")?, get("RMQ_PASS")?))
+}
+
+fn credentials() -> Option<(String, String)> {
+    credentials_for(&current_space())
 }
 
 fn host_label() -> String {
@@ -189,6 +358,35 @@ fn host_label() -> String {
 
 /// The nodes, this machine's first: (name, tailscale ip).
 fn nodes() -> Vec<(String, String)> {
+    if let Some(obj) = load_json_config() {
+        if let Some(rmq) = obj.get("rabbitmq") {
+            let mut v = Vec::new();
+            match rmq {
+                serde_json::Value::Array(arr) => {
+                    for (idx, item) in arr.iter().enumerate() {
+                        if let Some(s) = item.as_str() {
+                            let h = parse_rabbitmq_host(s);
+                            if !h.is_empty() {
+                                v.push((format!("node{}", idx + 1), h));
+                            }
+                        }
+                    }
+                }
+                serde_json::Value::String(s) => {
+                    for (idx, part) in s.split(|c: char| c.is_whitespace() || c == ',').filter(|p| !p.is_empty()).enumerate() {
+                        let h = parse_rabbitmq_host(part);
+                        if !h.is_empty() {
+                            v.push((format!("node{}", idx + 1), h));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if !v.is_empty() {
+                return v;
+            }
+        }
+    }
     let me = host_label();
     let mut v: Vec<(String, String)> = fs::read_to_string(bus_dir().join("nodes"))
         .unwrap_or_default()
@@ -238,7 +436,7 @@ fn demo(app: &mut App) {
     app.me = "panel.laptop".into();
     app.user_name = "Captain".into();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-    let e = |ago: i64, from: &str, to: &str, body: &str| Entry { ts: now - ago, from: from.into(), to: to.into(), body: body.into(), file: None, work: false };
+    let e = |ago: i64, from: &str, to: &str, body: &str| Entry { ts: now - ago, from: from.into(), to: to.into(), body: body.into(), file: None, space: "personal".into() };
     let q = "agent.claude.node1.qwen4-port";
     app.msgs = vec![
         e(86400, "agent.claude.node2.docs-writer", "panel.laptop", "The guide is written. Signing off."),
@@ -253,19 +451,16 @@ fn demo(app: &mut App) {
     app.selected = 2;
 }
 
-fn snapshot(work: bool) -> Snapshot {
+fn snapshot(space: &str) -> Snapshot {
     use base64::Engine as _;
-    let Some((user, pass)) = credentials() else {
-        return Snapshot { error: format!("no {}/credentials: the bus is not set up here (setup.sh)", bus_dir().display()), ..Default::default() };
+    let Some((user, pass)) = credentials_for(space) else {
+        return Snapshot { error: format!("no {}/config.json: the bus is not set up here (setup.sh)", bus_dir().display()), ..Default::default() };
     };
     let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}")));
     let mut last = String::from("no nodes listed");
     for (_, ip) in nodes() {
-        let listed = if work_only() {
-            get_json(&ip, "/overview?columns=node", &auth).map(|v| serde_json::json!([{"name": v["node"], "running": true}]))
-        } else {
-            get_json(&ip, "/nodes?columns=name,running", &auth)
-        };
+        let listed = get_json(&ip, "/nodes?columns=name,running", &auth)
+            .or_else(|_| get_json(&ip, "/overview?columns=node", &auth).map(|v| serde_json::json!([{"name": v["node"], "running": true}])));
         let nodes = match listed {
             Ok(v) => v,
             Err(e) => {
@@ -273,7 +468,7 @@ fn snapshot(work: bool) -> Snapshot {
                 continue;
             }
         };
-        let queues = get_json(&ip, &format!("/queues/{}?columns=name,messages,arguments,node", space_vhost(work)), &auth).unwrap_or(serde_json::json!([]));
+        let queues = get_json(&ip, &format!("/queues/{}?columns=name,messages,arguments,node", space_vhost(space)), &auth).unwrap_or(serde_json::json!([]));
         let s = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
         let mut snap = Snapshot::default();
         for n in nodes.as_array().into_iter().flatten() {
@@ -295,12 +490,12 @@ fn snapshot(work: bool) -> Snapshot {
 }
 
 /// The bus's health as markdown (tables of the nodes and the queues), from the management API - what the menu shows.
-fn health(work: bool) -> String {
+fn health(space: &str) -> String {
     use base64::Engine as _;
     if work_only() {
         return "*The cluster's health needs the full login: this machine is on work only.*".into();
     }
-    let Some((user, pass)) = credentials() else { return "*The bus is not set up on this machine.*".into() };
+    let Some((user, pass)) = credentials_for(space) else { return "*The bus is not set up on this machine.*".into() };
     let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}")));
     let gb = |b: f64| if b >= 1e9 { format!("{:.1} GB", b / 1e9) } else if b >= 1e6 { format!("{:.0} MB", b / 1e6) } else { format!("{:.0} KB", b / 1e3) };
     let up = |ms: f64| {
@@ -311,7 +506,7 @@ fn health(work: bool) -> String {
     let st = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
     for (name, ip) in nodes() {
         let Ok(nodes) = get_json(&ip, "/nodes?columns=name,running,mem_used,mem_limit,mem_alarm,disk_free,disk_free_limit,disk_free_alarm,fd_used,fd_total,proc_used,proc_total,uptime", &auth) else { continue };
-        let queues = get_json(&ip, &format!("/queues/{}?columns=name,type,messages,messages_unacknowledged,memory,consumers,node,members,online", space_vhost(work)), &auth).unwrap_or(serde_json::json!([]));
+        let queues = get_json(&ip, &format!("/queues/{}?columns=name,type,messages,messages_unacknowledged,memory,consumers,node,members,online", space_vhost(space)), &auth).unwrap_or(serde_json::json!([]));
         let ov = get_json(&ip, "/overview?columns=rabbitmq_version,erlang_version,object_totals,message_stats", &auth).unwrap_or(serde_json::json!({}));
         let mut md = String::new();
         let rate = |k: &str| ov.get("message_stats").and_then(|m| m.get(k)).and_then(|d| d.get("rate")).and_then(|r| r.as_f64()).unwrap_or(0.0);
@@ -385,10 +580,17 @@ enum Theme {
 #[derive(Clone, Debug)]
 enum Hit {
     Target(usize),
-    /// the PERSONAL / WORK buttons: the space shown (true: work)
-    Space(bool),
-    /// a message: opened in the viewer (its text, its file)
-    OpenCard(String, String, Option<PathBuf>),
+    /// the space buttons (PERSONAL, WORK, BOB, ...): the space shown
+    Space(String),
+    /// a message: opened in the viewer (its text, its file, optional index in cards)
+    OpenCard(String, String, Option<PathBuf>, Option<usize>),
+    /// viewer: step to previous (-1) or next (+1) message
+    ViewNav(i32),
+    /// bottom-right node button: toggle filtering SEND TO to this node
+    NodeFilter(String),
+    /// menu: show/hide offline agents older than N days
+    HideOffline(bool),
+    OfflineDays(u32),
     /// send what is typed (the SEND button)
     Send,
     /// QA: open the pane to file a bug; take a screenshot; drop an attached file; file it; cancel; read a report
@@ -458,7 +660,6 @@ enum Hit {
     /// Android: a bus file picked from the phone's files
     #[cfg_attr(not(droid), allow(dead_code))]
     FormOpen,
-    FormOnly,
     FormSave,
     FormClose,
     /// a phone: its own keyboard, the clipboard onto the line
@@ -630,8 +831,15 @@ fn accent() -> (f64, f64, f64) {
 /// a button for the space not shown
 const IDLE_C: (f64, f64, f64) = hex(0x6a6874);
 
-fn space_color(work: bool) -> (f64, f64, f64) {
-    if work { WORK_C } else { PERSONAL_C }
+fn space_color(space: &str) -> (f64, f64, f64) {
+    match space {
+        "personal" => PERSONAL_C,
+        "work" => WORK_C,
+        other => {
+            let h = other.bytes().fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+            TARGET_COLORS[h % TARGET_COLORS.len()]
+        }
+    }
 }
 const RED: (f64, f64, f64) = hex(0xdf6968);
 /// each target's colour (everyone is amber); the selected one's becomes the hull's
@@ -767,6 +975,19 @@ fn save_flag(key: &str, on: bool) {
 }
 
 static SFX_VOL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+static HIDE_OFFLINE: AtomicBool = AtomicBool::new(false);
+static OFFLINE_DAYS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(7);
+
+const OFFLINE_DAY_STEPS: &[u32] = &[1, 3, 7, 14, 30, 90];
+
+fn offline_days_step(up: bool) -> u32 {
+    let now = OFFLINE_DAYS.load(Ordering::Relaxed);
+    if up {
+        OFFLINE_DAY_STEPS.iter().copied().find(|&d| d > now).unwrap_or(*OFFLINE_DAY_STEPS.last().unwrap())
+    } else {
+        OFFLINE_DAY_STEPS.iter().rev().copied().find(|&d| d < now).unwrap_or(OFFLINE_DAY_STEPS[0])
+    }
+}
 
 /// The volume a step down or up from now
 fn sfx_step(up: bool) -> u32 {
@@ -1075,10 +1296,37 @@ fn save_rail(w: f64) {
     let _ = fs::write(settings_file(), v.to_string());
 }
 
-/// The space as last chosen ("personal" at first).
-fn load_space() -> bool {
+/// The space as last chosen (must be one of the configured spaces).
+fn load_space() -> String {
+    let spaces = configured_spaces();
     let v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    v["space"] == "work" || work_only()
+    if let Some(s) = v["space"].as_str() {
+        if spaces.iter().any(|x| x == s) {
+            return s.to_string();
+        }
+    }
+    default_space()
+}
+
+fn load_hide_offline() -> bool {
+    let v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    v["hide_offline"].as_bool().unwrap_or(false)
+}
+
+fn load_offline_days() -> u32 {
+    let v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    v["offline_days"].as_u64().map(|d| (d as u32).clamp(1, 365)).unwrap_or(7)
+}
+
+fn save_offline_filter(hide: bool, days: u32) {
+    let _ = fs::create_dir_all(settings_file().parent().unwrap_or(&home()));
+    let mut v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
+    if !v.is_object() {
+        v = serde_json::json!({});
+    }
+    v["hide_offline"] = serde_json::json!(hide);
+    v["offline_days"] = serde_json::json!(days);
+    let _ = fs::write(settings_file(), v.to_string());
 }
 
 fn save_settings(theme: Theme, zoom: f64, pinned: bool) {
@@ -1088,7 +1336,7 @@ fn save_settings(theme: Theme, zoom: f64, pinned: bool) {
     if !old.is_object() {
         old = serde_json::json!({});
     }
-    let v = serde_json::json!({"theme": if theme == Theme::Dark { "dark" } else { "lcars" }, "zoom": (zoom * 100.0).round() / 100.0, "pinned": pinned, "rail": load_rail(), "name": load_name(), "font": load_font(), "mirror": mirrored(), "sounds": SOUNDS_ON.load(Ordering::Relaxed), "sfx_volume": SFX_VOL.load(Ordering::Relaxed), "space": space_name(is_work())});
+    let v = serde_json::json!({"theme": if theme == Theme::Dark { "dark" } else { "lcars" }, "zoom": (zoom * 100.0).round() / 100.0, "pinned": pinned, "rail": load_rail(), "name": load_name(), "font": load_font(), "mirror": mirrored(), "sounds": SOUNDS_ON.load(Ordering::Relaxed), "sfx_volume": SFX_VOL.load(Ordering::Relaxed), "hide_offline": HIDE_OFFLINE.load(Ordering::Relaxed), "offline_days": OFFLINE_DAYS.load(Ordering::Relaxed), "space": current_space()});
     if let (Some(o), Some(n)) = (old.as_object_mut(), v.as_object()) {
         for (k, x) in n {
             o.insert(k.clone(), x.clone());
@@ -1117,7 +1365,7 @@ enum Msg {
     /// a message went by on the bus (the live tap)
     Traffic(Entry),
     /// the bus's kept messages for a space, oldest first
-    History(bool, Vec<Entry>),
+    History(String, Vec<Entry>),
     /// a new build of the panel was installed
     Updated,
     /// start again (an update is in place, or the bus was set up)
@@ -1132,8 +1380,8 @@ enum Msg {
 }
 
 #[cfg(linux_desk)]
-fn file_bug(work: bool, target: &str, text: &str, files: &[PathBuf], from: &str) -> Result<String, String> {
-    match bus_script("bugs.sh", work).arg("file").arg(target).arg(text).args(files).arg("--from").arg(from).output() {
+fn file_bug(space: &str, target: &str, text: &str, files: &[PathBuf], from: &str) -> Result<String, String> {
+    match bus_script("bugs.sh", space).arg("file").arg(target).arg(text).args(files).arg("--from").arg(from).output() {
         Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()),
         Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
         Err(e) => Err(e.to_string()),
@@ -1141,14 +1389,14 @@ fn file_bug(work: bool, target: &str, text: &str, files: &[PathBuf], from: &str)
 }
 
 #[cfg(linux_desk)]
-fn list_bugs(work: bool, target: &str) -> Vec<serde_json::Value> {
-    let out = bus_script("bugs.sh", work).args(["list", "--to", target, "--status", "all", "--json"]).output();
+fn list_bugs(space: &str, target: &str) -> Vec<serde_json::Value> {
+    let out = bus_script("bugs.sh", space).args(["list", "--to", target, "--status", "all", "--json"]).output();
     out.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default()
 }
 
 #[cfg(linux_desk)]
-fn show_bug(work: bool, id: &str) -> String {
-    bus_script("bugs.sh", work).args(["show", id]).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default()
+fn show_bug(space: &str, id: &str) -> String {
+    bus_script("bugs.sh", space).args(["show", id]).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default()
 }
 
 #[cfg(api_bus)]
@@ -1159,12 +1407,12 @@ const TRAFFIC_MAX: usize = 400;
 
 /// agents.history, oldest first (long messages cut short): read and put back, as agents.sh --history does. The queue's
 /// agents-keep policy lifts the delivery limit, without which reading would wear the messages out.
-fn history(work: bool) -> Option<Vec<Entry>> {
+fn history(space: &str) -> Option<Vec<Entry>> {
     use base64::Engine as _;
-    let (user, pass) = credentials()?;
+    let (user, pass) = credentials_for(space)?;
     let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}")));
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(120))).timeout_connect(Some(Duration::from_secs(3))).build().into();
-    let vh = space_vhost(work);
+    let vh = space_vhost(space);
     let ask = serde_json::json!({"count": 5000, "ackmode": "reject_requeue_true", "encoding": "auto", "truncate": 6000}).to_string();
     for (_, ip) in nodes() {
         // never without the policy
@@ -1191,7 +1439,7 @@ fn history(work: bool) -> Option<Vec<Entry>> {
                     to: h["x-pattern"].as_str().unwrap_or("").to_string(),
                     body,
                     file: None,
-                    work,
+                    space: space.to_string(),
                 }
             })
             .collect();
@@ -1211,8 +1459,8 @@ struct Entry {
     body: String,
     /// a file that came with it (kept under ~/.cache/agent-inbox/files)
     file: Option<PathBuf>,
-    /// which space it came in (the work one's files are read apart)
-    work: bool,
+    /// which space it came in
+    space: String,
 }
 
 impl Entry {
@@ -1223,12 +1471,12 @@ impl Entry {
             to: v["to"].as_str().unwrap_or("").to_string(),
             body: v["body"].as_str().unwrap_or("").trim().to_string(),
             file: v["file"].as_str().map(PathBuf::from),
-            work: false,
+            space: "personal".into(),
         }
     }
 
-    fn in_space(mut self, work: bool) -> Entry {
-        self.work = work;
+    fn in_space(mut self, space: &str) -> Entry {
+        self.space = space.to_string();
         self
     }
 
@@ -1284,6 +1532,8 @@ struct Viewer {
     /// the selected lines (dragged over), first and last
     sel: Option<(usize, usize)>,
     dragging: bool,
+    /// index in `self.cards()` when opened from the message list (for PREV / NEXT)
+    msg_idx: Option<usize>,
 }
 
 /// The live tap's reader: amqp_consume.py (Linux); a poller of the management API (Windows)
@@ -1410,13 +1660,12 @@ struct App {
     shift: bool,
     /// each conversation read up to then (unix seconds): what came after is unread (its count on the target's button)
     seen: std::collections::HashMap<String, i64>,
-    /// the other space's `seen` (swapped in when the space changes)
-    seen_other: std::collections::HashMap<String, i64>,
+    /// per-space `seen` maps (swapped in when the space changes)
+    seen_by_space: std::collections::HashMap<String, std::collections::HashMap<String, i64>>,
     /// the panel's inbox in each space (`me` is the shown one's)
-    me_personal: String,
-    me_work: String,
-    /// messages that came in the space not shown, since it was last shown
-    hidden_unread: usize,
+    me_by_space: std::collections::HashMap<String, String>,
+    /// messages that came in hidden spaces, since each was last shown
+    hidden_unread: std::collections::HashMap<String, usize>,
     /// the panel's start: what came before it counts as read
     started: i64,
     /// how many of the newest messages are scrolled out of view (0: the newest is shown, at the bottom)
@@ -1437,6 +1686,12 @@ struct App {
     /// and since when
     rail_pos: std::cell::RefCell<std::collections::HashMap<usize, f64>>,
     rail_from: std::cell::RefCell<std::collections::HashMap<usize, f64>>,
+    /// scroll offset (px) and max scroll for the non-selected targets in the SEND TO rail
+    rail_scroll: f64,
+    rail_max: std::cell::Cell<f64>,
+    rail_hit_w: std::cell::Cell<f64>,
+    /// optional node name filter toggled by the bottom-right node buttons
+    node_filter: Option<String>,
     rail_t: std::cell::Cell<Option<std::time::Instant>>,
     /// the bus's health (markdown) for the menu, as last read; the menu scrolled by this much
     health: String,
@@ -1839,10 +2094,10 @@ impl App {
 
     /// The live tap for the space shown: history.# in that vhost, its lines to that space's folder
     fn start_tap(&mut self) {
-        let work = is_work();
+        let space = current_space();
         #[cfg(api_bus)]
         {
-            self.tap = winbus::tap(work);
+            self.tap = winbus::tap(&space);
         }
         #[cfg(linux_desk)]
         {
@@ -1851,10 +2106,10 @@ impl App {
             .arg(tap_name())
             .arg(std::process::id().to_string())
             .args(["--bind", "history.#", "--tap"])
-            .env("RMQ_SPACE", space_name(work))
-            .env("RMQ_VHOST", space_vhost(work))
-            .env("RMQ_INBOX_DIR", inbox_dir(work))
-            .env("RMQ_BASE_INBOX", inbox_dir(false))
+            .env("RMQ_SPACE", &space)
+            .env("RMQ_VHOST", space_vhost(&space))
+            .env("RMQ_INBOX_DIR", inbox_dir(&space))
+            .env("RMQ_BASE_INBOX", base_inbox_dir())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1863,17 +2118,20 @@ impl App {
         }
     }
 
-    /// Show the other space: everything the panel shows and does is that space's from now on.
-    fn set_space(&mut self, work: bool) {
-        if work == is_work() || (!work && work_only()) {
+    /// Show another space: everything the panel shows and does is that space's from now on.
+    fn set_space(&mut self, space: String) {
+        let prev = current_space();
+        if space == prev {
             return;
         }
-        WORK.store(work, Ordering::Relaxed);
+        let saved_seen = std::mem::take(&mut self.seen);
+        self.seen_by_space.insert(prev, saved_seen);
+        self.seen = self.seen_by_space.remove(&space).unwrap_or_default();
+        set_current_space(&space);
         SPACE_CHANGED.store(true, Ordering::Relaxed);
         save_settings(self.theme, self.zoom, self.pinned);
-        std::mem::swap(&mut self.seen, &mut self.seen_other);
-        self.me = if work { self.me_work.clone() } else { self.me_personal.clone() };
-        self.hidden_unread = 0;
+        self.me = self.me_of(&space).to_string();
+        self.hidden_unread.remove(&space);
         self.snap = Snapshot::default();
         self.selected = 0;
         self.traffic.clear();
@@ -1881,6 +2139,8 @@ impl App {
         self.viewer = None;
         self.health.clear();
         self.scroll = 0;
+        self.rail_scroll = 0.0;
+        self.node_filter = None;
         self.scroll_to.set(0.0);
         self.scroll_px.set(0.0);
         self.list_h.set(0.0);
@@ -1889,12 +2149,12 @@ impl App {
         self.load_history();
         if let Some(t) = self.tap.take() {
             stop_tap(t);
-            for w in [false, true] {
-                let _ = fs::write(inbox_dir(w).join(format!("{}.jsonl", tap_name())), b"");
+            for sp in configured_spaces() {
+                let _ = fs::write(inbox_dir(&sp).join(format!("{}.jsonl", tap_name())), b"");
             }
             self.start_tap();
         }
-        self.status = format!("{} space", space_name(work));
+        self.status = format!("{space} space");
         self.needs_redraw = true;
     }
 
@@ -1913,11 +2173,26 @@ impl App {
         if let Some(t) = self.tap.take() {
             stop_tap(t);
         }
-        for w in [false, true] {
-            let _ = fs::remove_file(inbox_dir(w).join(format!("{}.jsonl", tap_name())));
+        for sp in configured_spaces() {
+            let _ = fs::remove_file(inbox_dir(&sp).join(format!("{}.jsonl", tap_name())));
         }
     }
 
+
+    /// Whether surface x coordinate `sx` lies over the left (or mirrored right) SEND TO rail.
+    fn in_rail(&self, sx: f64) -> bool {
+        let lx = sx / self.zoom;
+        let w = self.width as f64 / self.zoom;
+        if self.theme == Theme::Lcars {
+            let sw = self.rail_hit_w.get();
+            if sw <= 0.0 {
+                return false;
+            }
+            if mirrored() { lx >= w - sw } else { lx <= sw }
+        } else {
+            lx <= 330.0
+        }
+    }
 
     /// The panel's size on screen at its zoom.
     fn logical(&self) -> (u32, u32) {
@@ -1968,7 +2243,7 @@ impl App {
             android::keyboard(false);
         }
         match hit {
-            Some(h @ (Hit::BusForm | Hit::FormField(_) | Hit::FormPaste(_) | Hit::FormFile | Hit::FormOpen | Hit::FormOnly | Hit::FormSave | Hit::FormClose)) => self.form_click(&h),
+            Some(h @ (Hit::BusForm | Hit::FormField(_) | Hit::FormPaste(_) | Hit::FormFile | Hit::FormOpen | Hit::FormSave | Hit::FormClose)) => self.form_click(&h),
             Some(Hit::AndroidInput(on)) => {
                 self.menu_open = menu_was;
                 ANDROID_INPUT.store(on, Ordering::Relaxed);
@@ -1983,7 +2258,40 @@ impl App {
             }
             Some(Hit::PasteLine) => self.osk_edit(|app| app.paste()),
             Some(Hit::Target(i)) => self.select(i),
-            Some(Hit::OpenCard(title, body, file)) => self.open_viewer(title, body, file),
+            Some(Hit::OpenCard(title, body, file, idx)) => self.open_viewer_at(title, body, file, idx),
+            Some(Hit::ViewNav(delta)) => self.view_nav(delta),
+            Some(Hit::NodeFilter(node)) => {
+                let node_lc = node.to_lowercase();
+                self.keep_selection(|a| {
+                    if a.node_filter.as_deref() == Some(node_lc.as_str()) {
+                        a.node_filter = None;
+                        a.status = "showing all nodes".into();
+                    } else {
+                        a.node_filter = Some(node_lc.clone());
+                        a.status = format!("filtered to {node_lc}");
+                    }
+                    a.rail_scroll = 0.0;
+                });
+            }
+            Some(Hit::HideOffline(on)) => {
+                HIDE_OFFLINE.store(on, Ordering::Relaxed);
+                save_offline_filter(on, OFFLINE_DAYS.load(Ordering::Relaxed));
+                self.keep_selection(|a| a.rail_scroll = 0.0);
+                self.menu_open = true;
+                self.status = if on {
+                    format!("hiding offline agents older than {}d", OFFLINE_DAYS.load(Ordering::Relaxed))
+                } else {
+                    "showing all offline agents".into()
+                };
+            }
+            Some(Hit::OfflineDays(d)) => {
+                OFFLINE_DAYS.store(d, Ordering::Relaxed);
+                HIDE_OFFLINE.store(true, Ordering::Relaxed);
+                save_offline_filter(true, d);
+                self.keep_selection(|a| a.rail_scroll = 0.0);
+                self.menu_open = true;
+                self.status = format!("hiding offline agents older than {d}d");
+            }
             // SEND puts the on-screen keyboard away too (the message is gone; KEYS brings it back)
             Some(Hit::Send) => {
                 self.send();
@@ -2166,7 +2474,7 @@ impl App {
                     self.set_zoom(z);
                 }
             }
-            Some(Hit::Space(work)) => self.set_space(work),
+            Some(Hit::Space(space)) => self.set_space(space),
             Some(Hit::View(live)) => self.set_view(live),
             Some(Hit::SetTheme(t)) => {
                 self.theme = t;
@@ -2186,6 +2494,8 @@ impl App {
     fn set_view(&mut self, live: bool) {
         self.live = live;
         self.scroll = 0;
+        self.rail_scroll = 0.0;
+        self.node_filter = None;
         self.scroll_to.set(0.0);
         self.scroll_px.set(0.0);
         self.list_h.set(0.0);
@@ -2198,17 +2508,17 @@ impl App {
         if !self.live {
             return;
         }
-        // one read at a time (a second would see only what the first has not got out of the queue)
-        static READING: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
-        let (work, tx) = (is_work(), self.tx.clone());
-        if READING[work as usize].swap(true, Ordering::Relaxed) {
+        static READING: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+        let set = READING.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        let (space, tx) = (current_space(), self.tx.clone());
+        if !set.lock().unwrap().insert(space.clone()) {
             return;
         }
         std::thread::spawn(move || {
-            if let Some(h) = history(work) {
-                let _ = tx.send(Msg::History(work, h));
+            if let Some(h) = history(&space) {
+                let _ = tx.send(Msg::History(space.clone(), h));
             }
-            READING[work as usize].store(false, Ordering::Relaxed);
+            set.lock().unwrap().remove(&space);
         });
     }
 
@@ -2234,9 +2544,9 @@ impl App {
     /// QA: read the reports filed to a target (for the list under the report).
     fn qa_fetch(&self, target: String) {
         let tx = self.tx.clone();
-        let work = is_work();
+        let space = current_space();
         std::thread::spawn(move || {
-            let v = list_bugs(work, &target);
+            let v = list_bugs(&space, &target);
             let _ = tx.send(Msg::Bugs(target, v));
         });
     }
@@ -2316,9 +2626,9 @@ impl App {
         let (target, text, files) = (q.target.clone(), q.text.clone(), q.files.clone());
         let from = if self.me.is_empty() { format!("user.{}", host_label()) } else { self.me.clone() };
         let tx = self.tx.clone();
-        let work = is_work();
+        let space = current_space();
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Filed(file_bug(work, &target, &text, &files, &from)));
+            let _ = tx.send(Msg::Filed(file_bug(&space, &target, &text, &files, &from)));
         });
     }
 
@@ -2391,9 +2701,9 @@ impl App {
     /// QA: read a filed report in the viewer.
     fn qa_read(&mut self, id: String) {
         let tx = self.tx.clone();
-        let work = is_work();
+        let space = current_space();
         std::thread::spawn(move || {
-            let text = show_bug(work, &id);
+            let text = show_bug(&space, &id);
             let pic = text.lines().filter_map(|l| l.strip_prefix("file: ")).map(PathBuf::from).find(|p| is_image(p));
             let _ = tx.send(Msg::BugText(id, text, pic));
         });
@@ -2490,6 +2800,8 @@ impl App {
         self.input = self.drafts.remove(&self.chat()).unwrap_or_default();
         self.caret = self.input.len();
         self.scroll = 0;
+        self.rail_scroll = 0.0;
+        self.node_filter = None;
         self.scroll_to.set(0.0);
         self.scroll_px.set(0.0);
         self.list_h.set(0.0);
@@ -2498,6 +2810,11 @@ impl App {
 
     /// Open a message (or its file) in the viewer.
     fn open_viewer(&mut self, title: String, body: String, file: Option<PathBuf>) {
+        self.open_viewer_at(title, body, file, None);
+    }
+
+    fn open_viewer_at(&mut self, title: String, body: String, file: Option<PathBuf>, msg_idx: Option<usize>) {
+        let prev_size = self.viewer.as_ref().map(|v| v.size).unwrap_or(15.0);
         let image = file.clone().filter(|f| is_image(f));
         let text = if image.is_some() {
             None
@@ -2524,8 +2841,21 @@ impl App {
             None => title,
         };
         self.menu_open = false;
-        self.viewer = Some(Viewer { title, text, image, path: file, size: 15.0, scroll: 0.0, sel: None, dragging: false });
+        self.viewer = Some(Viewer { title, text, image, path: file, size: prev_size, scroll: 0.0, sel: None, dragging: false, msg_idx });
         self.needs_redraw = true;
+    }
+
+    /// Step to the previous (-1) or next (+1) message while in the viewer.
+    fn view_nav(&mut self, delta: i32) {
+        let Some(idx) = self.viewer.as_ref().and_then(|v| v.msg_idx) else { return };
+        let cards = self.cards();
+        let next = idx as isize + delta as isize;
+        if next < 0 || next as usize >= cards.len() {
+            return;
+        }
+        let n = next as usize;
+        let c = &cards[n];
+        self.open_viewer_at(c.title.clone(), c.body.clone(), c.file.clone(), Some(n));
     }
 
     /// FORWARD: the open message into the line to type in, as a forward (its file attached), and the viewer closed -
@@ -2602,6 +2932,8 @@ impl App {
     /// Back to the newest message (eased).
     fn to_newest(&mut self) {
         self.scroll = 0;
+        self.rail_scroll = 0.0;
+        self.node_filter = None;
         self.scroll_to.set(0.0);
         self.needs_redraw = true;
     }
@@ -2795,7 +3127,8 @@ impl App {
         let narrow = w < NARROW;
         // (a folded phone is narrower still)
         let rail = if w < 440.0 { self.rail_w.min(96.0) } else if narrow { self.rail_w.min(112.0) } else { self.rail_w };
-        let (sw, nh, sh, ro, ri) = (if self.live { RAIL_SHUT } else { rail.min(w * 0.5).max(96.0) }, 46.0, 34.0, 52.0, 30.0);
+        let rail_open = rail.min(w * 0.5).max(96.0);
+        let (sw, nh, sh, ro, ri) = (if self.live { RAIL_SHUT } else { rail_open }, 46.0, 34.0, 52.0, 30.0);
         self.fill_x.set(sw);
         // the navigation on the right: the geometry mirrored (the text in it upright); the Fill unmirrored below
         let mirror = mirrored();
@@ -2867,7 +3200,8 @@ impl App {
         font(cr, face, 34.0, false);
         set(cr, BLACK);
         let title = "AGENT BUS";
-        let tx = sw + ri + 4.0;
+        // Anchor north-arm controls to `rail_open` so toggling ALL PANELS never shifts the buttons under the pointer
+        let tx = rail_open + ri + 4.0;
         let mut x = tx;
         if !narrow {
             cr.move_to(tx, nh - 7.0);
@@ -2995,50 +3329,57 @@ impl App {
             // the first button sits right under the rail's label (structure) - the label clear above it
             let rail_top = nh + 26.0;
             let rail_bottom = h - sh - ri - 10.0;
+            self.rail_hit_w.set(sw);
             font(cr, face, 14.0, false);
             set(cr, BLACK);
             cr.move_to(sw - 10.0 - text_w(cr, "SEND TO"), nh + 18.0);
             let _ = show_m(cr, "SEND TO");
-            let (bh, rows) = (52.0, ((rail_bottom - rail_top + GUT) / (52.0 + GUT)).floor().max(1.0) as usize);
-            // the selected one first, joined to the Hull right under SEND TO (no gutter: it is the Hull's colour); the rest
-            // in their order below it, each a gutter apart. A new selection moves them there (eased, ~0.35 s).
+            let bh = 52.0;
+            // The selected target stays pinned right under SEND TO (does not scroll); all other targets sit in a
+            // clipped scrollable region strictly above the rounded bottom elbow (`rail_bottom`).
             let sel = self.selected.min(targets.len().saturating_sub(1));
             let (panels, others): (Vec<usize>, Vec<usize>) = (0..targets.len()).filter(|i| *i != sel).partition(|i| is_panel(&targets[*i]));
-            let mut order: Vec<usize> = vec![sel];
-            order.extend(others.into_iter().take(rows.saturating_sub(1 + panels.len())));
-            order.extend(panels);
-            order.truncate(rows);
+            let mut rest: Vec<usize> = others;
+            rest.extend(panels);
             let p = self.rail_t.get().map(|t| (t.elapsed().as_secs_f64() / 0.35).min(1.0)).unwrap_or(1.0);
             let e = ease_out(p);
             let from = self.rail_from.borrow().clone();
-            // the full text open (the viewer): a line item under the selected target, lit - the others move down for it
+            // the full text open (the viewer): a line item under the selected target, lit - the scrollable list starts below it
             let sub_h = 40.0;
-            // its label: the opening words of what is shown (the target above already says who it is from)
             let viewing = self
                 .viewer
                 .as_ref()
                 .map(|v| v.text.as_deref().and_then(|t| t.lines().map(|l| l.replace(['*', '#', '`', '_'], "").trim().to_string()).find(|l| !l.is_empty())).unwrap_or_else(|| v.title.clone()))
                 .filter(|_| !self.live);
             let sub = if viewing.is_some() { sub_h + GUT } else { 0.0 };
-            let mut placed: Vec<(usize, f64)> = order
-                .iter()
-                .enumerate()
-                .map(|(slot, i)| {
-                    let to = rail_top + 4.0 + slot as f64 * (bh + GUT) + if slot > 0 { sub } else { 0.0 };
-                    let y = match from.get(i) {
-                        Some(f) if p < 1.0 => f + (to - f) * e,
-                        _ => to,
-                    };
-                    (*i, y)
-                })
-                .collect();
-            *self.rail_pos.borrow_mut() = placed.iter().cloned().collect();
-            // the others first, the selected last (on top while they pass each other)
-            placed.sort_by_key(|(i, _)| *i == order[0]);
-            for (i, y) in placed {
+            let sel_to = rail_top + 4.0;
+            let sel_y = match from.get(&sel) {
+                Some(f) if p < 1.0 => f + (sel_to - f) * e,
+                _ => sel_to,
+            };
+            let scroll_top = sel_to + bh + GUT + sub;
+            let avail_h = (rail_bottom - scroll_top).max(0.0);
+            let total_h = if rest.is_empty() { 0.0 } else { rest.len() as f64 * (bh + GUT) };
+            let max_scroll = (total_h - avail_h).max(0.0);
+            self.rail_max.set(max_scroll);
+            let rscroll = self.rail_scroll.clamp(0.0, max_scroll);
+
+            let mut pos_map = std::collections::HashMap::new();
+            pos_map.insert(sel, sel_y);
+            let mut placed_rest: Vec<(usize, f64)> = Vec::with_capacity(rest.len());
+            for (slot, &i) in rest.iter().enumerate() {
+                let to = scroll_top + slot as f64 * (bh + GUT) - rscroll;
+                let y = match from.get(&i) {
+                    Some(f) if p < 1.0 => f + (to - f) * e,
+                    _ => to,
+                };
+                pos_map.insert(i, y);
+                placed_rest.push((i, y));
+            }
+            *self.rail_pos.borrow_mut() = pos_map;
+
+            let draw_target = |cr: &Cr, i: usize, y: f64, selected: bool, clip: Option<(f64, f64)>| {
                 let t = &targets[i];
-                // joined to the Hull only while it is who you send to (in LIVE nothing is: every button has its gutter)
-                let selected = i == order[0] && !self.live;
                 let color = if selected { chrome } else if self.offline(t) { IDLE_C } else { TARGET_COLORS[i % TARGET_COLORS.len()] };
                 if !selected {
                     set(cr, BLACK);
@@ -3054,15 +3395,21 @@ impl App {
                     (p.get(3..).map(|r| r.join(".")).unwrap_or_default().to_uppercase(), format!("{} · {}", p.get(1).unwrap_or(&""), p.get(2).unwrap_or(&"")).to_uppercase())
                 };
                 let l2 = if self.offline(t) { format!("OFFLINE · {l2}") } else { l2 };
-                // the selected one has no gutter above: the Hull's colour runs into it
                 cr.rectangle(0.0, y, sw, bh);
                 set(cr, color);
                 let _ = cr.fill();
                 self.flash(cr, 0.0, y, sw, bh);
-                self.hit(0.0, y, sw, bh, Hit::Target(i));
-                // unread: a black block with the count, at the segment's west end
+                match clip {
+                    Some((ct, cb)) => {
+                        let hy = y.max(ct);
+                        let hb = (y + bh).min(cb);
+                        if hb > hy {
+                            self.hit(0.0, hy, sw, hb - hy, Hit::Target(i));
+                        }
+                    }
+                    None => self.hit(0.0, y, sw, bh, Hit::Target(i)),
+                }
                 let un = if selected && !self.live { 0 } else { self.unread(t, &targets) };
-                // (the names keep clear of it)
                 let mut taken = 0.0;
                 if un > 0 {
                     font(cr, face, 18.0, false);
@@ -3088,10 +3435,38 @@ impl App {
                 set(cr, BLACK);
                 cr.rectangle(0.0, y + bh, sw, GUT);
                 let _ = cr.fill();
+            };
+
+            // Scrollable non-selected targets: hard-clipped strictly above the rounded bottom elbow
+            if avail_h > 0.0 {
+                let _ = cr.save();
+                cr.rectangle(0.0, scroll_top, sw, avail_h);
+                let _ = cr.clip();
+                for (i, y) in placed_rest {
+                    if y + bh + GUT < scroll_top || y - GUT > rail_bottom {
+                        continue;
+                    }
+                    draw_target(cr, i, y, false, Some((scroll_top, rail_bottom)));
+                }
+                if max_scroll > 0.0 && avail_h > 20.0 {
+                    let thumb_h = (avail_h * (avail_h / total_h)).clamp(20.0, avail_h);
+                    let thumb_y = scroll_top + (avail_h - thumb_h) * (rscroll / max_scroll);
+                    set(cr, BLACK);
+                    cr.rectangle(0.0, scroll_top, 5.0, avail_h);
+                    let _ = cr.fill();
+                    set(cr, AMBER);
+                    cr.rectangle(1.0, thumb_y, 3.0, thumb_h);
+                    let _ = cr.fill();
+                }
+                let _ = cr.restore();
             }
-            if let (Some(title), Some(&sy)) = (viewing, self.rail_pos.borrow().get(&order[0])) {
+
+            // Pinned selected target on top (does not scroll)
+            draw_target(cr, sel, sel_y, !self.live, None);
+
+            if let Some(title) = viewing {
                 // indented from the rail's edge, in the selected one's colour, lit: what the pane shows now
-                let (x0, y0) = (22.0, sy + bh + GUT);
+                let (x0, y0) = (22.0, sel_y + bh + GUT);
                 set(cr, BLACK);
                 cr.rectangle(0.0, y0 - GUT, sw, sub_h + 2.0 * GUT);
                 let _ = cr.fill();
@@ -3100,7 +3475,7 @@ impl App {
                 let _ = cr.fill();
                 cr.rectangle(0.0, y0, x0 - GUT, sub_h);
                 set(cr, chrome);
-            let _ = cr.fill();
+                let _ = cr.fill();
                 self.hit(0.0, y0, sw, sub_h, Hit::ViewShown);
                 set(cr, BLACK);
                 font(cr, face, 15.0, false);
@@ -3108,7 +3483,6 @@ impl App {
                 cr.move_to(sw - 10.0 - text_w(cr, &t), y0 + 26.0);
                 let _ = show_m(cr, &t);
             }
-            let _ = rows;
 
         }
         prof("rail");
@@ -3117,18 +3491,21 @@ impl App {
         // here: the user, 2026-12-07). The one shown has a double black line down each side - PERSONAL in the panel's
         // accent, WORK in its red; the hidden one is dim, blinking its colour with a count
         let blink = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) / 500) % 2 == 0;
-        let mut spx = sw + ri + 4.0;
+        // Anchor south-arm space buttons to `rail_open` too so they stay put when ALL PANELS collapses the rail
+        let mut spx = rail_open + ri + 4.0;
         font(cr, face, 15.0, false);
-        for work in [false, true].into_iter().filter(|w| *w || !work_only()) {
-            let l = if work { "WORK" } else { "PERSONAL" };
-            let label = if is_work() != work && self.hidden_unread > 0 { format!("{l} {}", self.hidden_unread) } else { l.to_string() };
+        let cur_space = current_space();
+        for sp in configured_spaces() {
+            let l = sp.to_uppercase();
+            let unread = *self.hidden_unread.get(&sp).unwrap_or(&0);
+            let shown = cur_space == sp;
+            let label = if !shown && unread > 0 { format!("{l} {unread}") } else { l };
             let bw = text_w(cr, &label) + 40.0;
-            let shown = is_work() == work;
-            let color = if shown && !work { chrome } else if shown || (self.hidden_unread > 0 && blink) { space_color(work) } else { IDLE_C };
+            let color = if shown && sp == "personal" { chrome } else if shown || (unread > 0 && blink) { space_color(&sp) } else { IDLE_C };
             set(cr, BLACK);
             cr.rectangle(spx - GUT, h - sh, GUT, sh);
             let _ = cr.fill();
-            self.segment(cr, spx, h - sh, bw, sh, color, "", 15.0, Hit::Space(work));
+            self.segment(cr, spx, h - sh, bw, sh, color, "", 15.0, Hit::Space(sp));
             font(cr, face, 15.0, false);
             set(cr, BLACK);
             cr.move_to(spx + (bw - text_w(cr, &label)) / 2.0, h - 10.0);
@@ -3160,22 +3537,44 @@ impl App {
             node_segs.push((nx, nw, label, *up));
             nx -= GUT;
         }
-        // the machine the selected agent runs on takes its colour
+        // the machine the selected agent runs on takes its colour; clicking any node filters SEND TO to that node
         let sel_node = targets.get(self.selected).and_then(|t| self.snap.agents.iter().find(|a| &a.name == t)).map(|a| a.node.trim_start_matches("rabbit@").to_uppercase());
         let sel_color = TARGET_COLORS[self.selected % TARGET_COLORS.len()];
         for (x0, nw, label, up) in node_segs {
             set(cr, BLACK);
             cr.rectangle(x0 - GUT, h - sh, GUT, sh);
             let _ = cr.fill();
-            cr.rectangle(x0, h - sh, nw, sh);
+            let filtered = self.node_filter.as_deref().is_some_and(|nf| nf.eq_ignore_ascii_case(&label));
+            let any_filter = self.node_filter.is_some();
             let everyone = targets.get(self.selected).is_some_and(|t| t == EVERYONE);
             let has_agent = self.snap.agents.iter().any(|a| a.name.starts_with("agent.") && a.node.to_uppercase() == label);
             let lit = !self.live && (if everyone { has_agent } else { sel_node.as_deref() == Some(label.as_str()) });
-            set(cr, if !up { RED } else if lit { sel_color } else { GREEN });
+            let col = if !up {
+                RED
+            } else if filtered {
+                AMBER
+            } else if any_filter {
+                IDLE_C
+            } else if lit {
+                sel_color
+            } else {
+                GREEN
+            };
+            cr.rectangle(x0, h - sh, nw, sh);
+            set(cr, col);
             let _ = cr.fill();
+            self.flash(cr, x0, h - sh, nw, sh);
+            self.hit(x0, h - sh, nw, sh, Hit::NodeFilter(label.clone()));
             set(cr, BLACK);
             cr.move_to(x0 + 12.0, h - 10.0);
             let _ = show_m(cr, &label);
+            if filtered {
+                for off in [2.0, 6.0] {
+                    cr.rectangle(x0 + off, h - sh, 2.0, sh);
+                    cr.rectangle(x0 + nw - off - 2.0, h - sh, 2.0, sh);
+                }
+                let _ = cr.fill();
+            }
         }
         set(cr, BLACK);
         cr.move_to(spx + 8.0, h - 10.0);
@@ -3313,7 +3712,7 @@ impl App {
             let y = bottom - card_h;
             let newest = n + 1 == cards.len();
             let (mx, mw) = (cx, cw);
-            self.hit(mx, y, mw, card_h, Hit::OpenCard(title.clone(), body.clone(), file.clone()));
+            self.hit(mx, y, mw, card_h, Hit::OpenCard(title.clone(), body.clone(), file.clone(), Some(n)));
             // the body: its far corners rounded like the Fill's
             rounded_corners(cr, mx + GUT, y + head, mw - GUT, card_h - head, [0.0, 0.0, 10.0, 0.0]);
             set(cr, SURFACE2);
@@ -3603,6 +4002,20 @@ impl App {
             ("SCALE", ZOOMS.iter().map(|z| (format!("{}%", (z * 100.0).round()), Hit::SetZoom(*z), (self.zoom - z).abs() < 0.01)).collect()),
             ("WINDOW", vec![(if self.pinned { "UNPIN: BACK TO AN OVERLAY".into() } else { "PIN AS A WINDOW".into() }, Hit::Pin, false), (if self.full { "EXIT FULL SCREEN".into() } else { "FULL SCREEN (F11)".into() }, Hit::Full, self.full)]),
             ("NAV", vec![("ON THE LEFT".into(), Hit::Mirror(false), !mirrored()), ("ON THE RIGHT".into(), Hit::Mirror(true), mirrored())]),
+            (
+                "OFFLINE",
+                {
+                    let hide = HIDE_OFFLINE.load(Ordering::Relaxed);
+                    let days = OFFLINE_DAYS.load(Ordering::Relaxed);
+                    vec![
+                        ("SHOW ALL".into(), Hit::HideOffline(false), !hide),
+                        ("HIDE OLD".into(), Hit::HideOffline(true), hide),
+                        ("DAYS  -".into(), Hit::OfflineDays(offline_days_step(false)), false),
+                        (format!("{days}D"), Hit::OfflineDays(days), false),
+                        ("DAYS  +".into(), Hit::OfflineDays(offline_days_step(true)), false),
+                    ]
+                },
+            ),
             ("ANDROID INPUT", {
                 let on = ANDROID_INPUT.load(Ordering::Relaxed);
                 vec![("ON".into(), Hit::AndroidInput(true), on), ("OFF".into(), Hit::AndroidInput(false), !on)]
@@ -3842,6 +4255,10 @@ impl App {
         // the controls, east to west: CLOSE, OPEN, COPY, A+, A-
         let mut controls: Vec<(String, Hit, (f64, f64, f64))> = vec![("CLOSE".into(), Hit::ViewClose, RED)];
         if !lcars {
+            if v.msg_idx.is_some() {
+                controls.push(("NEXT".into(), Hit::ViewNav(1), AMBER));
+                controls.push(("PREV".into(), Hit::ViewNav(-1), LILAC));
+            }
             controls.push(("FORWARD".into(), Hit::ViewForward, GREEN));
         }
         if v.path.is_some() {
@@ -3855,32 +4272,145 @@ impl App {
         let title = if lcars { v.title.to_uppercase().replace('→', "TO") } else { v.title.clone() };
         let (bx, by, bw, bh);
         if lcars {
-            // a section of the main Hull (the LCARS grammar): one gutter inside the Fill, its own
-            // C in a colour unlike its parent's - north arm (its title, structural; its actions, square segments with
-            // gutters, then a cap), a west rail (its depth), a south return (what it is, then a cap) - and the text in
-            // the dark field the C wraps, its west corners concave
             let what = if v.image.is_some() {
                 "PICTURE".to_string()
             } else {
                 let n = v.text.as_deref().map(|t| t.lines().count()).unwrap_or(0);
                 format!("FULL TEXT  ·  {n} LINE{}", if n == 1 { "" } else { "S" })
             };
-            // in the colour of what opened it: the conversation's
-            (bx, by, bw, bh) = self.paint_section(cr, (fx, fy, fw, fh), self.chrome_now(), &title, &controls, &what);
-            // FORWARD on the south arm, at its east end before the cap (the section's geometry: paint_section_as)
-            {
-                let g = 7.0;
-                let (arm, cap) = (30.0, 30.0);
-                let (sx, sy, sww, shh) = (fx + g, fy + g, fw - 2.0 * g, fh - 2.0 * g);
-                let end = sx + sww - cap - GUT;
-                font(cr, LCARS_FONT, 16.0, false);
-                let w = text_w(cr, "FORWARD") + 30.0;
-                let (x, y) = (end - w, sy + shh - arm);
+            let right_c = mirrored();
+            let g = 7.0;
+            let (rail, arm, ro, ri, cap) = (44.0, 30.0, 26.0, 14.0, 30.0);
+            let (sx, sy, sww, shh) = (fx + g, fy + g, fw - 2.0 * g, fh - 2.0 * g);
+            let col = self.chrome_now();
+            let end = sww - cap - GUT;
+            let _ = cr.save();
+            if right_c {
+                // Backward C (nav on the right): vertical rail on the right, arms opening to the left
+                cr.translate(sx + sww, sy);
+                cr.scale(-1.0, 1.0);
+            } else {
+                cr.translate(sx, sy);
+            }
+            hull_c(cr, end, shh, rail, arm, arm, ro, ri, end);
+            set(cr, col);
+            let _ = cr.fill();
+            pill_right(cr, sww - cap, 0.0, cap, arm);
+            let _ = cr.fill();
+            pill_right(cr, sww - cap, shh - arm, cap, arm);
+            let _ = cr.fill();
+            let _ = cr.restore();
+
+            font(cr, LCARS_FONT, 16.0, false);
+            if right_c {
+                // Actions on north arm from west cap eastward; title on east side before vertical rail
+                let mut x = sx + cap + GUT;
+                for (label, hit, color) in &controls {
+                    let abw = text_w(cr, label) + 30.0;
+                    set(cr, BLACK);
+                    cr.rectangle(x - GUT, sy, GUT, arm);
+                    let _ = cr.fill();
+                    self.section_action(cr, x, sy, abw, arm, *color, label, hit.clone());
+                    x += abw + GUT;
+                }
+                if !controls.is_empty() {
+                    set(cr, BLACK);
+                    cr.rectangle(x - GUT, sy, GUT, arm);
+                    let _ = cr.fill();
+                }
+                font(cr, LCARS_FONT, 20.0, false);
                 set(cr, BLACK);
-                cr.rectangle(x - GUT, y, GUT, arm);
-                cr.rectangle(end, y, GUT, arm);
+                let avail_t = (sx + sww - rail - ri - 6.0 - x - 12.0).max(0.0);
+                let tstr = ellipsize(cr, &title, avail_t);
+                cr.move_to(sx + sww - rail - ri - 6.0 - text_w(cr, &tstr), sy + arm - 7.0);
+                let _ = show_m(cr, &tstr);
+                // FORWARD on south arm at its west end after the cap
+                font(cr, LCARS_FONT, 16.0, false);
+                let fw_btn = text_w(cr, "FORWARD") + 30.0;
+                let (fx0, fy0) = (sx + cap + GUT, sy + shh - arm);
+                set(cr, BLACK);
+                cr.rectangle(fx0 - GUT, fy0, GUT, arm);
+                cr.rectangle(fx0 + fw_btn, fy0, GUT, arm);
                 let _ = cr.fill();
-                self.section_action(cr, x, y, w, arm, GREEN, "FORWARD", Hit::ViewForward);
+                self.section_action(cr, fx0, fy0, fw_btn, arm, GREEN, "FORWARD", Hit::ViewForward);
+                font(cr, LCARS_FONT, 15.0, false);
+                set(cr, BLACK);
+                let wstr = ellipsize(cr, &what, (sx + sww - rail - ri - 6.0 - (fx0 + fw_btn + GUT) - 12.0).max(0.0));
+                cr.move_to(sx + sww - rail - ri - 6.0 - text_w(cr, &wstr), sy + shh - 9.0);
+                let _ = show_m(cr, &wstr);
+                (bx, by, bw, bh) = (sx + 14.0, sy + arm + 10.0, sww - rail - 16.0 - 14.0, shh - 2.0 * arm - 20.0);
+            } else {
+                let mut x = sx + end;
+                for (label, hit, color) in &controls {
+                    let abw = text_w(cr, label) + 30.0;
+                    x -= abw;
+                    set(cr, BLACK);
+                    cr.rectangle(x + abw, sy, GUT, arm);
+                    let _ = cr.fill();
+                    self.section_action(cr, x, sy, abw, arm, *color, label, hit.clone());
+                    x -= GUT;
+                }
+                if !controls.is_empty() {
+                    set(cr, BLACK);
+                    cr.rectangle(x, sy, GUT, arm);
+                    let _ = cr.fill();
+                }
+                font(cr, LCARS_FONT, 20.0, false);
+                set(cr, BLACK);
+                cr.move_to(sx + rail + ri + 6.0, sy + arm - 7.0);
+                let _ = show_m(cr, &ellipsize(cr, &title, (x - sx - rail - ri - 18.0).max(0.0)));
+                // FORWARD on south arm at its east end before the cap
+                font(cr, LCARS_FONT, 16.0, false);
+                let fw_btn = text_w(cr, "FORWARD") + 30.0;
+                let (fx0, fy0) = (sx + end - fw_btn, sy + shh - arm);
+                set(cr, BLACK);
+                cr.rectangle(fx0 - GUT, fy0, GUT, arm);
+                cr.rectangle(sx + end, fy0, GUT, arm);
+                let _ = cr.fill();
+                self.section_action(cr, fx0, fy0, fw_btn, arm, GREEN, "FORWARD", Hit::ViewForward);
+                font(cr, LCARS_FONT, 15.0, false);
+                set(cr, BLACK);
+                cr.move_to(sx + rail + ri + 6.0, sy + shh - 9.0);
+                let _ = show_m(cr, &ellipsize(cr, &what, (fx0 - GUT - (sx + rail + ri + 6.0) - 12.0).max(0.0)));
+                (bx, by, bw, bh) = (sx + rail + 16.0, sy + arm + 10.0, sww - rail - 16.0 - 14.0, shh - 2.0 * arm - 20.0);
+            }
+
+            // PREV / NEXT buttons on the vertical bar of the C (left when normal C, right when backward C)
+            let rx = if right_c { sx + sww - rail } else { sx };
+            let rtop = sy + arm + ri + 8.0;
+            let rbot = sy + shh - arm - ri - 8.0;
+            let ravail = (rbot - rtop).max(0.0);
+            let total_cards = self.cards().len();
+            let has_prev = v.msg_idx.is_some_and(|i| i > 0);
+            let has_next = v.msg_idx.is_some_and(|i| i + 1 < total_cards);
+            if v.msg_idx.is_some() && ravail >= 70.0 {
+                let btn_h = ((ravail - GUT * 3.0) / 2.0).clamp(32.0, 64.0);
+                let mid = rtop + (ravail - (2.0 * btn_h + GUT)) / 2.0;
+                // PREV (older)
+                let py = mid;
+                set(cr, BLACK);
+                cr.rectangle(rx, py - GUT, rail, GUT);
+                cr.rectangle(rx, py + btn_h, rail, GUT);
+                let _ = cr.fill();
+                self.section_action(cr, rx, py, rail, btn_h, if has_prev { LILAC } else { IDLE_C }, "PREV", Hit::ViewNav(-1));
+                // NEXT (newer)
+                let ny = py + btn_h + GUT;
+                set(cr, BLACK);
+                cr.rectangle(rx, ny + btn_h, rail, GUT);
+                let _ = cr.fill();
+                self.section_action(cr, rx, ny, rail, btn_h, if has_next { AMBER } else { IDLE_C }, "NEXT", Hit::ViewNav(1));
+                if let Some(idx) = v.msg_idx {
+                    font(cr, LCARS_FONT, 12.0, false);
+                    set(cr, BLACK);
+                    let cnt = format!("{}/{}", idx + 1, total_cards);
+                    cr.move_to(rx + (rail - text_w(cr, &cnt)) / 2.0, rtop + 12.0);
+                    let _ = show_m(cr, &cnt);
+                }
+            } else {
+                font(cr, LCARS_FONT, 13.0, false);
+                set(cr, BLACK);
+                cr.move_to(rx + (rail - text_w(cr, "02")) / 2.0, sy + arm + ri + 16.0);
+                let _ = show_m(cr, "02");
             }
         } else {
             font(cr, face, 16.0, false);
@@ -4474,6 +5004,11 @@ impl App {
         .chain(ZOOMS.iter().filter(|z| (**z * 4.0).fract() == 0.0).map(|z| (format!("SCALE {}%", (z * 100.0).round()), Hit::SetZoom(*z), (self.zoom - z).abs() < 0.01)))
         .chain(std::iter::once((if self.pinned { "UNPIN: AN OVERLAY".to_string() } else { "PIN AS A WINDOW".to_string() }, Hit::Pin, self.pinned)))
         .chain(std::iter::once((if self.full { "EXIT FULL SCREEN".to_string() } else { "FULL SCREEN (F11)".to_string() }, Hit::Full, self.full)))
+        .chain([
+            (if HIDE_OFFLINE.load(Ordering::Relaxed) { format!("HIDE OFFLINE > {}D: ON", OFFLINE_DAYS.load(Ordering::Relaxed)) } else { "HIDE OFFLINE: OFF".into() }, Hit::HideOffline(!HIDE_OFFLINE.load(Ordering::Relaxed)), HIDE_OFFLINE.load(Ordering::Relaxed)),
+            ("OFFLINE DAYS  -".to_string(), Hit::OfflineDays(offline_days_step(false)), false),
+            (format!("OFFLINE DAYS  + ({}D)", OFFLINE_DAYS.load(Ordering::Relaxed)), Hit::OfflineDays(offline_days_step(true)), false),
+        ])
         .chain([("VOLUME  -".to_string(), Hit::SfxVol(sfx_step(false)), false), (format!("VOLUME  + ({}%)", SFX_VOL.load(Ordering::Relaxed)), Hit::SfxVol(sfx_step(true)), false)])
         .chain(std::iter::once(("CLOSE PANEL".to_string(), Hit::Close, false)))
         .collect();
@@ -4516,14 +5051,54 @@ impl App {
     /// on the bus now first, then whoever there is history with who is gone: kept, in gray, so the conversation can
     /// still be read (not before the bus was first read: everyone would look gone).
     fn targets(&self) -> Vec<String> {
-        let online = |panel: bool| self.snap.agents.iter().map(|a| &a.name).filter(move |n| **n != self.me && if panel { is_panel(n) } else { n.starts_with("agent.") });
+        let hide_old = HIDE_OFFLINE.load(Ordering::Relaxed);
+        let cutoff = now_secs() as i64 - (OFFLINE_DAYS.load(Ordering::Relaxed) as i64 * 86400);
+        let matches_node = |name: &str| -> bool {
+            let Some(ref nf) = self.node_filter else { return true };
+            let nf_base = nf.trim_end_matches("-1");
+            if let Some(a) = self.snap.agents.iter().find(|a| a.name == name) {
+                let an = a.node.trim_start_matches("rabbit@");
+                if an.eq_ignore_ascii_case(nf) || an.trim_end_matches("-1").eq_ignore_ascii_case(nf_base) {
+                    return true;
+                }
+            }
+            if let Some(host) = name.strip_prefix("panel.") {
+                return host.eq_ignore_ascii_case(nf) || host.eq_ignore_ascii_case(nf_base);
+            }
+            if let Some(host) = name.split('.').nth(2) {
+                return host.eq_ignore_ascii_case(nf) || host.eq_ignore_ascii_case(nf_base);
+            }
+            false
+        };
+        let online = |panel: bool| {
+            self.snap
+                .agents
+                .iter()
+                .map(|a| &a.name)
+                .filter(move |n| **n != self.me && if panel { is_panel(n) } else { n.starts_with("agent.") } && matches_node(n))
+        };
+        let mut last_ts: std::collections::HashMap<&String, i64> = std::collections::HashMap::new();
+        for e in &self.msgs {
+            let peer = if e.from == self.me { &e.to } else { &e.from };
+            let ent = last_ts.entry(peer).or_insert(i64::MIN);
+            if e.ts > *ent {
+                *ent = e.ts;
+            }
+        }
         let gone: std::collections::BTreeSet<&String> = if self.snap == Snapshot::default() {
             Default::default()
         } else {
-            self.msgs
+            last_ts
                 .iter()
-                .map(|e| if e.from == self.me { &e.to } else { &e.from })
-                .filter(|n| **n != self.me && ((n.starts_with("agent.") && n.split('.').count() >= 4) || is_panel(n)) && !n.contains(['*', '#']) && !self.snap.agents.iter().any(|a| a.name == **n))
+                .filter(|(n, ts)| {
+                    ***n != self.me
+                        && ((n.starts_with("agent.") && n.split('.').count() >= 4) || is_panel(n))
+                        && !n.contains(['*', '#'])
+                        && !self.snap.agents.iter().any(|a| a.name == ***n)
+                        && (!hide_old || **ts >= cutoff)
+                        && matches_node(n)
+                })
+                .map(|(n, _)| *n)
                 .collect()
         };
         let mut t = vec![EVERYONE.to_string()];
@@ -4577,7 +5152,7 @@ impl App {
         }
         let targets = self.targets();
         let target = targets.get(self.selected).cloned().unwrap_or_else(|| EVERYONE.into());
-        let work = is_work();
+        let space = current_space();
         let from = if self.me.is_empty() { format!("user.{}", host_label()) } else { self.me.clone() };
         let tx = self.tx.clone();
         self.status = format!("sending to {target}…");
@@ -4587,13 +5162,13 @@ impl App {
             // the file first (an agent reads the picture, then what is said about it), then the text
             let mut out = Ok(std::process::Output { status: std::process::ExitStatus::default(), stdout: vec![], stderr: vec![] });
             if let Some(f) = &attach {
-                out = publish(work, &target, f.as_os_str(), &from);
+                out = publish(&space, &target, f.as_os_str(), &from);
             }
             if !text.is_empty() && out.as_ref().is_ok_and(|o| o.status.success()) {
-                out = publish(work, &target, std::ffi::OsStr::new(&text), &from);
+                out = publish(&space, &target, std::ffi::OsStr::new(&text), &from);
             }
             if out.as_ref().is_ok_and(|o| o.status.success()) && !from.is_empty() {
-                let log = inbox_dir(work).join(format!("{from}.jsonl"));
+                let log = inbox_dir(&space).join(format!("{from}.jsonl"));
                 let ts = now_secs() as i64;
                 let mut lines = String::new();
                 if let Some(f) = &attach {
@@ -4668,8 +5243,8 @@ impl App {
     }
 
     /// The panel's inbox name in a space
-    fn me_of(&self, work: bool) -> &str {
-        if work { &self.me_work } else { &self.me_personal }
+    fn me_of(&self, space: &str) -> &str {
+        self.me_by_space.get(space).map(String::as_str).unwrap_or("")
     }
 
     /// The label of the view of this panel's own inbox: its address (PANEL.LAPTOP), or TO ME before it has one
@@ -4687,7 +5262,7 @@ impl App {
         if self.me.is_empty() {
             return vec![];
         }
-        let path = inbox_dir(is_work()).join(format!("{}.jsonl", self.me));
+        let path = inbox_dir(&current_space()).join(format!("{}.jsonl", self.me));
         let text = fs::read_to_string(path).unwrap_or_default();
         let mut v: Vec<Entry> = text.lines().rev().take(500).filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).map(|v| Entry::from_json(&v)).collect();
         v.reverse();
@@ -4750,7 +5325,7 @@ impl App {
     /// Ctrl+V: a picture on the clipboard is attached; a file's path is attached; text is typed.
     #[cfg(api_bus)]
     fn paste(&mut self) {
-        let dir = inbox_dir(false).join("files");
+        let dir = base_inbox_dir().join("files");
         let _ = fs::create_dir_all(&dir);
         match sys::paste(&dir.join(format!("pasted-{}.png", now_secs()))) {
             Some(sys::Pasted::Picture(p)) => {
@@ -5055,24 +5630,26 @@ impl App {
         // the spaces: the one shown lit in its colour
         tx += 14.0;
         let blink = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) / 500) % 2 == 0;
-        for work in [false, true] {
-            let mut label = if work { "WORK".to_string() } else { "PERSONAL".to_string() };
-            let shown = is_work() == work;
-            if !shown && self.hidden_unread > 0 {
-                label = format!("{label} {}", self.hidden_unread);
+        let cur_space = current_space();
+        for sp in configured_spaces() {
+            let mut label = sp.to_uppercase();
+            let shown = cur_space == sp;
+            let unread = *self.hidden_unread.get(&sp).unwrap_or(&0);
+            if !shown && unread > 0 {
+                label = format!("{label} {unread}");
             }
             font(cr, "Sans", 11.0, true);
             let tw = text_w(cr, &label) + 18.0;
             rounded(cr, tx - 6.0, top - 13.0, tw, 18.0, 9.0);
-            let c = space_color(work);
-            let lit = shown || (self.hidden_unread > 0 && blink);
+            let c = space_color(&sp);
+            let lit = shown || (unread > 0 && blink);
             // (WORK mode: the lit one filled red, the other a red outline)
             cr.set_source_rgba(c.0, c.1, c.2, if lit { 0.85 } else { 0.18 });
             let _ = cr.fill();
             if lit { cr.set_source_rgb(0.05, 0.05, 0.08) } else { cr.set_source_rgb(0.85, 0.88, 0.94) }
             cr.move_to(tx + 3.0, top);
             let _ = show_m(cr, &label);
-            self.hit(tx - 6.0, top - 13.0, tw, 18.0, Hit::Space(work));
+            self.hit(tx - 6.0, top - 13.0, tw, 18.0, Hit::Space(sp));
             tx += tw + 6.0;
         }
         let msgs = self.cards();
@@ -5113,7 +5690,7 @@ impl App {
             }
             shown += 1;
             let newest = n + 1 == msgs.len();
-            self.hit(mx - 6.0, y, mw + 6.0, card_h, Hit::OpenCard(title.clone(), body.clone(), file.clone()));
+            self.hit(mx - 6.0, y, mw + 6.0, card_h, Hit::OpenCard(title.clone(), body.clone(), file.clone(), Some(n)));
             rounded(cr, mx - 6.0, y, mw + 6.0, card_h, 10.0);
             if newest && fresh {
                 cr.set_source_rgba(0.95, 0.75, 0.25, 0.20);
@@ -5681,7 +6258,9 @@ impl App {
                     self.light(None);
                 }
                 let d = (pos.1 - last.1) / self.zoom;
-                if self.viewer.is_some() {
+                if !self.menu_open && self.form.is_none() && self.qa.is_none() && self.in_rail(start.0) && self.rail_max.get() > 0.0 {
+                    self.rail_scroll = (self.rail_scroll - d).clamp(0.0, self.rail_max.get());
+                } else if self.viewer.is_some() {
                     self.view_scroll(-d);
                 } else if self.menu_open {
                     self.menu_scroll = (self.menu_scroll - d).clamp(0.0, self.menu_max.get());
@@ -5848,6 +6427,10 @@ impl App {
                 // Ctrl + wheel scales
                 let z = self.zoom - absolute.signum() * 0.1;
                 self.set_zoom(z);
+            } else if !self.menu_open && self.form.is_none() && self.qa.is_none() && self.in_rail(self.ptr.0) && self.rail_max.get() > 0.0 {
+                let d = if value120 != 0 { value120 as f64 / 120.0 * 60.0 } else { absolute };
+                self.rail_scroll = (self.rail_scroll + d).clamp(0.0, self.rail_max.get());
+                self.needs_redraw = true;
             } else if self.viewer.is_some() {
                 let d = if value120 != 0 { value120 as f64 / 120.0 * 60.0 } else { absolute * 2.0 };
                 self.view_scroll(d);
@@ -5906,8 +6489,8 @@ static TOGGLE: AtomicBool = AtomicBool::new(false);
 
 /// The panel's inbox in a space (panel.<host>), held while it runs: register.sh (Linux); "" when it failed
 #[cfg(linux_desk)]
-fn register_panel(work: bool) -> String {
-    bus_script("register.sh", work)
+fn register_panel(space: &str) -> String {
+    bus_script("register.sh", space)
         .args(["--name", &format!("panel.{}", host_label()), "--kind", "user", "--pid", &std::process::id().to_string()])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -5921,17 +6504,17 @@ fn register_panel(work: bool) -> String {
 
 /// A message (the text, or a file's path) sent to every inbox the pattern matches: pubsub_pub.sh (Linux)
 #[cfg(linux_desk)]
-fn publish(work: bool, target: &str, what: &std::ffi::OsStr, from: &str) -> std::io::Result<std::process::Output> {
-    bus_script("pubsub_pub.sh", work).arg(target).arg(what).arg("--from").arg(from).output()
+fn publish(space: &str, target: &str, what: &std::ffi::OsStr, from: &str) -> std::io::Result<std::process::Output> {
+    bus_script("pubsub_pub.sh", space).arg(target).arg(what).arg("--from").arg(from).output()
 }
 #[cfg(api_bus)]
-fn publish(work: bool, target: &str, what: &std::ffi::OsStr, from: &str) -> std::io::Result<std::process::Output> {
-    Ok(winbus::publish(work, target, what, from))
+fn publish(space: &str, target: &str, what: &std::ffi::OsStr, from: &str) -> std::io::Result<std::process::Output> {
+    Ok(winbus::publish(space, target, what, from))
 }
 
 #[cfg(api_bus)]
-fn register_panel(work: bool) -> String {
-    winbus::register(work)
+fn register_panel(space: &str) -> String {
+    winbus::register(space)
 }
 
 /// A desktop notification (the freedesktop one, through notify-send): who replied, and what.
@@ -5959,24 +6542,20 @@ fn notify(from: &str, body: &str, image: Option<&PathBuf>, space: Option<&str>) 
 }
 
 /// Each line appended to the inbox file from now on, as a Reply - woken by inotify, so nothing polls.
-fn watch_inbox(path: PathBuf, work: bool, tx: Sender<Msg>) {
-    if work {
-        watch_file(path, tx, |v| Msg::Reply(Entry::from_json(v).in_space(true)));
-    } else {
-        watch_file(path, tx, |v| Msg::Reply(Entry::from_json(v)));
-    }
+fn watch_inbox(path: PathBuf, space: String, tx: Sender<Msg>) {
+    watch_file(path, tx, move |v| Msg::Reply(Entry::from_json(v).in_space(&space)));
 }
 
 /// The live tap's file: each line a message that went by
 fn watch_tap(tx: Sender<Msg>) {
-    // both spaces' tap files are watched; only the shown space's tap runs, and what the other's says is dropped
-    let _ = fs::create_dir_all(inbox_dir(true));
-    let p = inbox_dir(false).join(format!("{}.jsonl", tap_name()));
-    let _ = fs::write(&p, b"");
-    watch_file(p, tx.clone(), |v| Msg::Traffic(Entry::from_json(v)));
-    let w = inbox_dir(true).join(format!("{}.jsonl", tap_name()));
-    let _ = fs::write(&w, b"");
-    watch_file(w, tx, |v| Msg::Traffic(Entry::from_json(v).in_space(true)));
+    for sp in configured_spaces() {
+        let dir = inbox_dir(&sp);
+        let _ = fs::create_dir_all(&dir);
+        let p = dir.join(format!("{}.jsonl", tap_name()));
+        let _ = fs::write(&p, b"");
+        let sp_clone = sp.clone();
+        watch_file(p, tx.clone(), move |v| Msg::Traffic(Entry::from_json(v).in_space(&sp_clone)));
+    }
 }
 
 /// New builds of the panel come over the bus (`release.sh publish agents-widget FILE`): release.sh installs the newest
@@ -6061,7 +6640,7 @@ fn tap_name() -> String {
 
 /// Each line appended to a file from now on, made into a Msg - woken by inotify, so nothing polls.
 #[cfg(windows)]
-fn watch_file(path: PathBuf, tx: Sender<Msg>, make: fn(&serde_json::Value) -> Msg) {
+fn watch_file(path: PathBuf, tx: Sender<Msg>, make: impl Fn(&serde_json::Value) -> Msg + Send + 'static) {
     std::thread::spawn(move || {
         use std::io::{Read, Seek, SeekFrom};
         let mut offset = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -6096,7 +6675,7 @@ fn watch_file(path: PathBuf, tx: Sender<Msg>, make: fn(&serde_json::Value) -> Ms
 }
 
 #[cfg(unix)]
-fn watch_file(path: PathBuf, tx: Sender<Msg>, make: fn(&serde_json::Value) -> Msg) {
+fn watch_file(path: PathBuf, tx: Sender<Msg>, make: impl Fn(&serde_json::Value) -> Msg + Send + 'static) {
     std::thread::spawn(move || {
         use std::io::{Read, Seek, SeekFrom};
         let _ = fs::OpenOptions::new().create(true).append(true).open(&path);
@@ -6144,12 +6723,14 @@ fn watch_file(path: PathBuf, tx: Sender<Msg>, make: fn(&serde_json::Value) -> Ms
 fn main() -> anyhow::Result<()> {
     set_body(&load_font());
     MIRROR.store(load_mirror(), Ordering::Relaxed);
-    WORK.store(load_space(), Ordering::Relaxed);
+    set_current_space(&load_space());
     SOUNDS_ON.store(load_sounds(), Ordering::Relaxed);
     SFX_VOL.store(load_sfx_vol(), Ordering::Relaxed);
+    HIDE_OFFLINE.store(load_hide_offline(), Ordering::Relaxed);
+    OFFLINE_DAYS.store(load_offline_days(), Ordering::Relaxed);
     // --health: the bus's health (what the menu shows) as markdown, printed
     if std::env::args().any(|a| a == "--health") {
-        let h = health(is_work());
+        let h = health(&current_space());
         println!("{h}");
         if std::env::args().any(|a| a == "--layout") {
             let surf = ImageSurface::create(Format::ARgb32, 10, 10)?;
@@ -6224,9 +6805,9 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
         Some("lcars") => Theme::Lcars,
         _ => theme,
     };
-    // --space personal|work: for a snapshot, the space to draw (else the one saved)
+    // --space <name>: for a snapshot, the space to draw (else the one saved)
     let space_arg = std::env::args().position(|a| a == "--space").and_then(|j| std::env::args().nth(j + 1));
-    WORK.store(space_arg.map_or_else(load_space, |v| v == "work"), Ordering::Relaxed);
+    set_current_space(&space_arg.unwrap_or_else(load_space));
     // no overlays (GNOME): a window, as if pinned (a closed one stays closed, not popping up by itself)
     let pinned = pinned || !has_overlay;
     // the bus, read every two seconds while the panel is on screen (at once when it appears), never while hidden
@@ -6238,7 +6819,8 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
             let on = VISIBLE.load(Ordering::Relaxed);
             let changed = SPACE_CHANGED.swap(false, Ordering::Relaxed);
             if on && (!was || changed || last.is_none_or(|t| t.elapsed() >= Duration::from_secs(2))) {
-                if tx_snap.send(Msg::Snapshot(snapshot(is_work()))).is_err() {
+                let sp = current_space();
+                if tx_snap.send(Msg::Snapshot(snapshot(&sp))).is_err() {
                     break;
                 }
                 last = Some(std::time::Instant::now());
@@ -6250,15 +6832,15 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
     // the bus's health, read every 5 s while the menu is open (at once when it opens), never otherwise
     let tx_health = tx.clone();
     std::thread::spawn(move || {
-        let mut last_w = false;
+        let mut last_sp = String::new();
         let mut last: Option<std::time::Instant> = None;
         let mut was = false;
         loop {
             let on = MENU_OPEN.load(Ordering::Relaxed);
-            let w = is_work();
-            if on && (!was || w != last_w || last.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))) {
-                last_w = w;
-                if tx_health.send(Msg::Health(health(w))).is_err() {
+            let sp = current_space();
+            if on && (!was || sp != last_sp || last.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))) {
+                last_sp = sp.clone();
+                if tx_health.send(Msg::Health(health(&sp))).is_err() {
                     break;
                 }
                 last = Some(std::time::Instant::now());
@@ -6267,22 +6849,22 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
             std::thread::sleep(Duration::from_millis(250));
         }
     });
-    // the widget's own inbox, for as long as it runs, in both spaces: register.sh run once for each, RMQ_SPACE set
-    let register = |work: bool| -> String {
+    // the widget's own inbox, for as long as it runs, in every configured space
+    let register = |space: &str| -> String {
         if snapshot_only {
             return format!("panel.{}", host_label());
         }
-        register_panel(work)
+        register_panel(space)
     };
-    let (me_personal, me_work) = (register(false), register(true));
-    let me = if is_work() { me_work.clone() } else { me_personal.clone() };
-    if !snapshot_only {
-        for (w, n) in [(false, &me_personal), (true, &me_work)] {
-            if !n.is_empty() {
-                watch_inbox(inbox_dir(w).join(format!("{n}.jsonl")), w, tx.clone());
-            }
+    let mut me_by_space = std::collections::HashMap::new();
+    for sp in configured_spaces() {
+        let n = register(&sp);
+        if !snapshot_only && !n.is_empty() {
+            watch_inbox(inbox_dir(&sp).join(format!("{n}.jsonl")), sp.clone(), tx.clone());
         }
+        me_by_space.insert(sp, n);
     }
+    let me = me_by_space.get(&current_space()).cloned().unwrap_or_default();
     watch_tap(tx.clone());
     watch_binary(tx.clone());
     if !snapshot_only {
@@ -6326,6 +6908,10 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
         osk_shift: false,
         kb_focus: false,
         rail_w: load_rail(),
+        rail_scroll: 0.0,
+        rail_max: std::cell::Cell::new(0.0),
+        rail_hit_w: std::cell::Cell::new(0.0),
+        node_filter: None,
         on_handle: false,
         dragging_rail: false,
         msgs: Vec::new(),
@@ -6379,10 +6965,9 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
         input: String::new(),
         status: String::new(),
         me,
-        me_personal,
-        me_work,
-        seen_other: std::collections::HashMap::new(),
-        hidden_unread: 0,
+        me_by_space,
+        seen_by_space: std::collections::HashMap::new(),
+        hidden_unread: std::collections::HashMap::new(),
         tx,
     };
     app.reload_messages();
@@ -6393,7 +6978,8 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
 fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
     if let Some(i) = std::env::args().position(|a| a == "--snapshot") {
         let out = std::env::args().nth(i + 1).unwrap_or_else(|| "agents-widget.png".into());
-        app.snap = snapshot(is_work());
+        let sp = current_space();
+        app.snap = snapshot(&sp);
         // --demo: a made-up bus (agents, nodes, messages) instead of this one - for a screenshot to publish
         if std::env::args().any(|a| a == "--demo") {
             demo(app);
@@ -6401,12 +6987,14 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
         if std::env::args().any(|a| a == "--live") {
             app.live = true;
             if !std::env::args().any(|a| a == "--demo") {
-                app.traffic = history(is_work()).unwrap_or_default();
+                app.traffic = history(&sp).unwrap_or_default();
                 eprintln!("history: {} messages", app.traffic.len());
             }
         }
         if let Some(n) = std::env::args().position(|a| a == "--unread").and_then(|j| std::env::args().nth(j + 1)).and_then(|v| v.parse().ok()) {
-            app.hidden_unread = n;
+            if let Some(other) = configured_spaces().into_iter().find(|s| s != &sp) {
+                app.hidden_unread.insert(other, n);
+            }
         }
         if let Some(z) = std::env::args().position(|a| a == "--zoom").and_then(|j| std::env::args().nth(j + 1)).and_then(|v| v.parse::<f64>().ok()) {
             app.zoom = z.clamp(0.5, 3.0);
@@ -6445,7 +7033,7 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
         }
         if std::env::args().any(|a| a == "--menu") {
             app.menu_open = true;
-            app.health = health(is_work());
+            app.health = health(&current_space());
             app.menu_scroll = std::env::args().position(|a| a == "--menu-scroll").and_then(|j| std::env::args().nth(j + 1)).and_then(|v| v.parse().ok()).unwrap_or(0.0);
         }
         if let Some(sel) = std::env::args().position(|a| a == "--select").and_then(|j| std::env::args().nth(j + 1)).and_then(|v| v.parse().ok()) {
@@ -6590,8 +7178,8 @@ impl App {
             }
         },
         Msg::BugText(id, text, pic) => self.open_viewer(format!("bug {id}"), text, pic),
-        Msg::Traffic(e) if e.work != is_work() => return, // the other space's tap: not shown here
-        Msg::History(work, _) if work != is_work() => return,
+        Msg::Traffic(e) if e.space != current_space() => return, // another space's tap: not shown here
+        Msg::History(sp, _) if sp != current_space() => return,
         Msg::History(_, mut all) => {
             // with what the tap saw meanwhile: one of each, in order
             all.append(&mut self.traffic);
@@ -6616,19 +7204,19 @@ impl App {
                 return;
             }
         }
-        Msg::Reply(e) if e.from == self.me_of(e.work) => {
+        Msg::Reply(e) if e.from == self.me_of(&e.space) => {
             // what this panel sent: history only (and shown: sending goes back to the newest)
-            if e.work == is_work() {
+            if e.space == current_space() {
                 self.reload_messages();
                 self.to_newest();
             }
         }
-        Msg::Reply(e) if e.work != is_work() => {
-            // the space not shown: told all the same (with its name), and counted on its button
-            let tag = space_name(e.work).to_uppercase();
+        Msg::Reply(e) if e.space != current_space() => {
+            // a space not shown: told all the same (with its name), and counted on its button
+            let tag = e.space.to_uppercase();
             notify(&e.from, &e.body, e.image(), Some(&tag));
             play(if e.file.is_some() { Snd::MessageFile } else { Snd::Message });
-            self.hidden_unread += 1;
+            *self.hidden_unread.entry(e.space.clone()).or_insert(0) += 1;
             self.status = format!("{tag} · message from {}", short_name(&e.from));
             self.fresh_until = Some(std::time::Instant::now() + Duration::from_secs(6));
             if !self.focused && !self.pinned {
@@ -6749,8 +7337,8 @@ impl App {
             let _ = fs::write(reopen_file(), if self.full { "full" } else { "1" });
         }
         let _ = fs::remove_file(pid_file());
-        for w in [false, true] {
-            let _ = fs::remove_file(inbox_dir(w).join(format!("{}.jsonl", tap_name())));
+        for sp in configured_spaces() {
+            let _ = fs::remove_file(inbox_dir(&sp).join(format!("{}.jsonl", tap_name())));
         }
     }
 }

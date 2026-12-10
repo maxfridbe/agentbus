@@ -76,7 +76,7 @@ jobs:
         run: |
           d=dist/agentbus-panel-windows-x86_64
           mkdir -p "$d/fonts" "$d/licenses"
-          cp widget/target/release/agents-widget.exe cli/target/release/agentbus.exe "$d/"
+          cp widget/target/release/agents-widget.exe cli/target/release/agentbus.exe bus/bin/agentbus.py "$d/"
           packaging/windows-dlls.sh "$d/agents-widget.exe" /mingw64/bin "$d"
           for dll in "$d"/*.dll; do
             pkg=$(pacman -Qqo "/mingw64/bin/$(basename "$dll")")

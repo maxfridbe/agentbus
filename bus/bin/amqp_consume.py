@@ -20,24 +20,159 @@ import sys
 import time
 import urllib.parse
 
-D = os.path.expanduser("~/.config/rabbitmq")
+D = os.environ.get("RMQ_DIR", os.path.expanduser("~/.config/rabbitmq"))
+CONFIG_PATH = os.environ.get("AGENTBUS_CONFIG", os.path.join(D, "config.json"))
+RESERVED_KEYS = {"rabbitmq", "name", "host", "host_label", "updates_pub"}
 INBOX = os.environ.get("RMQ_INBOX_DIR", os.path.expanduser("~/.cache/agent-inbox"))
 EXCHANGE = "agents"
-# the space: personal (/) or work (rmq_lib.sh sets RMQ_VHOST, URL-encoded)
-VHOST = urllib.parse.unquote(os.environ.get("RMQ_VHOST", "%2F"))
 HEARTBEAT = 30
 
 FRAME_METHOD, FRAME_HEADER, FRAME_BODY, FRAME_HEARTBEAT = 1, 2, 3, 8
 FRAME_END = 0xCE
 
 
-def creds():
+def load_config():
+    try:
+        data = json.loads(open(CONFIG_PATH).read())
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def config_spaces(cfg=None):
+    cfg = load_config() if cfg is None else cfg
+    if not cfg:
+        return []
+    return [k for k, v in cfg.items() if k not in RESERVED_KEYS and isinstance(v, str) and v]
+
+
+KDF_CACHE_PATH = os.path.join(os.environ.get("RMQ_BASE_INBOX", os.path.expanduser("~/.cache/agent-inbox")), ".kdf-v2-cache.json")
+
+
+def derive_space_keys(space, password):
+    """Combo crypto KDF (agentbus-kdf-v2):
+    scrypt(N=32768, r=8, p=1, dklen=64) + dual-family (HMAC-SHA-512 XOR SHA3-512) with domain separation.
+    Returns (rmq_pass_64hex, sign_key_128hex). Cached locally (mode 0600) by SHA3-512(space\\0password).
+    """
+    cache_key = hashlib.sha3_512(f"{space}\x00{password}".encode("utf-8")).hexdigest()
+    cache = {}
+    try:
+        cache = json.loads(open(KDF_CACHE_PATH).read())
+        hit = cache.get(cache_key)
+        if isinstance(hit, dict) and hit.get("rmq") and hit.get("sign"):
+            return hit["rmq"], hit["sign"]
+    except (OSError, ValueError):
+        cache = {}
+
+    salt = f"agentbus-kdf-v2:{space}".encode("utf-8")
+    seed = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=32768,
+        r=8,
+        p=1,
+        maxmem=64 * 1024 * 1024,
+        dklen=64,
+    )
+
+    def combo(domain):
+        dom = domain.encode("utf-8")
+        a = hmac.new(seed, dom, hashlib.sha512).digest()
+        b = hashlib.sha3_512(seed + b"\x00" + dom).digest()
+        return bytes(x ^ y for x, y in zip(a, b)).hex()
+
+    rmq_pass = combo(f"rmq-v2:{space}")[:64]
+    sign_key = combo(f"sign-v2:{space}")
+    try:
+        os.makedirs(os.path.dirname(KDF_CACHE_PATH), exist_ok=True)
+        cache[cache_key] = {"rmq": rmq_pass, "sign": sign_key}
+        tmp = KDF_CACHE_PATH + ".new"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(cache, f)
+        os.replace(tmp, KDF_CACHE_PATH)
+    except OSError:
+        pass
+    return rmq_pass, sign_key
+
+
+def derive_signing_key(space, password):
+    return derive_space_keys(space, password)[1].encode("utf-8")
+
+
+def derive_rmq_pass(space, password):
+    return derive_space_keys(space, password)[0]
+
+
+def default_space():
+    cfg = load_config()
+    if cfg:
+        spaces = config_spaces(cfg)
+        if "personal" in spaces:
+            return "personal"
+        return spaces[0] if spaces else "personal"
+    return "work" if os.path.exists(os.path.join(D, "space-only")) else "personal"
+
+
+def _current_space():
+    sp = os.environ.get("RMQ_SPACE")
+    if sp:
+        return sp
+    vh = urllib.parse.unquote(os.environ.get("RMQ_VHOST", ""))
+    if vh and vh != "/":
+        return vh
+    return default_space()
+
+
+# the space vhost (with config.json: personal, work, bob, ...; legacy fallback: / for personal)
+VHOST = urllib.parse.unquote(os.environ.get("RMQ_VHOST", _current_space() if load_config() else "%2F"))
+
+
+def _parse_host(raw):
+    h = str(raw).strip()
+    if "://" in h:
+        h = h.split("://", 1)[1]
+    if "@" in h:
+        h = h.rsplit("@", 1)[1]
+    h = h.split("/", 1)[0]
+    if ":" in h:
+        h = h.split(":", 1)[0]
+    return h.strip()
+
+
+def creds(space=None):
+    cfg = load_config()
+    if cfg:
+        sp = space or _current_space()
+        if sp not in cfg or not isinstance(cfg[sp], str) or not cfg[sp]:
+            spaces = config_spaces(cfg)
+            if spaces:
+                sp = spaces[0]
+        pw = cfg.get(sp, "")
+        return f"agents-{sp}", derive_rmq_pass(sp, pw)
+    if os.environ.get("RMQ_USER") and os.environ.get("RMQ_PASS"):
+        return os.environ["RMQ_USER"], os.environ["RMQ_PASS"]
     c = {}
     for line in open(os.path.join(D, "credentials")):
         if "=" in line:
             k, v = line.strip().split("=", 1)
             c[k] = v
     return c["RMQ_USER"], c["RMQ_PASS"]
+
+
+def signing_key(space=None):
+    if os.environ.get("RMQ_SIGN_KEY"):
+        return os.environ["RMQ_SIGN_KEY"].strip().encode("utf-8")
+    cfg = load_config()
+    if cfg:
+        sp = space or _current_space()
+        pw = cfg.get(sp, "")
+        return derive_signing_key(sp, pw)
+    sp = space or _current_space()
+    keyfile = os.path.join(D, "signing.work.key")
+    if sp != "work" or not os.path.exists(keyfile):
+        keyfile = os.path.join(D, "signing.key")
+    return open(keyfile).read().strip().encode("utf-8")
 
 
 def host_label():
@@ -53,6 +188,17 @@ def host_label():
 
 
 def nodes():
+    cfg = load_config()
+    if cfg and cfg.get("rabbitmq"):
+        raw = cfg["rabbitmq"]
+        items = raw if isinstance(raw, list) else re.split(r"[\s,]+", str(raw).strip())
+        out = []
+        for idx, item in enumerate(items, 1):
+            h = _parse_host(item)
+            if h:
+                out.append([f"node{idx}", h])
+        if out:
+            return out
     me = host_label()
     rows = [l.split() for l in open(os.path.join(D, "nodes")) if l.strip() and not l.lstrip().startswith("#")]
     rows = [r for r in rows if len(r) == 2]
@@ -320,6 +466,12 @@ def consume(name, pid, key, log, ready, bind=None):
 
 
 def main():
+    if len(sys.argv) >= 2 and sys.argv[1] == "--kdf-env":
+        sp = os.environ.get("RMQ_KDF_SPACE", "")
+        pw = os.environ.get("RMQ_KDF_PASS", "")
+        rmq_p, sign_k = derive_space_keys(sp, pw)
+        print(f"{rmq_p}\t{sign_k}")
+        return
     # --bind KEY: what the queue is bound by (default its name; history.# taps every message sent on the bus);
     # --tap: a watcher, not an inbox - it leaves the owner's registration (pid-*) alone
     args = sys.argv[1:]
@@ -332,11 +484,7 @@ def main():
     args = [a for a in args if a != "--tap"]
     name, pid = args[0], int(args[1])
     os.makedirs(INBOX, exist_ok=True)
-    # work has its own key once there is one (rmq_lib.sh rmq_key_file)
-    keyfile = os.path.join(D, "signing.work.key")
-    if VHOST != "work" or not os.path.exists(keyfile):
-        keyfile = os.path.join(D, "signing.key")
-    key = open(keyfile).read().strip().encode()
+    key = signing_key()
     log = os.path.join(INBOX, name + ".jsonl")
     ready = os.path.join(INBOX, "ready-" + name)
     pidfile = os.path.join(INBOX, "listener-" + name + ".pid")

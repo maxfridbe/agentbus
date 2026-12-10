@@ -31,13 +31,15 @@ import urllib.request
 D = os.environ.get("RMQ_DIR", os.path.expanduser("~/.config/rabbitmq"))
 BASE = os.environ["RMQ_BASE"]
 AUTH = base64.b64encode(f"{os.environ['RMQ_USER']}:{os.environ['RMQ_PASS']}".encode()).decode()
-CACHE = os.path.expanduser("~/.cache/agent-inbox")
-VH = os.environ.get("RMQ_VHOST", "%2F")
-# work has its own key once there is one (rmq_lib.sh rmq_key_file)
-KEYFILE = os.path.join(D, "signing.work.key")
-if VH != "work" or not os.path.exists(KEYFILE):
-    KEYFILE = os.path.join(D, "signing.key")
-KEY = open(KEYFILE).read().strip().encode()
+CACHE = os.environ.get("RMQ_INBOX_DIR", os.path.expanduser("~/.cache/agent-inbox"))
+VH = os.environ.get("RMQ_VHOST", "personal")
+if os.environ.get("RMQ_SIGN_KEY"):
+    KEY = os.environ["RMQ_SIGN_KEY"].strip().encode()
+else:
+    KEYFILE = os.path.join(D, "signing.work.key")
+    if VH != "work" or not os.path.exists(KEYFILE):
+        KEYFILE = os.path.join(D, "signing.key")
+    KEY = open(KEYFILE).read().strip().encode()
 STATUSES = ("open", "tracking", "question", "done")
 
 

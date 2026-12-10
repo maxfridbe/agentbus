@@ -3,18 +3,26 @@
 # Sourced, never run. See ~/.config/rabbitmq/README.md.
 
 RMQ_DIR="${RMQ_DIR:-$HOME/.config/rabbitmq}"
+RMQ_CONFIG="${AGENTBUS_CONFIG:-$RMQ_DIR/config.json}"
 RMQ_EXCHANGE="agents"
 RMQ_HISTORY="agents.history"
-# the inboxes' folder for the personal space; the work space's is work/ under it
+# the inboxes' folder: each space gets its own subdir under RMQ_BASE_INBOX (with config.json)
 RMQ_BASE_INBOX="${RMQ_BASE_INBOX:-$HOME/.cache/agent-inbox}"
 
-# Two spaces share the cluster: personal (vhost /) and work (vhost work). Each has its own exchange, inboxes, history
-# and bugs; a message never crosses. An agent's space: RMQ_SPACE if set, else the space its registration recorded for
-# it or an ancestor process (space-<pid>), else a .agent-space file ("work") in its folder or a parent, else personal.
+rmq_config_spaces() {
+  [ -f "$RMQ_CONFIG" ] || return 1
+  jq -r 'to_entries[] | select((.key | IN("rabbitmq","name","host","host_label","updates_pub") | not) and (.value | type == "string") and (.value | length > 0)) | .key' "$RMQ_CONFIG"
+}
+
+rmq_derive_keys() {
+  RMQ_KDF_SPACE="$1" RMQ_KDF_PASS="$2" python3 "$RMQ_DIR/bin/amqp_consume.py" --kdf-env
+}
+
+# Spaces share the cluster: each space `<name>` has its own vhost `<name>`, exchange, inboxes, history, bugs,
+# RabbitMQ user `agents-<name>`, and signing key derived from its password in config.json.
 rmq_space_init() {
   local s="${RMQ_SPACE:-}" p d
-  # a work-only machine (setup.sh work-only: it has only the work login and key): work, whatever is asked
-  if [ -f "$RMQ_DIR/space-only" ]; then s=work; fi
+  if [ ! -f "$RMQ_CONFIG" ] && [ -f "$RMQ_DIR/space-only" ]; then s=work; fi
   if [ -z "$s" ]; then
     p=$$
     while [ "${p:-1}" -gt 1 ]; do
@@ -25,23 +33,40 @@ rmq_space_init() {
   if [ -z "$s" ]; then
     d="$PWD"
     while [ -n "$d" ]; do
-      if [ -f "$d/.agent-space" ]; then s="$(tr -dc 'a-z' < "$d/.agent-space")"; break; fi
+      if [ -f "$d/.agent-space" ]; then s="$(tr -dc 'a-z0-9_-' < "$d/.agent-space")"; break; fi
       [ "$d" = / ] && break
       d="$(dirname "$d")"
     done
   fi
-  case "$s" in
-    work) RMQ_SPACE=work; RMQ_VHOST=work; RMQ_INBOX_DIR="$RMQ_BASE_INBOX/work" ;;
-    *) RMQ_SPACE=personal; RMQ_VHOST=%2F; RMQ_INBOX_DIR="$RMQ_BASE_INBOX" ;;
-  esac
-  export RMQ_SPACE RMQ_VHOST RMQ_INBOX_DIR RMQ_BASE_INBOX
+  if [ -f "$RMQ_CONFIG" ]; then
+    if [ -z "$s" ]; then
+      if jq -e '(.personal | type == "string") and (.personal | length > 0)' "$RMQ_CONFIG" >/dev/null 2>&1; then
+        s=personal
+      else
+        s="$(rmq_config_spaces | head -n1)"
+      fi
+    fi
+    RMQ_SPACE="${s:-personal}"
+    RMQ_VHOST="$RMQ_SPACE"
+    RMQ_INBOX_DIR="$RMQ_BASE_INBOX/$RMQ_SPACE"
+    RMQ_USER="agents-$RMQ_SPACE"
+    local raw_pw
+    raw_pw="$(jq -r --arg s "$RMQ_SPACE" '.[$s] // empty' "$RMQ_CONFIG")"
+    IFS=$'\t' read -r RMQ_PASS RMQ_SIGN_KEY < <(rmq_derive_keys "$RMQ_SPACE" "$raw_pw")
+    export RMQ_SPACE RMQ_VHOST RMQ_INBOX_DIR RMQ_BASE_INBOX RMQ_USER RMQ_PASS RMQ_SIGN_KEY
+  else
+    case "$s" in
+      work) RMQ_SPACE=work; RMQ_VHOST=work; RMQ_INBOX_DIR="$RMQ_BASE_INBOX/work" ;;
+      *) RMQ_SPACE=personal; RMQ_VHOST=%2F; RMQ_INBOX_DIR="$RMQ_BASE_INBOX" ;;
+    esac
+    export RMQ_SPACE RMQ_VHOST RMQ_INBOX_DIR RMQ_BASE_INBOX
+    # shellcheck disable=SC1091
+    [ -f "$RMQ_DIR/credentials" ] && . "$RMQ_DIR/credentials"
+  fi
 }
 rmq_space_init
 # an inbox no one has read for this long is deleted by the broker (its listener died without cleaning up)
 RMQ_INBOX_EXPIRES_MS=120000
-
-# shellcheck disable=SC1091
-. "$RMQ_DIR/credentials"
 
 # This machine's label in agent names: ~/.config/rabbitmq/host-label when there is one (one word: a laptop's
 # distroboxes and its host share one home, so they share one label), else the short hostname.
@@ -56,6 +81,20 @@ rmq_host_label() {
 rmq_nodes() {
   local me
   me="$(rmq_host_label)"
+  if [ -f "$RMQ_CONFIG" ]; then
+    local i=1 raw h
+    while read -r raw; do
+      [ -n "$raw" ] || continue
+      h="${raw#*://}"
+      h="${h##*@}"
+      h="${h%%/*}"
+      h="${h%%:*}"
+      [ -n "$h" ] || continue
+      printf 'node%d %s\n' "$i" "$h"
+      i=$((i + 1))
+    done < <(jq -r '.rabbitmq | if type == "array" then .[] else tostring | split(",")[] | split(" ")[] end' "$RMQ_CONFIG" 2>/dev/null)
+    return 0
+  fi
   grep -v '^\s*#' "$RMQ_DIR/nodes" | awk 'NF==2' | awk -v me="$me" '{ if ($1==me || $1==me"-1") print "0 " $0; else print "1 " $0 }' | sort -s -k1,1 | cut -d' ' -f2-
 }
 
@@ -92,9 +131,10 @@ rmq_key_file() {
 
 # The signature of a message: HMAC-SHA256 (the space's signing key) over "ts\nrouting_key\nsha256(body)".
 rmq_sign() {
-  local ts="$1" key="$2" body_file="$3" digest
+  local ts="$1" key="$2" body_file="$3" digest skey
   digest="$(sha256sum "$body_file" | cut -d' ' -f1)"
-  printf '%s\n%s\n%s' "$ts" "$key" "$digest" | openssl dgst -sha256 -hmac "$(cat "$(rmq_key_file)")" -r | cut -d' ' -f1
+  skey="${RMQ_SIGN_KEY:-$(cat "$(rmq_key_file)")}"
+  printf '%s\n%s\n%s' "$ts" "$key" "$digest" | openssl dgst -sha256 -hmac "$skey" -r | cut -d' ' -f1
 }
 
 # An AMQP topic pattern (* one word, # any words) as an anchored extended regex.
