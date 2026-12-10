@@ -25,5 +25,7 @@ object Native {
     external fun say(text: String)
     external fun heard(ok: Boolean, text: String)
     external fun busFile(text: String)
+    external fun shareFile(path: String)
+    external fun shareText(text: String)
     external fun leave()
 }

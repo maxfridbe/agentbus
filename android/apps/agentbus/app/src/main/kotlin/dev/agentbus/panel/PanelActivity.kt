@@ -4,8 +4,10 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.Toast
@@ -30,6 +32,49 @@ class PanelActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 3)
         }
         startForegroundService(Intent(this, BusService::class.java))
+        handleShareIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleShareIntent(intent)
+    }
+
+    /** A file or text shared from another app: copy locally and open the online-agent picker */
+    @Suppress("DEPRECATION")
+    private fun handleShareIntent(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_SEND) return
+        val uri: Uri? = if (Build.VERSION.SDK_INT >= 33) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        }
+        if (uri != null) {
+            runCatching {
+                var displayName = "shared-file"
+                contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0) c.getString(idx)?.takeIf { it.isNotBlank() }?.let { displayName = it }
+                    }
+                }
+                val safe = displayName.replace(Regex("[^A-Za-z0-9._-]+"), "_").takeLast(80).ifEmpty { "shared-file" }
+                val dir = File(cacheDir, "shared").apply { mkdirs() }
+                val out = File(dir, "${System.currentTimeMillis()}-$safe")
+                contentResolver.openInputStream(uri)!!.use { from -> out.outputStream().use { to -> from.copyTo(to) } }
+                Native.shareFile(out.absolutePath)
+                Bridge.get(this).wake()
+            }.onFailure { Toast.makeText(this, "could not read shared file: ${it.message}", Toast.LENGTH_LONG).show() }
+            intent.action = Intent.ACTION_MAIN
+            return
+        }
+        val text = intent.getStringExtra(Intent.EXTRA_TEXT)
+        if (!text.isNullOrBlank()) {
+            Native.shareText(text)
+            Bridge.get(this).wake()
+            intent.action = Intent.ACTION_MAIN
+        }
     }
 
     override fun onResume() {

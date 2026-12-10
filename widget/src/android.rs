@@ -510,6 +510,27 @@ pub extern "system" fn Java_dev_agentbus_panel_Native_busFile(mut env: JNIEnv, _
     });
 }
 
+/// A file shared into the app via Android ACTION_SEND: open the online-agent picker
+#[no_mangle]
+pub extern "system" fn Java_dev_agentbus_panel_Native_shareFile(mut env: JNIEnv, _: JObject, path: JString) {
+    let path = PathBuf::from(string(&mut env, &path));
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+    with(|s| {
+        s.app.open_forward_bar(format!("SEND {name}"), String::new(), Some(path), true);
+        s.app.needs_redraw = true;
+    });
+}
+
+/// Plain text shared into the app via Android ACTION_SEND: open the online-agent picker
+#[no_mangle]
+pub extern "system" fn Java_dev_agentbus_panel_Native_shareText(mut env: JNIEnv, _: JObject, text: JString) {
+    let text = string(&mut env, &text);
+    with(|s| {
+        s.app.open_forward_bar("SEND SHARED TEXT".into(), text, None, true);
+        s.app.needs_redraw = true;
+    });
+}
+
 /// Off the bus: the device's queues deleted (on a thread: it talks to the network)
 #[no_mangle]
 pub extern "system" fn Java_dev_agentbus_panel_Native_leave(_: JNIEnv, _: JObject) {

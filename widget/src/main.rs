@@ -586,6 +586,9 @@ enum Hit {
     OpenCard(String, String, Option<PathBuf>, Option<usize>),
     /// viewer: step to previous (-1) or next (+1) message
     ViewNav(i32),
+    /// forward/share drawer: send directly to this target, or close drawer
+    ForwardTo(String),
+    ForwardClose,
     /// bottom-right node button: toggle filtering SEND TO to this node
     NodeFilter(String),
     /// menu: show/hide offline agents older than N days
@@ -1614,6 +1617,30 @@ struct Qa {
     marking: Option<(usize, Vec<[f64; 4]>, Option<[f64; 4]>)>,
 }
 
+/// Duration (seconds) of the sliding double-line toggle indicator on north/south bars.
+const TOGGLE_SLIDE_S: f64 = 0.24;
+
+/// Draws the two double black vertical lines (`=|=|=`) framing an active toggle segment on a bar,
+/// flush with the segment's edges so adjacent toggle segments abut the `||` directly with no sliver.
+fn draw_toggle_bars(cr: &Cr, x: f64, y: f64, w: f64, h: f64) {
+    set(cr, BLACK);
+    for off in [0.0, 5.0] {
+        cr.rectangle(x + off, y, 2.5, h);
+        cr.rectangle(x + w - off - 2.5, y, 2.5, h);
+    }
+    let _ = cr.fill();
+}
+
+/// Sliding-in-from-right horizontal agent picker (used by viewer FORWARD and Android ACTION_SEND).
+struct ForwardBar {
+    label: String,
+    text: String,
+    file: Option<PathBuf>,
+    online_only: bool,
+    opened: std::time::Instant,
+    scroll: f64,
+}
+
 /// A message or a file opened in the viewer (an LCARS interrupt of the messages' pane)
 struct Viewer {
     title: String,
@@ -1787,6 +1814,16 @@ struct App {
     rail_hit_w: std::cell::Cell<f64>,
     /// optional node name filter toggled by the bottom-right node buttons
     node_filter: Option<String>,
+    /// sliding double-line toggle state for the north-arm view bar (`PANEL` | `ALL PANELS`)
+    view_btn_pos: std::cell::Cell<[(f64, f64); 2]>,
+    view_slide: Option<(f64, f64, bool, std::time::Instant)>,
+    /// sliding double-line toggle state for the south-arm space bar (`PERSONAL` | `WORK` | ...)
+    space_btn_pos: std::cell::RefCell<std::collections::HashMap<String, (f64, f64)>>,
+    space_slide: Option<(f64, f64, String, std::time::Instant)>,
+    /// sliding-in-from-right horizontal forward/share agent picker
+    forward: Option<ForwardBar>,
+    fwd_max: std::cell::Cell<f64>,
+    fwd_rect: std::cell::Cell<(f64, f64, f64, f64)>,
     rail_t: std::cell::Cell<Option<std::time::Instant>>,
     /// the bus's health (markdown) for the menu, as last read; the menu scrolled by this much
     health: String,
@@ -2219,6 +2256,11 @@ impl App {
         if space == prev {
             return;
         }
+        if let Some(&(fx, fw)) = self.space_btn_pos.borrow().get(&prev) {
+            if fw > 0.0 {
+                self.space_slide = Some((fx, fw, prev.clone(), std::time::Instant::now()));
+            }
+        }
         let saved_seen = std::mem::take(&mut self.seen);
         self.seen_by_space.insert(prev, saved_seen);
         self.seen = self.seen_by_space.remove(&space).unwrap_or_default();
@@ -2406,6 +2448,11 @@ impl App {
             }
             Some(Hit::ViewClose) => self.close_viewer(),
             Some(Hit::ViewForward) => self.forward_view(),
+            Some(Hit::ForwardTo(target)) => self.forward_send(target),
+            Some(Hit::ForwardClose) => {
+                self.forward = None;
+                self.needs_redraw = true;
+            }
             Some(Hit::Qa) => {
                 // the picture is of what was on screen when QA was pressed: the menu too, when it was open
                 self.menu_open = menu_was;
@@ -2587,6 +2634,12 @@ impl App {
     /// Something has the messages' place (the menu, the viewer, the QA pane).
     /// The panel's own conversations, or ALL PANELS (the bus's traffic, what was sent before included)
     fn set_view(&mut self, live: bool) {
+        if live != self.live {
+            let (fx, fw) = self.view_btn_pos.get()[self.live as usize];
+            if fw > 0.0 {
+                self.view_slide = Some((fx, fw, self.live, std::time::Instant::now()));
+            }
+        }
         self.live = live;
         self.scroll = 0;
         self.rail_scroll = 0.0;
@@ -2955,16 +3008,181 @@ impl App {
 
     /// FORWARD: the open message into the line to type in, as a forward (its file attached), and the viewer closed -
     /// pick who gets it in SEND TO, add a word if you like, and SEND
-    fn forward_view(&mut self) {
-        let Some(v) = self.viewer.take() else { return };
-        let from = v.title.split("  ·  ").next().unwrap_or(&v.title).to_string();
-        let body = if v.image.is_some() { String::new() } else if v.path.is_some() { String::new() } else { v.text.clone().unwrap_or_default() };
-        self.input = if body.is_empty() { format!("Forwarded from {from}") } else { format!("Forwarded from {from}:\n\n{body}") };
-        self.caret = self.input.len();
-        self.attach = v.path.clone();
-        self.live = false;
-        self.status = "forward: pick who gets it in SEND TO, then SEND".into();
+    /// Open the sliding-in-from-right horizontal agent picker (viewer FORWARD or Android ACTION_SEND).
+    pub(crate) fn open_forward_bar(&mut self, label: String, text: String, file: Option<PathBuf>, online_only: bool) {
+        self.menu_open = false;
+        self.qa = None;
+        self.form = None;
+        self.forward = Some(ForwardBar { label, text, file, online_only, opened: std::time::Instant::now(), scroll: 0.0 });
         self.needs_redraw = true;
+    }
+
+    /// FORWARD: slide in a horizontal scrollable list of agents from the right to forward the open message to.
+    fn forward_view(&mut self) {
+        let Some(v) = &self.viewer else { return };
+        let from = v.title.split("  ·  ").next().unwrap_or(&v.title).to_string();
+        let body = if v.image.is_some() || v.path.is_some() { String::new() } else { v.text.clone().unwrap_or_default() };
+        let text = if body.is_empty() { String::new() } else { format!("Forwarded from {from}:\n\n{body}") };
+        let path = v.path.clone();
+        self.open_forward_bar("FORWARD TO".into(), text, path, false);
+    }
+
+    /// Send the pending forward/shared payload immediately to `target`.
+    fn forward_send(&mut self, target: String) {
+        let Some(fwd) = self.forward.take() else { return };
+        self.viewer = None;
+        let space = current_space();
+        let from = if self.me.is_empty() { format!("user.{}", host_label()) } else { self.me.clone() };
+        let tx = self.tx.clone();
+        let (text, attach) = (fwd.text, fwd.file);
+        self.status = format!("sending to {}…", short_name(&target));
+        play(Snd::Button);
+        std::thread::spawn(move || {
+            let mut out = Ok(std::process::Output { status: std::process::ExitStatus::default(), stdout: vec![], stderr: vec![] });
+            if let Some(f) = &attach {
+                out = publish(&space, &target, f.as_os_str(), &from);
+            }
+            if !text.is_empty() && out.as_ref().is_ok_and(|o| o.status.success()) {
+                out = publish(&space, &target, std::ffi::OsStr::new(&text), &from);
+            }
+            if out.as_ref().is_ok_and(|o| o.status.success()) && !from.is_empty() {
+                let log = inbox_dir(&space).join(format!("{from}.jsonl"));
+                let ts = now_secs() as i64;
+                let mut lines = String::new();
+                if let Some(f) = &attach {
+                    let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    lines += &format!("{}\n", serde_json::json!({"ts": ts, "from": from, "kind": format!("file:{name}"), "to": target, "file": f, "body": format!("(file {name})")}));
+                }
+                if !text.is_empty() {
+                    lines += &format!("{}\n", serde_json::json!({"ts": ts, "from": from, "kind": "text", "to": target, "body": text}));
+                }
+                use std::io::Write;
+                if let Ok(mut fh) = fs::OpenOptions::new().create(true).append(true).open(&log) {
+                    let _ = fh.write_all(lines.as_bytes());
+                }
+            }
+            let msg = match out {
+                Ok(o) => {
+                    let said = String::from_utf8_lossy(if o.status.success() { &o.stdout } else { &o.stderr }).trim().replace('\n', "; ");
+                    if o.status.success() { said } else { format!("not sent: {said}") }
+                }
+                Err(e) => format!("not sent: {e}"),
+            };
+            let _ = tx.send(Msg::Sent(msg));
+            wake();
+        });
+        self.needs_redraw = true;
+    }
+
+    /// Paint the sliding-in-from-right horizontal scrollable agent picker.
+    fn paint_forward_bar(&self, cr: &Cr, fx: f64, fy: f64, fw: f64, fh: f64) {
+        let Some(fwd) = &self.forward else { return };
+        let face = LCARS_FONT;
+        let p = (fwd.opened.elapsed().as_secs_f64() / 0.24).min(1.0);
+        let e = ease_out(p);
+        let bar_h = 92.0;
+        let pad = 12.0;
+        let bw_full = (fw - 2.0 * pad).max(160.0);
+        let bx_target = fx + pad;
+        let bx = bx_target + (fw - pad) * (1.0 - e);
+        let by = fy + fh - bar_h - if self.viewer.is_some() { 42.0 } else { 12.0 };
+        self.fwd_rect.set((bx_target, by, bw_full, bar_h));
+
+        let _ = cr.save();
+        cr.rectangle(fx, by - 4.0, fw, bar_h + 8.0);
+        let _ = cr.clip();
+
+        rounded_corners(cr, bx, by, bw_full, bar_h, [14.0, 0.0, 0.0, 14.0]);
+        set(cr, SURFACE2);
+        let _ = cr.fill();
+        set(cr, AMBER);
+        cr.rectangle(bx + 14.0, by, bw_full - 14.0, 3.0);
+        cr.rectangle(bx + 14.0, by + bar_h - 3.0, bw_full - 14.0, 3.0);
+        let _ = cr.fill();
+
+        font(cr, face, 14.0, false);
+        let cancel_w = text_w(cr, "CANCEL") + 28.0;
+        let cancel_x = bx + bw_full - cancel_w - 8.0;
+        rounded(cr, cancel_x, by + 6.0, cancel_w, 22.0, 11.0);
+        set(cr, RED);
+        let _ = cr.fill();
+        self.hit(cancel_x, by + 6.0, cancel_w, 22.0, Hit::ForwardClose);
+        set(cr, BLACK);
+        cr.move_to(cancel_x + 14.0, by + 22.0);
+        let _ = show_m(cr, "CANCEL");
+
+        set(cr, AMBER);
+        cr.move_to(bx + 14.0, by + 22.0);
+        let hdr = ellipsize(cr, &fwd.label.to_uppercase(), (cancel_x - bx - 24.0).max(0.0));
+        let _ = show_m(cr, &hdr);
+
+        let list: Vec<String> = if fwd.online_only {
+            self.snap.agents.iter().map(|a| a.name.clone()).filter(|n| n != &self.me && (n.starts_with("agent.") || is_panel(n))).collect()
+        } else {
+            self.targets()
+        };
+
+        let strip_x = bx + 10.0;
+        let strip_y = by + 32.0;
+        let strip_w = (bw_full - 20.0).max(0.0);
+        let strip_h = 52.0;
+        let card_w = 148.0;
+        let total_w = if list.is_empty() { 0.0 } else { list.len() as f64 * (card_w + GUT) - GUT };
+        let max_scroll = (total_w - strip_w).max(0.0);
+        self.fwd_max.set(max_scroll);
+        let fscroll = fwd.scroll.clamp(0.0, max_scroll);
+
+        let _ = cr.save();
+        cr.rectangle(strip_x, strip_y, strip_w, strip_h);
+        let _ = cr.clip();
+        if list.is_empty() {
+            font(cr, body(), 13.0, false);
+            set(cr, DIM);
+            cr.move_to(strip_x + 6.0, strip_y + 30.0);
+            let _ = show_m(cr, "No online agents in this space");
+        } else {
+            for (i, t) in list.iter().enumerate() {
+                let cx = strip_x + i as f64 * (card_w + GUT) - fscroll;
+                if cx + card_w < strip_x || cx > strip_x + strip_w {
+                    continue;
+                }
+                let color = if self.offline(t) { IDLE_C } else { TARGET_COLORS[i % TARGET_COLORS.len()] };
+                rounded(cr, cx, strip_y, card_w, strip_h - 6.0, 10.0);
+                set(cr, color);
+                let _ = cr.fill();
+                let hx = cx.max(strip_x);
+                let hr = (cx + card_w).min(strip_x + strip_w);
+                if hr > hx {
+                    self.hit(hx, strip_y, hr - hx, strip_h - 6.0, Hit::ForwardTo(t.clone()));
+                }
+                let (l1, l2) = if t == EVERYONE {
+                    ("EVERYONE".to_string(), "ALL INBOXES".to_string())
+                } else if is_panel(t) {
+                    (t.trim_start_matches("panel.").to_uppercase(), "PANEL".to_string())
+                } else {
+                    let parts: Vec<&str> = t.split('.').collect();
+                    (parts.get(3..).map(|r| r.join(".")).unwrap_or_default().to_uppercase(), format!("{} · {}", parts.get(1).unwrap_or(&""), parts.get(2).unwrap_or(&"")).to_uppercase())
+                };
+                set(cr, BLACK);
+                font(cr, face, 16.0, false);
+                let l1 = ellipsize(cr, &l1, card_w - 16.0);
+                cr.move_to(cx + 8.0, strip_y + 20.0);
+                let _ = show_m(cr, &l1);
+                font(cr, face, 11.0, false);
+                let l2 = ellipsize(cr, &l2, card_w - 16.0);
+                cr.move_to(cx + 8.0, strip_y + 36.0);
+                let _ = show_m(cr, &l2);
+            }
+            if max_scroll > 0.0 && strip_w > 24.0 {
+                let thumb_w = (strip_w * (strip_w / total_w)).clamp(24.0, strip_w);
+                let thumb_x = strip_x + (strip_w - thumb_w) * (fscroll / max_scroll);
+                set(cr, AMBER);
+                cr.rectangle(thumb_x, strip_y + strip_h - 3.0, thumb_w, 3.0);
+                let _ = cr.fill();
+            }
+        }
+        let _ = cr.restore();
+        let _ = cr.restore();
     }
 
     fn close_viewer(&mut self) {
@@ -3162,6 +3380,9 @@ impl App {
             let _ = cr.fill();
             self.paint_viewer(cr, vx, vy, vw, vh, 1.0);
         }
+        if self.forward.is_some() {
+            self.paint_forward_bar(cr, 0.0, 0.0, w, h);
+        }
     }
 
     // ---- LCARS ----------------------------------------------------------------------------------------------------
@@ -3354,30 +3575,38 @@ impl App {
             })
             .unwrap_or((11.0, 0.0));
         font(cr, face, size, false);
+        let view_slide_p = self.view_slide.map(|(_, _, _, t0)| (t0.elapsed().as_secs_f64() / TOGGLE_SLIDE_S).min(1.0));
+        let view_sliding = view_slide_p.is_some_and(|p| p < 1.0);
+        // Keep the old button's colour until the sliding double lines arrive at the new button
+        let color_live = if view_sliding { self.view_slide.map(|(_, _, prev, _)| prev).unwrap_or(self.live) } else { self.live };
+        let mut vpos = [(0.0, 0.0); 2];
         for (label, live, color) in &views {
-            // (a tight bar: the shown one is wider by its lines)
-            let bw = text_w(cr, label) + pad + view_pad + if tight && self.live == *live { 20.0 } else { 0.0 };
-            if x + bw + GUT > ax {
+            let bw = text_w(cr, label) + pad + view_pad + if tight { 16.0 } else { 0.0 };
+            if x + bw > ax {
                 break;
             }
-            // the one shown wears its colour (the panel's own inbox the panel's accent, ALL PANELS its green) and a
-            // double black line down each side; the other is gray, as the space not shown is (the user, 2026-12-07)
-            let c = if self.live != *live { IDLE_C } else if *live { *color } else { chrome };
+            vpos[*live as usize] = (x, bw);
+            let c = if color_live != *live { IDLE_C } else if *live { *color } else { chrome };
             self.segment(cr, x, 0.0, bw, nh, c, "", size, Hit::View(*live));
             font(cr, LCARS_FONT, size, false);
             set(cr, BLACK);
-            // (the shown one's label keeps its distance from the lines drawn inside its edge)
-            let inset = if self.live == *live { 9.5 } else { 0.0 };
+            let inset = if self.live == *live { 8.0 } else { 0.0 };
             cr.move_to(x + bw - inset - LABEL_PAD - text_w(cr, label), nh - LABEL_PAD);
             let _ = show_m(cr, label);
-            if self.live == *live {
-                for off in [2.0, 7.0] {
-                    cr.rectangle(x + off, 0.0, 2.5, nh);
-                    cr.rectangle(x + bw - off - 2.5, 0.0, 2.5, nh);
+            x += bw;
+        }
+        self.view_btn_pos.set(vpos);
+        // Draw the sliding double black lines on top of the view toggle bar
+        let (to_x, to_w) = vpos[self.live as usize];
+        if to_w > 0.0 {
+            let (bx, bw) = match (self.view_slide, view_slide_p) {
+                (Some((fx0, fw0, _, _)), Some(p)) if p < 1.0 => {
+                    let e = ease_out(p);
+                    (fx0 + (to_x - fx0) * e, fw0 + (to_w - fw0) * e)
                 }
-                let _ = cr.fill();
-            }
-            x += bw + GUT;
+                _ => (to_x, to_w),
+            };
+            draw_toggle_bars(cr, bx, 0.0, bw, nh);
         }
         // the run between the views and the actions (a gutter after the views): the active view's colour
         x += GUT;
@@ -3590,34 +3819,51 @@ impl App {
         let mut spx = rail_open + ri + 4.0;
         font(cr, face, 15.0, false);
         let cur_space = current_space();
-        for sp in configured_spaces() {
-            let l = sp.to_uppercase();
-            let unread = *self.hidden_unread.get(&sp).unwrap_or(&0);
-            let shown = cur_space == sp;
-            let label = if !shown && unread > 0 { format!("{l} {unread}") } else { l };
-            let bw = text_w(cr, &label) + 40.0;
-            let color = if shown && sp == "personal" { chrome } else if shown || (unread > 0 && blink) { space_color(&sp) } else { IDLE_C };
+        let space_slide_p = self.space_slide.as_ref().map(|(_, _, _, t0)| (t0.elapsed().as_secs_f64() / TOGGLE_SLIDE_S).min(1.0));
+        let space_sliding = space_slide_p.is_some_and(|p| p < 1.0);
+        // Keep the previous space's button colour until the double lines finish sliding
+        let color_space = if space_sliding {
+            self.space_slide.as_ref().map(|(_, _, prev, _)| prev.as_str()).unwrap_or(cur_space.as_str())
+        } else {
+            cur_space.as_str()
+        };
+        let mut spos = std::collections::HashMap::new();
+        let all_spaces = configured_spaces();
+        if !all_spaces.is_empty() {
             set(cr, BLACK);
             cr.rectangle(spx - GUT, h - sh, GUT, sh);
             let _ = cr.fill();
-            self.segment(cr, spx, h - sh, bw, sh, color, "", 15.0, Hit::Space(sp));
+        }
+        for sp in all_spaces {
+            let l = sp.to_uppercase();
+            let unread = *self.hidden_unread.get(&sp).unwrap_or(&0);
+            let shown = color_space == sp;
+            let label = if cur_space != sp && unread > 0 { format!("{l} {unread}") } else { l };
+            let bw = text_w(cr, &label) + 40.0;
+            let color = if shown && sp == "personal" { chrome } else if shown || (cur_space != sp && unread > 0 && blink) { space_color(&sp) } else { IDLE_C };
+            self.segment(cr, spx, h - sh, bw, sh, color, "", 15.0, Hit::Space(sp.clone()));
             font(cr, face, 15.0, false);
             set(cr, BLACK);
             cr.move_to(spx + (bw - text_w(cr, &label)) / 2.0, h - 10.0);
             let _ = show_m(cr, &label);
-            if shown {
-                for off in [2.0, 7.0] {
-                    cr.rectangle(spx + off, h - sh, 2.5, sh);
-                    cr.rectangle(spx + bw - off - 2.5, h - sh, 2.5, sh);
-                }
-                let _ = cr.fill();
-            }
+            spos.insert(sp, (spx, bw));
             spx += bw;
-            set(cr, BLACK);
-            cr.rectangle(spx, h - sh, GUT, sh);
-            let _ = cr.fill();
-            spx += GUT;
         }
+        set(cr, BLACK);
+        cr.rectangle(spx, h - sh, GUT, sh);
+        let _ = cr.fill();
+        spx += GUT;
+        if let Some(&(to_x, to_w)) = spos.get(&cur_space) {
+            let (bx, bw) = match (self.space_slide.as_ref(), space_slide_p) {
+                (Some((fx0, fw0, _, _)), Some(p)) if p < 1.0 => {
+                    let e = ease_out(p);
+                    (*fx0 + (to_x - *fx0) * e, *fw0 + (to_w - *fw0) * e)
+                }
+                _ => (to_x, to_w),
+            };
+            draw_toggle_bars(cr, bx, h - sh, bw, sh);
+        }
+        *self.space_btn_pos.borrow_mut() = spos;
         font(cr, face, 15.0, false);
         let foot = self.status.to_uppercase();
         let mut nx = s_end;
@@ -4059,6 +4305,9 @@ impl App {
                 self.paint_osk(cr, cx, cy + ch - self.osk_h(), cw);
                 self.paint_trace(cr, cx + cw / 2.0, cy + ch - self.osk_h());
             }
+        }
+        if self.forward.is_some() {
+            self.paint_forward_bar(cr, fx, fy, fw, fh);
         }
         // the content's reveal: dimmed, then a little over-bright, then itself
         if (b - 1.0).abs() > 0.004 {
@@ -5493,6 +5742,9 @@ impl App {
             || self.menu_t.is_some_and(|t| now.duration_since(t) < Duration::from_millis(720))
             || (self.scroll_to.get() - self.scroll_px.get()).abs() > 0.01
             || self.rail_t.get().is_some_and(|t| now.duration_since(t) < Duration::from_millis(420))
+            || self.view_slide.is_some_and(|(_, _, _, t)| now.duration_since(t) < Duration::from_millis(280))
+            || self.space_slide.as_ref().is_some_and(|(_, _, _, t)| now.duration_since(*t) < Duration::from_millis(280))
+            || self.forward.as_ref().is_some_and(|f| now.duration_since(f.opened) < Duration::from_millis(280))
             || (!self.held && self.pressed.is_some_and(|(_, t)| now.duration_since(t) < Duration::from_millis(260)))
             || now.duration_since(self.chrome.2) < Duration::from_millis(520)
             || self.talk.is_some()
@@ -6353,7 +6605,17 @@ impl App {
                     self.light(None);
                 }
                 let d = (pos.1 - last.1) / self.zoom;
-                if !self.menu_open && self.form.is_none() && self.qa.is_none() && self.in_rail(start.0) && self.rail_max.get() > 0.0 {
+                let dx = (pos.0 - last.0) / self.zoom;
+                let on_fwd = self.forward.is_some() && {
+                    let (rx, ry, rw, rh) = self.fwd_rect.get();
+                    let (sx0, sy0) = (self.fill_lx(start.0 / self.zoom), start.1 / self.zoom);
+                    sx0 >= rx && sx0 <= rx + rw && sy0 >= ry && sy0 <= ry + rh
+                };
+                if on_fwd {
+                    if let Some(fwd) = &mut self.forward {
+                        fwd.scroll = (fwd.scroll - dx).clamp(0.0, self.fwd_max.get());
+                    }
+                } else if !self.menu_open && self.form.is_none() && self.qa.is_none() && self.in_rail(start.0) && self.rail_max.get() > 0.0 {
                     self.rail_scroll = (self.rail_scroll - d).clamp(0.0, self.rail_max.get());
                 } else if self.viewer.is_some() {
                     self.view_scroll(-d);
@@ -6522,6 +6784,10 @@ impl App {
                 // Ctrl + wheel scales
                 let z = self.zoom - absolute.signum() * 0.1;
                 self.set_zoom(z);
+            } else if let Some(fwd) = &mut self.forward {
+                let d = if value120 != 0 { value120 as f64 / 120.0 * 80.0 } else { absolute * 2.0 };
+                fwd.scroll = (fwd.scroll + d).clamp(0.0, self.fwd_max.get());
+                self.needs_redraw = true;
             } else if !self.menu_open && self.form.is_none() && self.qa.is_none() && self.in_rail(self.ptr.0) && self.rail_max.get() > 0.0 {
                 let d = if value120 != 0 { value120 as f64 / 120.0 * 60.0 } else { absolute };
                 self.rail_scroll = (self.rail_scroll + d).clamp(0.0, self.rail_max.get());
@@ -7007,6 +7273,13 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
         rail_max: std::cell::Cell::new(0.0),
         rail_hit_w: std::cell::Cell::new(0.0),
         node_filter: None,
+        view_btn_pos: std::cell::Cell::new([(0.0, 0.0); 2]),
+        view_slide: None,
+        space_btn_pos: std::cell::RefCell::new(std::collections::HashMap::new()),
+        space_slide: None,
+        forward: None,
+        fwd_max: std::cell::Cell::new(0.0),
+        fwd_rect: std::cell::Cell::new((0.0, 0.0, 0.0, 0.0)),
         on_handle: false,
         dragging_rail: false,
         msgs: Vec::new(),

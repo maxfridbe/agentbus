@@ -25,6 +25,8 @@ pub struct Style {
 enum Kind {
     Plain,
     Bold,
+    Italic,
+    Strike,
     Code,
     Link,
     Head(u8),
@@ -47,6 +49,8 @@ pub struct Line {
     pub h: f64,
     code: bool,
     quote: bool,
+    /// task-list checkbox drawn in the hanging indent (`Some(true)` checked, `Some(false)` unchecked)
+    check: Option<bool>,
     /// a table row: each cell's left, width, and wrapped lines
     cells: Vec<(f64, f64, Vec<Vec<Span>>)>,
     header: bool,
@@ -56,7 +60,7 @@ pub struct Line {
 
 impl Line {
     fn text(spans: Vec<Span>, x: f64, h: f64) -> Line {
-        Line { spans, x, h, code: false, quote: false, cells: vec![], header: false, table_w: 0.0 }
+        Line { spans, x, h, code: false, quote: false, check: None, cells: vec![], header: false, table_w: 0.0 }
     }
 
     /// Its text as shown (for copying a selection)
@@ -137,15 +141,16 @@ fn layout_table(cr: &Cr, rows: &[Vec<String>], width: f64, st: &Style) -> Vec<Li
             cells.push((x, *w, lines));
             x += w;
         }
-        out.push(Line { spans: vec![], x: 0.0, h: most as f64 * lh + 8.0, code: false, quote: false, cells, header: ri == 0, table_w });
+        out.push(Line { spans: vec![], x: 0.0, h: most as f64 * lh + 8.0, code: false, quote: false, check: None, cells, header: ri == 0, table_w });
     }
     out
 }
 
 fn set_font(cr: &Cr, st: &Style, kind: Kind) -> f64 {
     let (face, slant, weight, size) = match kind {
-        Kind::Plain | Kind::Link => (st.body, FontSlant::Normal, FontWeight::Normal, st.size),
+        Kind::Plain | Kind::Link | Kind::Strike => (st.body, FontSlant::Normal, FontWeight::Normal, st.size),
         Kind::Bold => (st.body, FontSlant::Normal, FontWeight::Bold, st.size),
+        Kind::Italic => (st.body, FontSlant::Italic, FontWeight::Normal, st.size),
         Kind::Code => (st.mono, FontSlant::Normal, FontWeight::Normal, st.size * 0.92),
         Kind::Quote => (st.body, FontSlant::Italic, FontWeight::Normal, st.size),
         Kind::Head(n) => {
@@ -302,6 +307,40 @@ fn inline(text: &str, base: Kind) -> Vec<Span> {
                 continue;
             }
         }
+        if rest.starts_with("~~") {
+            if let Some(end) = rest[2..].find("~~") {
+                flush(&mut cur, &mut out);
+                out.push(Span { text: rest[2..2 + end].to_string(), kind: Kind::Strike });
+                i += rest[..end + 4].chars().count();
+                continue;
+            }
+        }
+        if chars[i] == '*' && !rest.starts_with("**") && !rest[1..].starts_with(' ') {
+            // Find matching single '*' (skipping '**' pairs inside)
+            let bytes = rest.as_bytes();
+            let mut j = 1;
+            let mut found = None;
+            while j < bytes.len() {
+                if bytes[j] == b'*' {
+                    if j + 1 < bytes.len() && bytes[j + 1] == b'*' {
+                        j += 2;
+                        continue;
+                    }
+                    if j > 1 && bytes[j - 1] != b' ' {
+                        found = Some(j);
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if let Some(end) = found {
+                flush(&mut cur, &mut out);
+                let inner_base = if matches!(base, Kind::Head(_)) { base } else { Kind::Italic };
+                out.extend(inline(&rest[1..end], inner_base));
+                i += rest[..end + 1].chars().count();
+                continue;
+            }
+        }
         if chars[i] == '[' {
             if let Some(close) = rest.find("](") {
                 if let Some(end) = rest[close..].find(')') {
@@ -427,23 +466,30 @@ pub fn layout(cr: &Cr, src: &str, width: f64, st: &Style) -> Vec<Line> {
             }
             continue;
         }
-        // a list item: its marker hangs, its text indented
+        // a list item: task-list checkbox (- [x] / - [ ]), bullet, or numbered
         let num = s.chars().take_while(|c| c.is_ascii_digit()).count();
-        let (marker, body) = if s.starts_with("- ") || s.starts_with("* ") || s.starts_with("+ ") {
-            (Some("•".to_string()), &s[2..])
+        let (check, marker, body) = if let Some(b) = s.strip_prefix("- [x] ").or_else(|| s.strip_prefix("- [X] ")).or_else(|| s.strip_prefix("* [x] ")).or_else(|| s.strip_prefix("* [X] ")) {
+            (Some(true), None, b)
+        } else if let Some(b) = s.strip_prefix("- [ ] ").or_else(|| s.strip_prefix("* [ ] ")) {
+            (Some(false), None, b)
+        } else if s.starts_with("- ") || s.starts_with("* ") || s.starts_with("+ ") {
+            (None, Some("•".to_string()), &s[2..])
         } else if num > 0 && s[num..].starts_with(". ") {
-            (Some(s[..num + 1].to_string()), &s[num + 2..])
+            (None, Some(s[..num + 1].to_string()), &s[num + 2..])
         } else {
-            (None, s)
+            (None, None, s)
         };
-        if let Some(m) = marker {
-            let indent = 8.0 + (lead / 2.0).floor() * 16.0 + 18.0;
+        if check.is_some() || marker.is_some() {
+            let indent = 8.0 + (lead / 2.0).floor() * 16.0 + 20.0;
             let lines = wrap_spans(cr, st, inline(body, Kind::Plain), width - indent);
             for (k, mut l) in lines.into_iter().enumerate() {
                 if k == 0 {
-                    // the marker sits in the hanging indent: drawn as its own span before the text
-                    l.insert(0, Span { text: format!("{m}\u{2009}"), kind: Kind::Plain });
-                    out.push(Line::text(l, indent - 16.0, lh));
+                    if let Some(done) = check {
+                        out.push(Line { check: Some(done), ..Line::text(l, indent, lh) });
+                    } else if let Some(ref m) = marker {
+                        l.insert(0, Span { text: format!("{m}\u{2009}"), kind: Kind::Plain });
+                        out.push(Line::text(l, indent - 16.0, lh));
+                    }
                 } else {
                     out.push(Line::text(l, indent, lh));
                 }
@@ -556,6 +602,26 @@ pub fn draw_line(cr: &Cr, l: &Line, x: f64, y: f64, width: f64, st: &Style) {
         cr.rectangle(x + 2.0, y + 2.0, 3.0, l.h - 4.0);
         let _ = cr.fill();
     }
+    if let Some(done) = l.check {
+        let bs = (st.size * 0.85).clamp(10.0, 16.0);
+        let bx = x + l.x - bs - 6.0;
+        let by = y + (l.h - bs) * 0.52;
+        cr.rectangle(bx, by, bs, bs);
+        if done {
+            cr.set_source_rgb(0.47, 0.77, 0.60);
+            let _ = cr.fill();
+            cr.set_source_rgb(0.05, 0.06, 0.08);
+            cr.set_line_width(2.0);
+            cr.move_to(bx + bs * 0.22, by + bs * 0.52);
+            cr.line_to(bx + bs * 0.44, by + bs * 0.74);
+            cr.line_to(bx + bs * 0.80, by + bs * 0.26);
+            let _ = cr.stroke();
+        } else {
+            cr.set_source_rgb(st.dim.0, st.dim.1, st.dim.2);
+            cr.set_line_width(1.5);
+            let _ = cr.stroke();
+        }
+    }
     let mut cx = x + l.x;
     let base = y + l.h * 0.72;
     for s in &l.spans {
@@ -563,13 +629,21 @@ pub fn draw_line(cr: &Cr, l: &Line, x: f64, y: f64, width: f64, st: &Style) {
         let c = match s.kind {
             Kind::Head(_) => st.accent,
             Kind::Link => st.link,
-            Kind::Quote => st.dim,
+            Kind::Quote | Kind::Strike => st.dim,
             _ => st.text,
         };
         cr.set_source_rgb(c.0, c.1, c.2);
         cr.move_to(cx, base);
         show_fb(cr, &s.text);
-        cx += width_fb(cr, &s.text);
+        let w = width_fb(cr, &s.text);
+        if s.kind == Kind::Strike {
+            let sy = base - st.size * 0.30;
+            cr.set_line_width(1.2);
+            cr.move_to(cx, sy);
+            cr.line_to(cx + w, sy);
+            let _ = cr.stroke();
+        }
+        cx += w;
     }
 }
 
