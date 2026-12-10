@@ -582,8 +582,8 @@ enum Hit {
     Target(usize),
     /// the space buttons (PERSONAL, WORK, BOB, ...): the space shown
     Space(String),
-    /// a message: opened in the viewer (its text, its file, optional index in cards)
-    OpenCard(String, String, Option<PathBuf>, Option<usize>),
+    /// a message: opened in the viewer (its text, its file, optional index in cards, optional card rect)
+    OpenCard(String, String, Option<PathBuf>, Option<usize>, Option<(f64, f64, f64, f64)>),
     /// viewer: step to previous (-1) or next (+1) message
     ViewNav(i32),
     /// forward/share drawer: send directly to this target, or close drawer
@@ -1617,6 +1617,22 @@ struct Qa {
     marking: Option<(usize, Vec<[f64; 4]>, Option<[f64; 4]>)>,
 }
 
+fn copy_text(text: &str) {
+    #[cfg(api_bus)]
+    {
+        let _ = sys::copy_text(text);
+    }
+    #[cfg(linux_desk)]
+    {
+        use std::io::Write;
+        if let Ok(mut c) = Command::new("wl-copy").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+            if let Some(mut stdin) = c.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+        }
+    }
+}
+
 /// Duration (seconds) of the sliding double-line toggle indicator on north/south bars.
 const TOGGLE_SLIDE_S: f64 = 0.24;
 
@@ -1656,6 +1672,9 @@ struct Viewer {
     dragging: bool,
     /// index in `self.cards()` when opened from the message list (for PREV / NEXT)
     msg_idx: Option<usize>,
+    /// card rect in Fill coordinates that the viewer expands out of, and when it opened
+    origin: Option<(f64, f64, f64, f64)>,
+    opened: std::time::Instant,
 }
 
 /// The live tap's reader: amqp_consume.py (Linux); a poller of the management API (Windows)
@@ -1768,6 +1787,8 @@ struct App {
     mark_xf: std::cell::Cell<(f64, f64, f64, f64, f64)>,
     /// the caret in what is typed (a byte offset, on a character boundary)
     caret: usize,
+    /// selection anchor byte offset in `input` (`Some(a)` when selecting a range `min(a, caret)..max(a, caret)`)
+    input_sel: Option<usize>,
     /// the typed rows as last drawn: top, bottom, and each character boundary's offset and x (for clicks, Up/Down)
     input_rows: std::cell::RefCell<Vec<(f64, f64, Vec<(usize, f64)>)>>,
     /// the same for the QA report's text
@@ -1862,7 +1883,47 @@ impl App {
 
     /// Delete the character before the caret (Backspace, the on-screen keyboard's BKSP); with nothing typed, drop what
     /// is attached
+    fn input_selection(&self) -> Option<(usize, usize)> {
+        let a = self.input_sel?.min(self.input.len());
+        let c = self.caret.min(self.input.len());
+        if a == c {
+            return None;
+        }
+        let (lo, hi) = if a < c { (a, c) } else { (c, a) };
+        if self.input.is_char_boundary(lo) && self.input.is_char_boundary(hi) {
+            Some((lo, hi))
+        } else {
+            None
+        }
+    }
+
+    fn delete_input_selection(&mut self) -> bool {
+        let Some((lo, hi)) = self.input_selection() else {
+            self.input_sel = None;
+            return false;
+        };
+        self.input.replace_range(lo..hi, "");
+        self.caret = lo;
+        self.input_sel = None;
+        true
+    }
+
+    fn move_caret(&mut self, next: usize) {
+        let next = next.min(self.input.len());
+        if self.shift {
+            if self.input_sel.is_none() {
+                self.input_sel = Some(self.caret.min(self.input.len()));
+            }
+        } else {
+            self.input_sel = None;
+        }
+        self.caret = next;
+    }
+
     fn backspace(&mut self) {
+        if self.delete_input_selection() {
+            return;
+        }
         if self.input.is_empty() && self.attach.is_some() {
             self.attach = None;
             return;
@@ -2395,7 +2456,7 @@ impl App {
             }
             Some(Hit::PasteLine) => self.osk_edit(|app| app.paste()),
             Some(Hit::Target(i)) => self.select(i),
-            Some(Hit::OpenCard(title, body, file, idx)) => self.open_viewer_at(title, body, file, idx),
+            Some(Hit::OpenCard(title, body, file, idx, origin)) => self.open_viewer_at(title, body, file, idx, origin),
             Some(Hit::ViewNav(delta)) => self.view_nav(delta),
             Some(Hit::NodeFilter(node)) => {
                 let node_lc = node.to_lowercase();
@@ -2859,6 +2920,7 @@ impl App {
 
     /// Type at the caret.
     fn insert(&mut self, t: &str) {
+        self.delete_input_selection();
         let c = self.caret.min(self.input.len());
         let c = if self.input.is_char_boundary(c) { c } else { self.input.len() };
         self.input.insert_str(c, t);
@@ -2926,6 +2988,7 @@ impl App {
         let c = nearest_caret(&self.input_rows.borrow(), dx, dy);
         if let Some(c) = c {
             self.caret = c;
+            self.input_sel = None;
         }
     }
 
@@ -2958,19 +3021,18 @@ impl App {
 
     /// Open a message (or its file) in the viewer.
     fn open_viewer(&mut self, title: String, body: String, file: Option<PathBuf>) {
-        self.open_viewer_at(title, body, file, None);
+        self.open_viewer_at(title, body, file, None, None);
     }
 
-    fn open_viewer_at(&mut self, title: String, body: String, file: Option<PathBuf>, msg_idx: Option<usize>) {
+    fn open_viewer_at(&mut self, title: String, body: String, file: Option<PathBuf>, msg_idx: Option<usize>, origin: Option<(f64, f64, f64, f64)>) {
         let prev_size = self.viewer.as_ref().map(|v| v.size).unwrap_or(15.0);
+        let is_nav = self.viewer.is_some();
         let image = file.clone().filter(|f| is_image(f));
         let text = if image.is_some() {
             None
         } else if let Some(f) = &file {
-            // a text file (markdown, code, a log): shown as markdown; up to 2 MB
             match fs::metadata(f).ok().filter(|m| m.len() < 2_000_000).and_then(|_| fs::read(f).ok()).and_then(|b| String::from_utf8(b).ok()) {
                 Some(t) => Some(t),
-                // anything the panel cannot show (a sound, a PDF, an archive): its default application opens it
                 None if f.is_file() => {
                     open_external(f);
                     let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -2989,7 +3051,12 @@ impl App {
             None => title,
         };
         self.menu_open = false;
-        self.viewer = Some(Viewer { title, text, image, path: file, size: prev_size, scroll: 0.0, sel: None, dragging: false, msg_idx });
+        let opened = if is_nav {
+            std::time::Instant::now() - Duration::from_secs(2)
+        } else {
+            std::time::Instant::now()
+        };
+        self.viewer = Some(Viewer { title, text, image, path: file, size: prev_size, scroll: 0.0, sel: None, dragging: false, msg_idx, origin: if is_nav { None } else { origin }, opened });
         self.needs_redraw = true;
     }
 
@@ -3003,7 +3070,7 @@ impl App {
         }
         let n = next as usize;
         let c = &cards[n];
-        self.open_viewer_at(c.title.clone(), c.body.clone(), c.file.clone(), Some(n));
+        self.open_viewer_at(c.title.clone(), c.body.clone(), c.file.clone(), Some(n), None);
     }
 
     /// FORWARD: the open message into the line to type in, as a forward (its file attached), and the viewer closed -
@@ -3013,6 +3080,13 @@ impl App {
         self.menu_open = false;
         self.qa = None;
         self.form = None;
+        if online_only {
+            self.viewer = None;
+            self.input = text.clone();
+            self.caret = self.input.len();
+            self.input_sel = None;
+            self.kb_focus = true;
+        }
         self.forward = Some(ForwardBar { label, text, file, online_only, opened: std::time::Instant::now(), scroll: 0.0 });
         self.needs_redraw = true;
     }
@@ -3034,7 +3108,15 @@ impl App {
         let space = current_space();
         let from = if self.me.is_empty() { format!("user.{}", host_label()) } else { self.me.clone() };
         let tx = self.tx.clone();
-        let (text, attach) = (fwd.text, fwd.file);
+        let text = if fwd.online_only {
+            let typed = std::mem::take(&mut self.input);
+            self.caret = 0;
+            self.input_sel = None;
+            typed.trim().to_string()
+        } else {
+            fwd.text
+        };
+        let attach = fwd.file;
         self.status = format!("sending to {}…", short_name(&target));
         play(Snd::Button);
         std::thread::spawn(move || {
@@ -3074,12 +3156,175 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// Paint the sliding-in-from-right horizontal scrollable agent picker.
+    /// Paint the sliding-in-from-right horizontal scrollable agent picker (or full LCARS Share Pane with photo preview + caption input for Android ACTION_SEND).
     fn paint_forward_bar(&self, cr: &Cr, fx: f64, fy: f64, fw: f64, fh: f64) {
         let Some(fwd) = &self.forward else { return };
         let face = LCARS_FONT;
         let p = (fwd.opened.elapsed().as_secs_f64() / 0.24).min(1.0);
         let e = ease_out(p);
+
+        if fwd.online_only {
+            // Full LCARS Share Pane (photo/file preview + optional caption textbox + horizontal online-agent strip)
+            let osk_h = self.osk_h();
+            let (cx, cy, cw, ch) = self.paint_section_north(
+                cr,
+                (fx, fy, fw, fh - osk_h),
+                AMBER,
+                &fwd.label.to_uppercase(),
+                &[
+                    ("KEYS".to_string(), Hit::Keys, if self.osk { AMBER } else { LILAC }),
+                    ("CANCEL".to_string(), Hit::ForwardClose, RED),
+                ],
+                "ADD A MESSAGE (OPTIONAL), THEN TAP AN ONLINE AGENT TO SEND",
+            );
+            let mut y = cy + 6.0;
+            if let Some(ref fpath) = fwd.file {
+                if is_image(fpath) {
+                    if let Some(img) = self.image(fpath) {
+                        let max_h = (ch * 0.34).clamp(64.0, 180.0);
+                        let (iw, ih) = (img.width() as f64, img.height() as f64);
+                        let k = ((cw - 16.0) / iw).min(max_h / ih).min(1.0);
+                        let (dw, dh) = (iw * k, ih * k);
+                        let _ = cr.save();
+                        cr.translate(cx + (cw - dw) / 2.0, y);
+                        cr.scale(k, k);
+                        let _ = cr.set_source_surface(&img, 0.0, 0.0);
+                        let _ = cr.paint();
+                        let _ = cr.restore();
+                        y += dh + 10.0;
+                    }
+                } else {
+                    font(cr, body(), 14.0, false);
+                    set(cr, LILAC);
+                    let fname = fpath.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    cr.move_to(cx + 4.0, y + 18.0);
+                    let _ = show_m(cr, &ellipsize(cr, &format!("Attached: {fname}"), cw - 8.0));
+                    y += 28.0;
+                }
+            }
+            let box_h = 68.0;
+            rounded_corners(cr, cx, y, cw, box_h, [14.0, 0.0, 0.0, 14.0]);
+            set(cr, SURFACE2);
+            let _ = cr.fill_preserve();
+            set(cr, AMBER);
+            cr.set_line_width(2.0);
+            let _ = cr.stroke();
+            self.hit(cx, y, cw, box_h, Hit::Input);
+            let ipad = 12.0;
+            if self.input.is_empty() {
+                font(cr, face, 15.0, false);
+                set(cr, DIM);
+                cr.move_to(cx + ipad, y + 26.0);
+                let _ = show_m(cr, "MESSAGE WITH PHOTO (OPTIONAL)");
+                *self.input_rows.borrow_mut() = vec![(y, y + box_h, vec![(0, cx + ipad)])];
+            } else {
+                font(cr, body(), 15.0, false);
+                let rows = edit_rows(cr, &self.input, cw - 2.0 * ipad);
+                let c = self.caret.min(self.input.len());
+                let sel = self.input_selection();
+                let mut ly = y + 24.0;
+                let mut geo = Vec::new();
+                for (a, b) in rows.iter().take(3) {
+                    let row = &self.input[*a..*b];
+                    if let Some((slo, shi)) = sel {
+                        let rlo = slo.max(*a);
+                        let rhi = shi.min(*b);
+                        if rhi > rlo {
+                            let sx0 = cx + ipad + text_w(cr, &row[..rlo - a]);
+                            let sx1 = cx + ipad + text_w(cr, &row[..rhi - a]);
+                            cr.set_source_rgba(AMBER.0, AMBER.1, AMBER.2, 0.34);
+                            cr.rectangle(sx0, ly - 15.0, (sx1 - sx0).max(4.0), 19.0);
+                            let _ = cr.fill();
+                        }
+                    }
+                    set(cr, TEXT);
+                    cr.move_to(cx + ipad, ly);
+                    let _ = show_m(cr, row);
+                    let mut bounds = vec![(*a, cx + ipad)];
+                    for (k, ch) in row.char_indices() {
+                        let end = k + ch.len_utf8();
+                        bounds.push((a + end, cx + ipad + text_w(cr, &row[..end])));
+                    }
+                    if *a <= c && c <= *b {
+                        let cxp = cx + ipad + text_w(cr, &row[..c - a]);
+                        set(cr, AMBER);
+                        cr.rectangle(cxp, ly - 15.0, 2.0, 19.0);
+                        let _ = cr.fill();
+                    }
+                    geo.push((ly - 17.0, ly + 4.0, bounds));
+                    ly += 20.0;
+                }
+                *self.input_rows.borrow_mut() = geo;
+            }
+            y += box_h + 12.0;
+
+            font(cr, face, 14.0, false);
+            set(cr, AMBER);
+            cr.move_to(cx + 4.0, y + 14.0);
+            let _ = show_m(cr, "SEND TO ONLINE AGENT:");
+            let strip_y = y + 22.0;
+            let strip_h = 56.0;
+            self.fwd_rect.set((cx, strip_y, cw, strip_h));
+            let list: Vec<String> = self.snap.agents.iter().map(|a| a.name.clone()).filter(|n| n != &self.me && (n.starts_with("agent.") || is_panel(n))).collect();
+            let card_w = 148.0;
+            let total_w = if list.is_empty() { 0.0 } else { list.len() as f64 * (card_w + GUT) - GUT };
+            let max_scroll = (total_w - cw).max(0.0);
+            self.fwd_max.set(max_scroll);
+            let fscroll = fwd.scroll.clamp(0.0, max_scroll);
+            let _ = cr.save();
+            cr.rectangle(cx, strip_y, cw, strip_h);
+            let _ = cr.clip();
+            if list.is_empty() {
+                font(cr, body(), 13.0, false);
+                set(cr, DIM);
+                cr.move_to(cx + 6.0, strip_y + 30.0);
+                let _ = show_m(cr, "No online agents in this space");
+            } else {
+                for (i, t) in list.iter().enumerate() {
+                    let card_x = cx + i as f64 * (card_w + GUT) - fscroll;
+                    if card_x + card_w < cx || card_x > cx + cw {
+                        continue;
+                    }
+                    let color = TARGET_COLORS[i % TARGET_COLORS.len()];
+                    rounded(cr, card_x, strip_y, card_w, strip_h - 6.0, 10.0);
+                    set(cr, color);
+                    let _ = cr.fill();
+                    let hx = card_x.max(cx);
+                    let hr = (card_x + card_w).min(cx + cw);
+                    if hr > hx {
+                        self.hit(hx, strip_y, hr - hx, strip_h - 6.0, Hit::ForwardTo(t.clone()));
+                    }
+                    let (l1, l2) = if is_panel(t) {
+                        (t.trim_start_matches("panel.").to_uppercase(), "PANEL".to_string())
+                    } else {
+                        let parts: Vec<&str> = t.split('.').collect();
+                        (parts.get(3..).map(|r| r.join(".")).unwrap_or_default().to_uppercase(), format!("{} · {}", parts.get(1).unwrap_or(&""), parts.get(2).unwrap_or(&"")).to_uppercase())
+                    };
+                    set(cr, BLACK);
+                    font(cr, face, 16.0, false);
+                    let l1 = ellipsize(cr, &l1, card_w - 16.0);
+                    cr.move_to(card_x + 8.0, strip_y + 20.0);
+                    let _ = show_m(cr, &l1);
+                    font(cr, face, 11.0, false);
+                    let l2 = ellipsize(cr, &l2, card_w - 16.0);
+                    cr.move_to(card_x + 8.0, strip_y + 36.0);
+                    let _ = show_m(cr, &l2);
+                }
+                if max_scroll > 0.0 && cw > 24.0 {
+                    let thumb_w = (cw * (cw / total_w)).clamp(24.0, cw);
+                    let thumb_x = cx + (cw - thumb_w) * (fscroll / max_scroll);
+                    set(cr, AMBER);
+                    cr.rectangle(thumb_x, strip_y + strip_h - 3.0, thumb_w, 3.0);
+                    let _ = cr.fill();
+                }
+            }
+            let _ = cr.restore();
+            if self.osk {
+                self.paint_osk(cr, cx, fy + fh - osk_h, cw);
+            }
+            return;
+        }
+
         let bar_h = 92.0;
         let pad = 12.0;
         let bw_full = (fw - 2.0 * pad).max(160.0);
@@ -4053,7 +4298,7 @@ impl App {
             let y = bottom - card_h;
             let newest = n + 1 == cards.len();
             let (mx, mw) = (cx, cw);
-            self.hit(mx, y, mw, card_h, Hit::OpenCard(title.clone(), body.clone(), file.clone(), Some(n)));
+            self.hit(mx, y, mw, card_h, Hit::OpenCard(title.clone(), body.clone(), file.clone(), Some(n), Some((mx, y, mw, card_h))));
             // the body: its far corners rounded like the Fill's
             rounded_corners(cr, mx + GUT, y + head, mw - GUT, card_h - head, [0.0, 0.0, 10.0, 0.0]);
             set(cr, SURFACE2);
@@ -4180,8 +4425,20 @@ impl App {
             let mut ly = iy + 26.0;
             let mut geo = Vec::new();
             let c = self.caret.min(self.input.len());
+            let sel = self.input_selection();
             for (a, b) in &ilines {
                 let row = &self.input[*a..*b];
+                if let Some((slo, shi)) = sel {
+                    let rlo = slo.max(*a);
+                    let rhi = shi.min(*b);
+                    if rhi > rlo {
+                        let sx0 = mx + ipad + text_w(cr, &row[..rlo - a]);
+                        let sx1 = mx + ipad + text_w(cr, &row[..rhi - a]);
+                        cr.set_source_rgba(chrome.0, chrome.1, chrome.2, 0.34);
+                        cr.rectangle(sx0, ly - 16.0, (sx1 - sx0).max(4.0), 20.0);
+                        let _ = cr.fill();
+                    }
+                }
                 set(cr, TEXT);
                 cr.move_to(mx + ipad, ly);
                 let _ = show_m(cr, row);
@@ -4291,8 +4548,20 @@ impl App {
         } else if self.form.is_some() {
             // (its own hits only: what is under it is covered)
             self.paint_form(cr, fx, fy, fw, fh);
-        } else if self.viewer.is_some() && away >= 0.999 {
-            self.paint_viewer(cr, fx, fy, fw, fh, since - 0.32);
+        } else if self.viewer.is_some() {
+            // Two-phase card-to-C-viewer expansion: other elements fade out while the clicked card expands into the full pane and grows the bottom of the C
+            let vt = self.viewer.as_ref().map(|v| v.opened.elapsed().as_secs_f64()).unwrap_or(1.0);
+            let fade_other = (1.0 - ease_out((vt / 0.14).clamp(0.0, 1.0))).clamp(0.0, 1.0);
+            if fade_other > 0.01 {
+                cr.set_source_rgba(0.0, 0.0, 0.0, 1.0 - fade_other);
+                cr.rectangle(fx, fy, fw, fh);
+                let _ = cr.fill();
+            } else {
+                set(cr, BLACK);
+                cr.rectangle(fx, fy, fw, fh);
+                let _ = cr.fill();
+            }
+            self.paint_viewer(cr, fx, fy, fw, fh, vt);
         } else if self.qa.is_some() && away >= 0.999 {
             // the keyboard under the report when it shows (not while a picture is being marked)
             let kb = self.osk && self.qa.as_ref().is_some_and(|q| q.marking.is_none());
@@ -4625,9 +4894,23 @@ impl App {
             let right_c = mirrored();
             let g = 7.0;
             let (rail, arm, ro, ri, cap) = (44.0, 30.0, 26.0, 14.0, 30.0);
-            let (sx, sy, sww, shh) = (fx + g, fy + g, fw - 2.0 * g, fh - 2.0 * g);
+            // Expand smoothly from the clicked card's rect into the full pane while growing the bottom arm of the C
+            let ep = ease_out(((t - 0.04) / 0.34).clamp(0.0, 1.0));
+            let arm_p = ease_out(((t - 0.12) / 0.30).clamp(0.0, 1.0));
+            let (efx, efy, efw, efh) = match v.origin {
+                Some((ox, oy, ow, oh)) if ep < 1.0 => (
+                    ox + (fx - ox) * ep,
+                    oy + (fy - oy) * ep,
+                    ow + (fw - ow) * ep,
+                    oh + (fh - oh) * ep,
+                ),
+                _ => (fx, fy, fw, fh),
+            };
+            let (sx, sy, sww, shh) = (efx + g, efy + g, (efw - 2.0 * g).max(rail + cap + 20.0), (efh - 2.0 * g).max(2.0 * arm + 24.0));
             let col = self.chrome_now();
             let end = sww - cap - GUT;
+            let south_min = (rail + ri).min(end);
+            let south_end = south_min + (end - south_min) * arm_p;
             let _ = cr.save();
             if right_c {
                 // Backward C (nav on the right): vertical rail on the right, arms opening to the left
@@ -4636,13 +4919,15 @@ impl App {
             } else {
                 cr.translate(sx, sy);
             }
-            hull_c(cr, end, shh, rail, arm, arm, ro, ri, end);
+            hull_c(cr, end, shh, rail, arm, arm, ro, ri, south_end);
             set(cr, col);
             let _ = cr.fill();
             pill_right(cr, sww - cap, 0.0, cap, arm);
             let _ = cr.fill();
-            pill_right(cr, sww - cap, shh - arm, cap, arm);
-            let _ = cr.fill();
+            if arm_p > 0.05 {
+                pill_right(cr, (south_end + GUT).min(sww - cap), shh - arm, cap, arm);
+                let _ = cr.fill();
+            }
             let _ = cr.restore();
 
             font(cr, LCARS_FONT, 16.0, false);
@@ -5745,6 +6030,7 @@ impl App {
             || self.view_slide.is_some_and(|(_, _, _, t)| now.duration_since(t) < Duration::from_millis(280))
             || self.space_slide.as_ref().is_some_and(|(_, _, _, t)| now.duration_since(*t) < Duration::from_millis(280))
             || self.forward.as_ref().is_some_and(|f| now.duration_since(f.opened) < Duration::from_millis(280))
+            || self.viewer.as_ref().is_some_and(|v| now.duration_since(v.opened) < Duration::from_millis(460))
             || (!self.held && self.pressed.is_some_and(|(_, t)| now.duration_since(t) < Duration::from_millis(260)))
             || now.duration_since(self.chrome.2) < Duration::from_millis(520)
             || self.talk.is_some()
@@ -6037,7 +6323,7 @@ impl App {
             }
             shown += 1;
             let newest = n + 1 == msgs.len();
-            self.hit(mx - 6.0, y, mw + 6.0, card_h, Hit::OpenCard(title.clone(), body.clone(), file.clone(), Some(n)));
+            self.hit(mx - 6.0, y, mw + 6.0, card_h, Hit::OpenCard(title.clone(), body.clone(), file.clone(), Some(n), None));
             rounded(cr, mx - 6.0, y, mw + 6.0, card_h, 10.0);
             if newest && fresh {
                 cr.set_source_rgba(0.95, 0.75, 0.25, 0.20);
@@ -6248,20 +6534,40 @@ impl App {
                 }
             }
             Keysym::End if self.input.is_empty() => self.to_newest(),
-            // with something typed, the keys move the caret: by character (Ctrl: word), row ends, the whole text, rows
-            Keysym::Left if !self.input.is_empty() => self.caret = if self.ctrl { self.word_left() } else { self.prev_boundary(self.caret) },
-            Keysym::Right if !self.input.is_empty() => self.caret = if self.ctrl { self.word_right() } else { self.next_boundary(self.caret) },
-            Keysym::Home if self.ctrl => self.caret = 0,
-            Keysym::End if self.ctrl && !self.input.is_empty() => self.caret = self.input.len(),
-            Keysym::Home => self.caret = self.row_edge(false),
-            Keysym::End if !self.input.is_empty() => self.caret = self.row_edge(true),
-            Keysym::Up if !self.input.is_empty() => self.caret = self.row_move(-1),
-            Keysym::Down if !self.input.is_empty() => self.caret = self.row_move(1),
+            // with something typed, the keys move the caret (Shift extends selection; Ctrl jumps by word)
+            Keysym::Left if !self.input.is_empty() => {
+                let next = if self.ctrl { self.word_left() } else { self.prev_boundary(self.caret) };
+                self.move_caret(next);
+            }
+            Keysym::Right if !self.input.is_empty() => {
+                let next = if self.ctrl { self.word_right() } else { self.next_boundary(self.caret) };
+                self.move_caret(next);
+            }
+            Keysym::Home if self.ctrl => self.move_caret(0),
+            Keysym::End if self.ctrl && !self.input.is_empty() => self.move_caret(self.input.len()),
+            Keysym::Home => {
+                let next = self.row_edge(false);
+                self.move_caret(next);
+            }
+            Keysym::End if !self.input.is_empty() => {
+                let next = self.row_edge(true);
+                self.move_caret(next);
+            }
+            Keysym::Up if !self.input.is_empty() => {
+                let next = self.row_move(-1);
+                self.move_caret(next);
+            }
+            Keysym::Down if !self.input.is_empty() => {
+                let next = self.row_move(1);
+                self.move_caret(next);
+            }
             Keysym::Delete => {
-                let c = self.caret.min(self.input.len());
-                if c < self.input.len() {
-                    let next = self.next_boundary(c);
-                    self.input.replace_range(c..next, "");
+                if !self.delete_input_selection() {
+                    let c = self.caret.min(self.input.len());
+                    if c < self.input.len() {
+                        let next = self.next_boundary(c);
+                        self.input.replace_range(c..next, "");
+                    }
                 }
             }
             Keysym::Up => self.select(self.selected.saturating_sub(1)),
@@ -6272,18 +6578,47 @@ impl App {
             _ => {
                 if self.ctrl {
                     match ev.utf8.as_deref() {
+                        Some("a") | Some("A") | Some("\u{1}") => {
+                            if !self.input.is_empty() {
+                                self.input_sel = Some(0);
+                                self.caret = self.input.len();
+                            }
+                        }
+                        Some("c") | Some("C") | Some("\u{3}") => {
+                            if let Some((lo, hi)) = self.input_selection() {
+                                let text = self.input[lo..hi].to_string();
+                                copy_text(&text);
+                                self.status = "copied selection".into();
+                            }
+                        }
+                        Some("x") | Some("X") | Some("\u{18}") => {
+                            if let Some((lo, hi)) = self.input_selection() {
+                                let text = self.input[lo..hi].to_string();
+                                copy_text(&text);
+                                self.delete_input_selection();
+                                self.status = "cut selection".into();
+                            }
+                        }
                         Some("u") | Some("\u{15}") => {
                             self.input.clear();
                             self.caret = 0;
+                            self.input_sel = None;
                         }
-                        Some("v") | Some("\u{16}") => self.paste(),
+                        Some("v") | Some("V") | Some("\u{16}") => self.paste(),
                         Some("w") | Some("\u{17}") => {
-                            let c = self.caret.min(self.input.len());
-                            let start = self.word_left();
-                            self.input.replace_range(start..c, "");
-                            self.caret = start;
+                            if !self.delete_input_selection() {
+                                let c = self.caret.min(self.input.len());
+                                let start = self.word_left();
+                                self.input.replace_range(start..c, "");
+                                self.caret = start;
+                            }
                         }
-                        _ => {}
+                        _ => {
+                            if matches!(ev.keysym, Keysym::a | Keysym::A) && !self.input.is_empty() {
+                                self.input_sel = Some(0);
+                                self.caret = self.input.len();
+                            }
+                        }
                     }
                 } else if let Some(t) = ev.utf8 {
                     if !t.chars().any(|c| c.is_control()) {
@@ -7296,6 +7631,7 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
         last_draw: std::time::Instant::now(),
         frac: 0.0,
         caret: 0,
+        input_sel: None,
         input_rows: std::cell::RefCell::new(Vec::new()),
         qa_rows: Default::default(),
         mark_xf: std::cell::Cell::new((0.0, 0.0, 0.0, 0.0, 0.0)),
