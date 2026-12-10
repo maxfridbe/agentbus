@@ -782,8 +782,98 @@ fn font_groups(fams: &[String]) -> Vec<(String, Vec<(&'static str, String)>)> {
     out
 }
 
-/// The faces the menu offers for reading: the system's families (fontconfig), without the ones for one script, emoji
-/// or symbols; Nerd Fonts first
+/// Extracts the font family name (OpenType `name` table: ID 16 preferred, else ID 1) from a `.ttf`/`.otf`/`.ttc` file.
+fn ttf_family(bytes: &[u8]) -> Option<String> {
+    let u16_be = |o: usize| -> Option<u16> { Some(u16::from_be_bytes(bytes.get(o..o + 2)?.try_into().ok()?)) };
+    let u32_be = |o: usize| -> Option<u32> { Some(u32::from_be_bytes(bytes.get(o..o + 4)?.try_into().ok()?)) };
+    let font_off = if bytes.get(0..4) == Some(b"ttcf") { u32_be(12)? as usize } else { 0 };
+    let num_tables = u16_be(font_off + 4)? as usize;
+    let mut name_off = None;
+    for i in 0..num_tables {
+        let rec = font_off + 12 + i * 16;
+        if bytes.get(rec..rec + 4) == Some(b"name") {
+            name_off = Some(u32_be(rec + 8)? as usize);
+            break;
+        }
+    }
+    let noff = name_off?;
+    let count = u16_be(noff + 2)? as usize;
+    let storage = noff + u16_be(noff + 4)? as usize;
+    let mut fam1 = None;
+    let mut fam16 = None;
+    for i in 0..count {
+        let rec = noff + 6 + i * 12;
+        let plat = u16_be(rec)?;
+        let nid = u16_be(rec + 6)?;
+        if nid != 1 && nid != 16 {
+            continue;
+        }
+        let len = u16_be(rec + 8)? as usize;
+        let off = storage + u16_be(rec + 10)? as usize;
+        let Some(slice) = bytes.get(off..off + len) else { continue };
+        let decoded = if plat == 3 || plat == 0 {
+            if slice.len() % 2 != 0 {
+                continue;
+            }
+            let units: Vec<u16> = slice.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+            String::from_utf16(&units).ok()
+        } else if plat == 1 {
+            Some(slice.iter().map(|&b| b as char).collect())
+        } else {
+            None
+        };
+        if let Some(s) = decoded.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            if nid == 16 && fam16.is_none() {
+                fam16 = Some(s);
+            } else if nid == 1 && fam1.is_none() {
+                fam1 = Some(s);
+            }
+        }
+    }
+    fam16.or(fam1)
+}
+
+/// Scans font directories directly when `fc-list` is unavailable (Android, Windows).
+fn scan_font_dirs() -> Vec<String> {
+    let mut dirs = Vec::new();
+    #[cfg(droid)]
+    {
+        dirs.push(PathBuf::from("/system/fonts"));
+        dirs.push(home().join("fonts"));
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(w) = std::env::var("WINDIR") {
+            dirs.push(PathBuf::from(w).join("Fonts"));
+        }
+        dirs.push(home().join("AppData/Local/Microsoft/Windows/Fonts"));
+    }
+    #[cfg(not(any(droid, windows)))]
+    {
+        dirs.push(PathBuf::from("/usr/share/fonts"));
+        dirs.push(home().join(".local/share/fonts"));
+    }
+    let mut out = Vec::new();
+    for dir in dirs {
+        let Ok(rd) = fs::read_dir(dir) else { continue };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if !matches!(ext.as_str(), "ttf" | "otf" | "ttc") {
+                continue;
+            }
+            if let Ok(bytes) = fs::read(&p) {
+                if let Some(fam) = ttf_family(&bytes) {
+                    out.push(fam);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The faces the menu offers for reading: the system's families (fontconfig, or direct font scan on Android/Windows),
+/// without the ones for one script, emoji or symbols; Nerd Fonts first
 fn reading_fonts() -> Vec<String> {
     let out = Command::new("fc-list").args([":", "family"]).stdin(Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
     let skip = |f: &str| {
@@ -793,7 +883,12 @@ fn reading_fonts() -> Vec<String> {
             || ((l.starts_with("noto sans ") || l.starts_with("noto serif ") || l.starts_with("noto kufi") || l.starts_with("noto naskh") || l.starts_with("noto nastaliq") || l.starts_with("noto rashi") || l.starts_with("noto looped") || l.starts_with("noto traditional"))
                 && !["noto sans mono", "noto sans display", "noto serif display"].iter().any(|k| l.starts_with(k)))
     };
-    let mut fams: Vec<String> = out.lines().filter_map(|l| l.split(',').next()).map(|f| f.trim().to_string()).filter(|f| !f.is_empty() && !skip(f)).collect();
+    let raw: Vec<String> = if !out.trim().is_empty() {
+        out.lines().filter_map(|l| l.split(',').next()).map(|f| f.trim().to_string()).collect()
+    } else {
+        scan_font_dirs()
+    };
+    let mut fams: Vec<String> = raw.into_iter().filter(|f| !f.is_empty() && !skip(f)).collect();
     fams.sort_by_key(|f| (!f.contains("Nerd Font"), f.to_lowercase()));
     fams.dedup();
     fams
