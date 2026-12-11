@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pubsub_pub.sh PATTERN MESSAGE|FILE [--from NAME]
+# pubsub_pub.sh PATTERN MESSAGE|FILE [--from NAME] [--kind KIND]
 #
 # Send a signed message to every registered agent inbox whose name matches PATTERN (AMQP topic words: * is one word,
 # # is any number), e.g.
@@ -9,33 +9,30 @@
 # MESSAGE is the text, or a file to send (its contents; an image or any binary file too - the receiver keeps it
 # under ~/.cache/agent-inbox/files/ and its message names the path). Every message also goes to the replicated history
 # (agents.history). The sender is your own inbox when you have one (register.sh), else your host. Prints who got it.
+# A name no inbox has any more that an agent was renamed from (its inbox's agent-previous) reaches that agent.
 set -euo pipefail
 . "$(dirname "$(readlink -f "$0")")/rmq_lib.sh"
 
 [ $# -ge 2 ] || { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 pattern="$1"; shift
 msg="$1"; shift
-from=""
+from="" kindarg=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --from) from="$2"; shift 2 ;;
+    --kind) kindarg="$2"; shift 2 ;;
     *) echo "pubsub_pub: unknown argument $1" >&2; exit 2 ;;
   esac
 done
-# the sender: --from, else this agent's own inbox (register.sh leaves it by its agent's pid), else the host
+# the sender: --from, else this agent's own inbox (register.sh leaves it by its agent's pid, or its Codex conversation), else the host
 if [ -z "$from" ]; then
-  p=$$
-  while [ "$p" -gt 1 ]; do
-    if [ -f "$RMQ_INBOX_DIR/pid-$p" ]; then from="$(cat "$RMQ_INBOX_DIR/pid-$p")"; break; fi
-    p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')" || break
-    [ -n "$p" ] || break
-  done
+  from="$(rmq_self_inbox)" || true
 fi
 [ -n "$from" ] || from="host.$(rmq_host_label).$(whoami)"
 
 tmp="$(mktemp)"; pl="$(mktemp)"; req="$(mktemp)"; trap 'rm -f "$tmp" "$pl" "$req"' EXIT
 kind="text"
-if [ -f "$msg" ]; then cp "$msg" "$tmp"; kind="file:$(basename "$msg")"; else printf '%s' "$msg" > "$tmp"; fi
+if [ -f "$msg" ]; then cp "$msg" "$tmp"; kind="file:$(basename "$msg")"; else printf '%s' "$msg" > "$tmp"; kind="${kindarg:-text}"; fi
 # text goes as it is; anything else as base64
 # (through files, not arguments: an image is far over the limit of one argument)
 if ! iconv -f utf-8 -t utf-8 "$tmp" >/dev/null 2>&1 || grep -qP '[^\x09\x0A\x0D\x20-\x7E\x80-\xFF]' "$tmp" 2>/dev/null; then
@@ -46,6 +43,12 @@ fi
 
 re="$(rmq_pattern_regex "$pattern")"
 mapfile -t targets < <(rmq_inboxes | grep -E "$re" || true)
+# one name, gone: the agent it was renamed to (its inbox lists the names it had: agent-previous)
+if [ "${#targets[@]}" = 0 ] && [[ "$pattern" != *[*#]* ]]; then
+  mapfile -t targets < <(rmq_api GET "/queues/$RMQ_VHOST?columns=name,arguments" 2>/dev/null |
+    jq -r --arg p "$pattern" '.[] | select((.arguments["agent-previous"] // "") | split(",") | index($p)) | .name' || true)
+  [ "${#targets[@]}" = 0 ] || echo "$pattern was renamed: to ${targets[*]}" >&2
+fi
 ts="$(date +%s)"
 
 publish() { # routing key

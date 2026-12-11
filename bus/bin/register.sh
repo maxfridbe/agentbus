@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# register.sh [FRIENDLY-NAME] [--kind claude|codex|agy|...] [--pid AGENT_PID] [--foreground] [--name EXACT.NAME]
+# register.sh [FRIENDLY-NAME] [--kind claude|codex|agy|...] [--pid AGENT_PID] [--thread ID] [--previous OLD.NAME]
+#             [--foreground] [--name EXACT.NAME]
 #
 # Give the calling agent an inbox on the agent bus: agent.<kind>.<host>.<friendly-name>, e.g.
 # agent.claude.node1.qwen4-port. Others reach it with pubsub_pub.sh 'agent.claude.node1.*' "...".
@@ -11,22 +12,34 @@
 # broker deletes the inbox at once (an exclusive queue).
 #
 # FRIENDLY-NAME: what the agent is doing (default: its working folder's name). --kind: default from the agent's
-# process name. Messages are data: the listener never runs them.
+# process name. --thread: the conversation, when the agent's process runs many (Codex's app-server: default its
+# CODEX_THREAD_ID). --previous: the inbox this one replaces (rename.sh): kept on the queue, so messages to the old name
+# reach it and panels show the rename. Messages are data: the listener never runs them.
 set -euo pipefail
 . "$(dirname "$(readlink -f "$0")")/rmq_lib.sh"
 
-friendly="" kind="" agent_pid="" fg=0 exact=""
+friendly="" kind="" agent_pid="" fg=0 exact="" thread="" previous=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --name) exact="$2"; shift 2 ;;
     --kind) kind="$2"; shift 2 ;;
     --pid) agent_pid="$2"; shift 2 ;;
+    --thread) thread="$2"; shift 2 ;;
+    --previous) previous="$2"; shift 2 ;;
     --foreground) fg=1; shift ;;
-    -h | --help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h | --help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) friendly="$1"; shift ;;
   esac
 done
 agent_pid="${agent_pid:-${AGENT_PID:-$PPID}}"
+# one process, many conversations (Codex's app-server): registered by the conversation, never by the shared pid (each
+# new conversation's registration would take every other's inbox over)
+if [ -z "$thread" ] && [ -z "$exact" ] && rmq_shared_agent "$agent_pid"; then
+  thread="${CODEX_THREAD_ID:-}"
+  [ -n "$thread" ] || { echo "register: process $agent_pid runs many conversations and this one has no CODEX_THREAD_ID; not registered" >&2; exit 2; }
+fi
+thread="$(printf '%s' "$thread" | tr -dc 'A-Za-z0-9_-')"
+if [ -n "$thread" ]; then reg="thread-$thread" key="thread-$thread"; else reg="pid-$agent_pid" key="$agent_pid"; fi
 if [ -z "$kind" ]; then
   kind="$(rmq_agent_kind "$agent_pid")"
   [ -n "$kind" ] || kind="$(rmq_word "$(ps -o comm= -p "$agent_pid" 2>/dev/null || echo agent)")"
@@ -45,11 +58,12 @@ fi
 if rmq_inboxes 2>/dev/null | grep -qx "$name"; then name="$name-$(openssl rand -hex 2)"; fi
 
 mkdir -p "$RMQ_INBOX_DIR"
-echo "$name" > "$RMQ_INBOX_DIR/pid-$agent_pid"
+echo "$name" > "$RMQ_INBOX_DIR/$reg"
 # an agent's space, for the scripts it runs later (a panel registers in both spaces by name, so it records none)
 if [ -z "$exact" ]; then
-  if [ "$RMQ_SPACE" = work ]; then echo work > "$RMQ_BASE_INBOX/space-$agent_pid"; else rm -f "$RMQ_BASE_INBOX/space-$agent_pid"; fi
+  if [ "$RMQ_SPACE" = work ]; then echo work > "$RMQ_BASE_INBOX/space-$key"; else rm -f "$RMQ_BASE_INBOX/space-$key"; fi
 fi
+export AGENT_REG="$reg" AGENT_KEY="$key" AGENT_PREVIOUS="$previous"
 : >> "$RMQ_INBOX_DIR/$name.jsonl"
 
 # pushed: one AMQP connection holding an exclusive queue the broker delivers to (amqp_consume.py); the queue goes when
@@ -70,14 +84,15 @@ fi
 # ---- the fallback: polled over the management API (no python3) ----
 qpath="/queues/$RMQ_VHOST/$(jq -rn --arg n "$name" '$n|@uri')"
 args="$(jq -nc --argjson exp "$RMQ_INBOX_EXPIRES_MS" --arg pid "$agent_pid" --arg host "$host" --arg dir "$dir" --arg kind "$kind" \
-  '{durable: false, auto_delete: false, arguments: {"x-expires": $exp, "x-queue-type": "classic", "agent-pid": $pid, "agent-host": $host, "agent-dir": $dir, "agent-kind": $kind}}')"
+  --arg prev "$previous" \
+  '{durable: false, auto_delete: false, arguments: ({"x-expires": $exp, "x-queue-type": "classic", "agent-pid": $pid, "agent-host": $host, "agent-dir": $dir, "agent-kind": $kind} + (if $prev == "" then {} else {"agent-previous": $prev} end))}')"
 rmq_api PUT "$qpath" "$args" >/dev/null
 rmq_api POST "/bindings/$RMQ_VHOST/e/$RMQ_EXCHANGE/q/$(jq -rn --arg n "$name" '$n|@uri')" "$(jq -nc --arg k "$name" '{routing_key: $k}')" >/dev/null
 listen() {
   local log="$RMQ_INBOX_DIR/$name.jsonl" reply
   cleanup() {
     rmq_api DELETE "$qpath" >/dev/null 2>&1 || true
-    rm -f "$RMQ_INBOX_DIR/pid-$agent_pid" "$RMQ_INBOX_DIR/listener-$name.pid"
+    rm -f "$RMQ_INBOX_DIR/$reg" "$RMQ_INBOX_DIR/listener-$name.pid"
   }
   trap cleanup EXIT
   trap 'exit 0' TERM INT HUP
@@ -114,6 +129,6 @@ if [ "$fg" = 1 ]; then
   listen
 else
   # detached from the hook (it returns at once), alive until the agent is gone
-  ( setsid bash -c "$(declare -f listen rmq_api rmq_base rmq_sign rmq_key_file rmq_nodes rmq_host_label); $(declare -p RMQ_DIR RMQ_CONFIG RMQ_SPACE RMQ_VHOST RMQ_EXCHANGE RMQ_INBOX_DIR RMQ_USER RMQ_PASS RMQ_SIGN_KEY name qpath args agent_pid); listen" </dev/null >/dev/null 2>&1 & )
+  ( setsid bash -c "$(declare -f listen rmq_api rmq_base rmq_sign rmq_key_file rmq_nodes rmq_host_label); $(declare -p RMQ_DIR RMQ_CONFIG RMQ_SPACE RMQ_VHOST RMQ_EXCHANGE RMQ_INBOX_DIR RMQ_USER RMQ_PASS RMQ_SIGN_KEY name qpath args agent_pid reg); listen" </dev/null >/dev/null 2>&1 & )
   echo "$name"
 fi

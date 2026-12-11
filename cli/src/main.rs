@@ -518,9 +518,27 @@ impl BusConfig {
         #[cfg(unix)]
         {
             let idir = self.inbox_dir();
+            // a Codex conversation: by its thread (its app-server's pid is shared by every conversation it runs)
+            let thread: String = env::var("CODEX_THREAD_ID")
+                .unwrap_or_default()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            if !thread.is_empty() {
+                if let Ok(s) = fs::read_to_string(idir.join(format!("thread-{thread}"))) {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        return Some(t.to_string());
+                    }
+                }
+            }
             if let Some(mut pid) = parent_pid(process::id()) {
                 while pid > 1 {
                     let pf = idir.join(format!("pid-{pid}"));
+                    // not past a Codex app-server: its pid is shared by every conversation it runs
+                    if shared_agent(pid) {
+                        break;
+                    }
                     if let Ok(s) = fs::read_to_string(&pf) {
                         let t = s.trim();
                         if !t.is_empty() {
@@ -545,6 +563,13 @@ impl BusConfig {
 }
 
 #[cfg(unix)]
+/// A process that runs many agent conversations at once (Codex's app-server): its pid names none of them.
+fn shared_agent(pid: u32) -> bool {
+    fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|c| c.split(|b| *b == 0).any(|a| a == b"app-server"))
+        .unwrap_or(false)
+}
+
 fn parent_pid(pid: u32) -> Option<u32> {
     // Fast /proc/<pid>/stat read on Linux, falling back to `ps` on other Unixes.
     if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {

@@ -384,6 +384,9 @@ def consume(name, pid, key, log, ready, bind=None):
         raise IOError(f"no node answers: {last}")
     cwd = os.environ.get("AGENT_DIR", os.getcwd())
     args = {"agent-pid": str(pid), "agent-host": host_label(), "agent-dir": cwd, "agent-kind": os.environ.get("AGENT_KIND", "")}
+    # the inbox this one replaces (a rename): senders to the old name are redirected here, panels show it
+    if os.environ.get("AGENT_PREVIOUS"):
+        args["agent-previous"] = os.environ["AGENT_PREVIOUS"]
     # queue.declare: not passive, not durable, exclusive, auto-delete; then bind it by its own name, then consume
     c.method(1, 50, 10, struct.pack(">H", 0) + shortstr(name) + bytes([0b00001100]) + table(args))
     c.expect(50, 11)
@@ -505,7 +508,17 @@ def main():
                 time.sleep(3)
     finally:
         base = os.environ.get("RMQ_BASE_INBOX", os.path.expanduser("~/.cache/agent-inbox"))
-        for p in (pidfile, ready) + (() if tap else (os.path.join(INBOX, f"pid-{pid}"), os.path.join(INBOX, f"title-{pid}"), os.path.join(base, f"space-{pid}"))):
+        # the registration register.sh wrote: pid-<pid>, or thread-<id> for a conversation in a shared process
+        reg = os.environ.get("AGENT_REG") or f"pid-{pid}"
+        key = os.environ.get("AGENT_KEY") or str(pid)
+        own = []
+        if not tap:
+            try:  # only while it still names this inbox (a rename has written the new name there)
+                if open(os.path.join(INBOX, reg)).read().strip() == name:
+                    own = [os.path.join(INBOX, reg), os.path.join(INBOX, f"title-{key}"), os.path.join(base, f"space-{key}")]
+            except OSError:
+                pass
+        for p in [pidfile, ready] + own:
             try:
                 os.remove(p)
             except FileNotFoundError:

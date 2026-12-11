@@ -236,13 +236,27 @@ def rmq_api(method, path, body=None, timeout=15, space=None):
     raise RuntimeError(f"no RabbitMQ node answered: {last_err}")
 
 
+def shared_agent(pid):
+    # a process that runs many conversations (Codex's app-server): its pid names none of them
+    try:
+        return b"app-server" in open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+    except OSError:
+        return False
+
+
 def find_inbox(space):
     idir = inbox_dir_for(space)
+    # A Codex conversation: by its thread (its app-server's pid is shared by every conversation it runs)
+    t = "".join(c for c in os.environ.get("CODEX_THREAD_ID", "") if c.isalnum() or c in "-_")
+    if t and os.path.isfile(os.path.join(idir, f"thread-{t}")):
+        return open(os.path.join(idir, f"thread-{t}")).read().strip()
     # Walk ancestor PIDs first (rename.sh updates pid-<pid> live; AGENT_INBOX may hold the pre-rename name)
     if os.name == "posix":
         p = os.getppid()
         while p and p > 1:
             pf = os.path.join(idir, f"pid-{p}")
+            if shared_agent(p):  # not past it: its pid is shared by every conversation it runs
+                break
             if os.path.isfile(pf):
                 return open(pf).read().strip()
             try:

@@ -101,6 +101,8 @@ fn clock(ts: i64) -> String {
 #[derive(Clone, Default, Debug, PartialEq)]
 struct Agent {
     name: String,
+    /// the names it had before (renames, newest first: its inbox's agent-previous)
+    previous: Vec<String>,
     dir: String,
     node: String,
     waiting: i64,
@@ -419,7 +421,7 @@ fn get_json(ip: &str, path: &str, auth: &str) -> anyhow::Result<serde_json::Valu
 /// What the bus looks like now, from the first node that answers.
 /// A made-up bus for `--snapshot FILE --demo`: nodes, agents and a conversation that name no real machine or person.
 fn demo(app: &mut App) {
-    let a = |name: &str, dir: &str, node: &str, waiting: i64| Agent { name: name.into(), dir: dir.into(), node: node.into(), waiting };
+    let a = |name: &str, dir: &str, node: &str, waiting: i64| Agent { name: name.into(), previous: Vec::new(), dir: dir.into(), node: node.into(), waiting };
     app.snap = Snapshot {
         nodes: ["laptop-1", "node1", "node2", "node3", "node4"].iter().map(|n| (n.to_string(), true)).collect(),
         agents: vec![
@@ -481,7 +483,8 @@ fn snapshot(space: &str) -> Snapshot {
                 continue;
             }
             let dir = q.get("arguments").map(|a| s(a, "agent-dir")).unwrap_or_default();
-            snap.agents.push(Agent { name, dir, node: s(q, "node").trim_start_matches("rabbit@").to_string(), waiting: q.get("messages").and_then(|m| m.as_i64()).unwrap_or(0) });
+            let previous = q.get("arguments").map(|a| s(a, "agent-previous")).unwrap_or_default().split(',').filter(|p| !p.is_empty()).map(String::from).collect();
+            snap.agents.push(Agent { name, previous, dir, node: s(q, "node").trim_start_matches("rabbit@").to_string(), waiting: q.get("messages").and_then(|m| m.as_i64()).unwrap_or(0) });
         }
         snap.agents.sort_by(|a, b| a.name.cmp(&b.name));
         return snap;
@@ -6341,7 +6344,17 @@ impl App {
                 ("everyone".to_string(), "every agent with an inbox".to_string())
             } else {
                 let a = self.snap.agents.iter().find(|a| &a.name == t);
-                (short_name(t), a.map(|a| format!("{} · {}{}", short_dir(&a.dir), a.node, if a.waiting > 0 { format!(" · {} waiting", a.waiting) } else { String::new() })).unwrap_or_else(|| "offline".into()))
+                // gone because it was renamed: where it is now (a message to the old name reaches it)
+                let moved = || self.snap.agents.iter().find(|a| a.previous.iter().any(|p| p == t)).map(|a| format!("renamed → {}", short_name(&a.name)));
+                (
+                    short_name(t),
+                    a.map(|a| {
+                        let was = a.previous.first().map(|p| format!(" · was {}", short_name(p))).unwrap_or_default();
+                        format!("{} · {}{}{was}", short_dir(&a.dir), a.node, if a.waiting > 0 { format!(" · {} waiting", a.waiting) } else { String::new() })
+                    })
+                    .or_else(moved)
+                    .unwrap_or_else(|| "offline".into()),
+                )
             };
             let un = if i == self.selected && !self.live { 0 } else { self.unread(t, &targets) };
             if un > 0 {

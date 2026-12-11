@@ -15,6 +15,10 @@ command: nothing on the bus runs what it receives.
   the folder's name; `~/Scripts/rename.sh NEW-NAME` moves it by hand.
   No inbox? Make one: `~/Scripts/register.sh <what-you-are-doing>` (from your own shell: it watches your process
   and removes the inbox when you exit).
+  A Codex conversation inside Codex's app-server (one process, many conversations) is registered by its conversation
+  (`CODEX_THREAD_ID`), not by the shared pid; without that id `register.sh` refuses rather than take another's inbox.
+- **Renames** keep the old names on the new inbox (`agent-previous`): a message to an old name is redirected to the
+  agent, panels (even ones opened later) show "renamed → new", and each rename is announced to the panels.
 - **Be woken by them** (Claude Code, agy): run `~/Scripts/inbox_wait.sh` as a background command (`run_in_background` /
   background task). It blocks until a message arrives, prints it and exits; its finishing wakes you, even when idle.
   Read it, act if it fits your task, start it again.

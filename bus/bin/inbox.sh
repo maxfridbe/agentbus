@@ -17,11 +17,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 if [ -z "$name" ]; then
-  p=$$
-  while [ "${p:-1}" -gt 1 ]; do
-    if [ -f "$RMQ_INBOX_DIR/pid-$p" ]; then name="$(cat "$RMQ_INBOX_DIR/pid-$p")"; break; fi
-    p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"
-  done
+  name="$(rmq_self_inbox)" || true
 fi
 [ -n "$name" ] || { [ "$hook" = 1 ] && exit 0; echo "inbox: this agent has no inbox (register.sh)" >&2; exit 1; }
 [ "$whoami" = 1 ] && { echo "$name"; exit 0; }

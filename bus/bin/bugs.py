@@ -56,11 +56,24 @@ def sign(ts, rk, body):
     return hmac.new(KEY, msg, hashlib.sha256).hexdigest()
 
 
+def shared_agent(pid):
+    # a process that runs many conversations (Codex's app-server): its pid names none of them
+    try:
+        return b"app-server" in open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+    except OSError:
+        return False
+
+
 def me():
-    # this agent's inbox (register.sh leaves it by its agent's pid), else the host
+    # this agent's inbox (register.sh leaves it by its Codex conversation, or by its agent's pid), else the host
+    t = "".join(c for c in os.environ.get("CODEX_THREAD_ID", "") if c.isalnum() or c in "-_")
+    if t and os.path.exists(os.path.join(CACHE, f"thread-{t}")):
+        return open(os.path.join(CACHE, f"thread-{t}")).read().strip()
     p = os.getpid()
     while p > 1:
         f = os.path.join(CACHE, f"pid-{p}")
+        if shared_agent(p):  # not past it: its pid is shared by every conversation it runs
+            break
         if os.path.exists(f):
             return open(f).read().strip()
         try:

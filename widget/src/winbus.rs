@@ -225,7 +225,7 @@ pub(crate) fn publish(space: &str, pattern: &str, what: &OsStr, from: &str) -> O
         _ => (B64.encode(&body), "base64"),
     };
     let vh = space_vhost(space);
-    let queues = match api(space, "GET", &format!("/queues/{vh}?columns=name"), None) {
+    let queues = match api(space, "GET", &format!("/queues/{vh}?columns=name,arguments"), None) {
         Ok(v) => v,
         Err(e) => return fail(e),
     };
@@ -242,6 +242,16 @@ pub(crate) fn publish(space: &str, pattern: &str, what: &OsStr, from: &str) -> O
         let name = q["name"].as_str().unwrap_or("");
         if (name.starts_with("agent.") || name.starts_with("panel.")) && name != from && matches(&words, &name.split('.').collect::<Vec<_>>()) && send(name) {
             sent.push(format!("sent to {name}"));
+        }
+    }
+    // one name, gone: the agent it was renamed to (its inbox lists the names it had: agent-previous)
+    if sent.is_empty() && !pattern.contains(['*', '#']) {
+        for q in queues.as_array().into_iter().flatten() {
+            let name = q["name"].as_str().unwrap_or("");
+            let prev = q["arguments"]["agent-previous"].as_str().unwrap_or("");
+            if prev.split(',').any(|p| p == pattern) && name != from && send(name) {
+                sent.push(format!("sent to {name} ({pattern} was renamed)"));
+            }
         }
     }
     send(&format!("history.{pattern}"));

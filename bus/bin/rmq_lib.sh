@@ -23,6 +23,10 @@ rmq_derive_keys() {
 rmq_space_init() {
   local s="${RMQ_SPACE:-}" p d
   if [ ! -f "$RMQ_CONFIG" ] && [ -f "$RMQ_DIR/space-only" ]; then s=work; fi
+  # a Codex conversation registered by its thread (it shares its app-server's pid with other conversations)
+  if [ -z "$s" ] && [ -n "${CODEX_THREAD_ID:-}" ] && [ -f "$RMQ_BASE_INBOX/space-thread-$CODEX_THREAD_ID" ]; then
+    s="$(cat "$RMQ_BASE_INBOX/space-thread-$CODEX_THREAD_ID")"
+  fi
   if [ -z "$s" ]; then
     p=$$
     while [ "${p:-1}" -gt 1 ]; do
@@ -189,4 +193,32 @@ rmq_agent_kind() {
         gemini*) echo gemini ;;
       esac ;;
   esac
+}
+
+# This agent's registration file: what register.sh wrote for the agent that runs this script. A Codex conversation
+# is registered by its thread (thread-<CODEX_THREAD_ID>): one app-server process runs many conversations, so its pid
+# names none of them. Else the nearest ancestor with a pid-<pid>. Prints the file's path; fails when there is none.
+rmq_self_reg() {
+  local p
+  if [ -n "${CODEX_THREAD_ID:-}" ] && [ -f "$RMQ_INBOX_DIR/thread-$CODEX_THREAD_ID" ]; then
+    echo "$RMQ_INBOX_DIR/thread-$CODEX_THREAD_ID"; return 0
+  fi
+  p=$$
+  while [ "${p:-1}" -gt 1 ]; do
+    # not past a Codex app-server: its pid is shared by every conversation it runs (one not registered has none)
+    rmq_shared_agent "$p" && return 1
+    if [ -f "$RMQ_INBOX_DIR/pid-$p" ]; then echo "$RMQ_INBOX_DIR/pid-$p"; return 0; fi
+    p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"
+  done
+  return 1
+}
+# A process that runs many agent conversations at once (Codex's app-server): its pid names none of them.
+rmq_shared_agent() {
+  case " $(ps -o args= -p "$1" 2>/dev/null) " in *" app-server "*) return 0 ;; esac
+  return 1
+}
+# This agent's inbox name (see rmq_self_reg), or nothing.
+rmq_self_inbox() {
+  local f
+  f="$(rmq_self_reg)" && cat "$f" 2>/dev/null
 }

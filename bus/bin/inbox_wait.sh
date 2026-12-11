@@ -9,11 +9,7 @@ D="$(dirname "$(readlink -f "$0")")"
 name=""
 [ "${1:-}" = "--name" ] && name="$2"
 if [ -z "$name" ]; then
-  p=$$
-  while [ "${p:-1}" -gt 1 ]; do
-    if [ -f "$RMQ_INBOX_DIR/pid-$p" ]; then name="$(cat "$RMQ_INBOX_DIR/pid-$p")"; break; fi
-    p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"
-  done
+  name="$(rmq_self_inbox)" || true
 fi
 [ -n "$name" ] || { echo "inbox_wait: this agent has no inbox (register.sh)" >&2; exit 1; }
 log="$RMQ_INBOX_DIR/$name.jsonl"; seen="$RMQ_INBOX_DIR/$name.seen"
