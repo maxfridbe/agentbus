@@ -40,7 +40,7 @@ pub(crate) mod android;
 #[cfg(droid)]
 use android as sys;
 #[cfg(droid)]
-use android::{plat_main, KeyEvent, Plat, Sender};
+use android::{plat_main, wake, KeyEvent, Plat, Sender};
 mod busform;
 use xkeysym::Keysym;
 
