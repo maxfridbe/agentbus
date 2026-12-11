@@ -66,6 +66,16 @@ pub(crate) fn open(p: &std::path::Path) {
     call_str("open", &p.to_string_lossy());
 }
 
+/// A file to another app: the share sheet
+pub(crate) fn share(p: &std::path::Path) {
+    call_str("share", &p.to_string_lossy());
+}
+
+/// A file (a picture) onto the clipboard, as a content URI
+pub(crate) fn copy_file(p: &std::path::Path) {
+    call_str("copyFile", &p.to_string_lossy());
+}
+
 pub(crate) fn voice(on: bool) {
     bridge(|env, b| env.call_method(b, "voice", "(Z)V", &[JValue::Bool(on as u8)]).map(drop));
 }

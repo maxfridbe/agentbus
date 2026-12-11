@@ -617,6 +617,10 @@ enum Hit {
     ViewFont(f64),
     ViewCopy,
     ViewExternal,
+    /// the viewer's file to another app (Android's share sheet)
+    ViewShare,
+    /// the viewer's picture (or file) itself onto the clipboard
+    ViewCopyFile,
     ViewClose,
     /// the message opened in full, into the line to type in (its file attached), to send on to someone else
     ViewForward,
@@ -2560,6 +2564,13 @@ impl App {
                     open_external(&p);
                 }
             }
+            Some(Hit::ViewShare) => {
+                #[cfg(droid)]
+                if let Some(p) = self.viewer.as_ref().and_then(|v| v.path.clone()) {
+                    android::share(&p);
+                }
+            }
+            Some(Hit::ViewCopyFile) => self.copy_view_file(),
             Some(Hit::ViewClose) => self.close_viewer(),
             Some(Hit::ViewForward) => self.forward_view(),
             Some(Hit::ForwardTo(target)) => self.forward_send(target),
@@ -3511,6 +3522,32 @@ impl App {
     }
 
     /// Copy to the clipboard: the selected lines, or the whole text.
+    /// The viewer's picture itself onto the clipboard (Android: a content URI any app can paste; Linux: wl-copy with
+    /// its type); elsewhere its path.
+    fn copy_view_file(&mut self) {
+        let Some(p) = self.viewer.as_ref().and_then(|v| v.path.clone()) else { return };
+        #[cfg(droid)]
+        {
+            android::copy_file(&p);
+            self.status = "picture copied".into();
+        }
+        #[cfg(linux_desk)]
+        {
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
+            let mime = format!("image/{}", if ext == "jpg" { "jpeg" } else { &ext });
+            let ok = fs::File::open(&p)
+                .ok()
+                .and_then(|f| Command::new("wl-copy").args(["--type", &mime]).stdin(f).stdout(Stdio::null()).stderr(Stdio::null()).status().ok())
+                .is_some_and(|s| s.success());
+            self.status = if ok { "picture copied".into() } else { "not copied (wl-copy)".into() };
+        }
+        #[cfg(all(api_bus, not(droid)))]
+        {
+            self.status = if sys::copy_text(&p.display().to_string()) { "path copied".into() } else { "nothing copied (the clipboard is busy)".into() };
+        }
+        self.needs_redraw = true;
+    }
+
     fn copy_view(&mut self) {
         let Some(v) = &self.viewer else { return };
         let text = match v.sel {
@@ -4959,7 +4996,16 @@ impl App {
             controls.push(("FORWARD".into(), Hit::ViewForward, GREEN));
         }
         if v.path.is_some() {
-            controls.push(("OPEN".into(), Hit::ViewExternal, LILAC));
+            // the phone has no default application to hand a file to: save it, or share it to another app
+            if cfg!(droid) {
+                controls.push(("SAVE".into(), Hit::ViewExternal, LILAC));
+                controls.push(("SHARE".into(), Hit::ViewShare, GREEN));
+            } else {
+                controls.push(("OPEN".into(), Hit::ViewExternal, LILAC));
+            }
+            if v.image.is_some() {
+                controls.push(("COPY".into(), Hit::ViewCopyFile, AMBER));
+            }
         }
         if v.text.is_some() {
             controls.push((if v.sel.is_some() { "COPY SELECTION".into() } else { "COPY ALL".into() }, Hit::ViewCopy, AMBER));

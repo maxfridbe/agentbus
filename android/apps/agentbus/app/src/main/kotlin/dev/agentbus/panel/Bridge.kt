@@ -93,6 +93,30 @@ class Bridge private constructor(private val app: Context) {
         main.post { screen?.keyboard(show) }
     }
 
+    /** A file to another app: the share sheet, with a read grant on its content URI */
+    fun share(path: String) {
+        main.post {
+            val f = File(path)
+            val send = Intent(Intent.ACTION_SEND).setType(FilesProvider.mime(f))
+                .putExtra(Intent.EXTRA_STREAM, FilesProvider.uri(path))
+                .putExtra(Intent.EXTRA_TITLE, FilesProvider.displayName(f))
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            send.clipData = ClipData.newRawUri(FilesProvider.displayName(f), FilesProvider.uri(path))
+            val chooser = Intent.createChooser(send, null)
+            val s = screen
+            if (s != null) s.startActivity(chooser) else app.startActivity(chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+    }
+
+    /** A file (a picture) onto the clipboard as a content URI: apps that paste pictures take it */
+    fun copyFile(path: String) {
+        main.post {
+            val f = File(path)
+            val clip = ClipData(FilesProvider.displayName(f), arrayOf(FilesProvider.mime(f)), ClipData.Item(FilesProvider.uri(path)))
+            app.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+        }
+    }
+
     fun open(path: String) {
         main.post { screen?.save(path) }
     }

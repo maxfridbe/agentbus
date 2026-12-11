@@ -34,6 +34,13 @@
             </intent-filter>
         </activity>
 
+        <!-- the app's own files to another app, read-only, only through a grant (SHARE, COPY in the viewer) -->
+        <provider
+            android:name=".FilesProvider"
+            android:authorities="dev.agentbus.panel.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
         <service
             android:name=".BusService"
             android:exported="false"
