@@ -9147,7 +9147,7 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
             if who == "self" {
                 app.me = panel_queue();
                 app.start_naming(app.me.clone());
-                app.input = "joshua".into();
+                app.input = "laptop".into();
             } else {
                 let to = app.chat();
                 app.start_naming(to);
