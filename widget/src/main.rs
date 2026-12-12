@@ -11,6 +11,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod md;
+/// LCARS TypeScript programs an agent sends (specs/lcars-ts.md)
+#[cfg(linux_desk)]
+mod prog;
 
 use std::fs;
 use std::path::PathBuf;
@@ -613,6 +616,18 @@ enum Hit {
     MarkUndo,
     MarkDone,
     MarkCancel,
+    /// a program's button or toggle (its id); a canvas or slider it draws (its id, whether a slider)
+    #[cfg(linux_desk)]
+    Prog(String),
+    #[cfg(linux_desk)]
+    ProgPtr(String, bool),
+    /// a program: run it (or again); trust its code and run it; show its source
+    #[cfg(linux_desk)]
+    ProgRun,
+    #[cfg(linux_desk)]
+    ProgTrust,
+    #[cfg(linux_desk)]
+    ProgSource,
     /// the viewer's controls
     ViewFont(f64),
     ViewCopy,
@@ -1517,6 +1532,9 @@ enum Msg {
     History(String, Vec<Entry>),
     /// a new build of the panel was installed
     Updated,
+    /// a program's frame (or why it stopped), by its run's id
+    #[cfg(linux_desk)]
+    Prog(u64, Result<prog::Frame, String>),
     /// start again (an update is in place, or the bus was set up)
     #[cfg(api_bus)]
     Restart,
@@ -1635,6 +1653,25 @@ impl Entry {
     }
 }
 
+/// A program (NAME.lcars.ts), on the panels that run them
+fn is_program_file(p: &std::path::Path) -> bool {
+    #[cfg(linux_desk)]
+    return prog::is_program(p);
+    #[cfg(not(linux_desk))]
+    {
+        let _ = p;
+        false
+    }
+}
+
+/// The button a program is shown as
+fn program_title(p: &std::path::Path) -> String {
+    #[cfg(linux_desk)]
+    return prog::title_of(p);
+    #[cfg(not(linux_desk))]
+    p.file_name().map(|n| n.to_string_lossy().to_uppercase()).unwrap_or_default()
+}
+
 fn is_image(p: &std::path::Path) -> bool {
     matches!(p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(), Some("png" | "jpg" | "jpeg" | "webp" | "gif"))
 }
@@ -1732,6 +1769,9 @@ struct Viewer {
     opened: std::time::Instant,
     /// when closing started, duration, and `(ep, arm_p)` at that instant so closing reverses smoothly
     closing: Option<(std::time::Instant, f64, f64, f64)>,
+    /// a program (NAME.lcars.ts): asking to run it, or running
+    #[cfg(linux_desk)]
+    prog: Option<prog::ProgView>,
 }
 
 /// The live tap's reader: amqp_consume.py (Linux); a poller of the management API (Windows)
@@ -2473,7 +2513,7 @@ impl App {
             self.pressed = Some(((*hx, *hy, *hw, *hh), std::time::Instant::now()));
             self.held = true;
         }
-        let hit = found.map(|h| h.4);
+        let hit = found.clone().map(|h| h.4);
         // a panel a message popped up takes the keyboard once it is clicked
         if !self.focused {
             self.show(true);
@@ -2572,6 +2612,23 @@ impl App {
             }
             Some(Hit::ViewCopyFile) => self.copy_view_file(),
             Some(Hit::ViewClose) => self.close_viewer(),
+            #[cfg(linux_desk)]
+            Some(h @ (Hit::Prog(_) | Hit::ProgPtr(..))) => {
+                if let Some((hx, hy, hw, hh, _)) = found {
+                    self.prog_press(&h, (hx, hy, hw, hh), (dx, dy));
+                }
+            }
+            #[cfg(linux_desk)]
+            Some(Hit::ProgRun) => self.prog_run(),
+            #[cfg(linux_desk)]
+            Some(Hit::ProgTrust) => {
+                if let Some(p) = self.viewer.as_ref().and_then(|v| v.prog.as_ref()) {
+                    prog::trust(&p.hash);
+                }
+                self.prog_run();
+            }
+            #[cfg(linux_desk)]
+            Some(Hit::ProgSource) => self.prog_source(),
             Some(Hit::ViewForward) => self.forward_view(),
             Some(Hit::ForwardTo(target)) => self.forward_send(target),
             Some(Hit::ForwardClose) => {
@@ -3092,7 +3149,17 @@ impl App {
         let prev_size = self.viewer.as_ref().map(|v| v.size).unwrap_or(15.0);
         let is_nav = self.viewer.is_some();
         let image = file.clone().filter(|f| is_image(f));
-        let text = if image.is_some() {
+        // a program: not read as text; it waits to be run
+        #[cfg(linux_desk)]
+        let prog = file.as_ref().filter(|f| prog::is_program(f)).and_then(|f| {
+            let from = msg_idx.and_then(|i| self.cards().get(i).map(|c| c.from.clone())).unwrap_or_default();
+            prog::ProgView::new(f, &from)
+        });
+        #[cfg(linux_desk)]
+        let is_prog = prog.is_some();
+        #[cfg(not(linux_desk))]
+        let is_prog = false;
+        let text = if image.is_some() || is_prog {
             None
         } else if let Some(f) = &file {
             match fs::metadata(f).ok().filter(|m| m.len() < 2_000_000).and_then(|_| fs::read(f).ok()).and_then(|b| String::from_utf8(b).ok()) {
@@ -3129,7 +3196,9 @@ impl App {
                 (base.0 + (grey.0 - base.0) * k, base.1 + (grey.1 - base.1) * k, base.2 + (grey.2 - base.2) * k)
             })
         });
-        self.viewer = Some(Viewer { title, text, image, path: file, size: prev_size, scroll: 0.0, sel: None, dragging: false, msg_idx, origin: if is_nav { None } else { origin }, card_color, opened, closing: None });
+        self.viewer = Some(Viewer { title, text, image, path: file, size: prev_size, scroll: 0.0, sel: None, dragging: false, msg_idx, origin: if is_nav { None } else { origin }, card_color, opened, closing: None, #[cfg(linux_desk)] prog });
+        #[cfg(linux_desk)]
+        self.prog_open();
         self.needs_redraw = true;
     }
 
@@ -3505,6 +3574,11 @@ impl App {
 
     fn close_viewer(&mut self) {
         self.forward = None;
+        // a program stops when it is closed
+        #[cfg(linux_desk)]
+        if let Some(p) = self.viewer.as_mut().and_then(|v| v.prog.as_mut()) {
+            p.run = None;
+        }
         if self.theme == Theme::Lcars {
             if let Some(v) = &mut self.viewer {
                 if v.closing.is_none() {
@@ -4449,6 +4523,21 @@ impl App {
             }
             if let Some(p) = image {
                 self.draw_image(cr, p, mx + 18.0, ty + 4.0, mw - 30.0, 220.0);
+            } else if let Some(f) = file.as_ref().filter(|f| is_program_file(f)) {
+                // a program: its button (it runs from the viewer, once allowed)
+                font(cr, LCARS_FONT, 16.0, false);
+                let label = program_title(f);
+                let pw = text_w(cr, &label) + 40.0;
+                rounded(cr, mx + 18.0, ty + 1.0, pw, 20.0, 10.0);
+                set(cr, ORANGE);
+                let _ = cr.fill();
+                set(cr, BLACK);
+                cr.move_to(mx + 18.0 + pw - 16.0 - text_w(cr, &label), ty + 17.0);
+                let _ = show_m(cr, &label);
+                font(cr, face, 15.0, false);
+                set(cr, DIM);
+                cr.move_to(mx + 18.0 + pw + 12.0, ty + 16.0);
+                let _ = show_m(cr, &ellipsize(cr, "LCARS PROGRAM  ·  PRESS TO RUN", (mw - pw - 60.0).max(0.0)));
             } else if let Some(f) = file {
                 font(cr, face, 15.0, false);
                 set(cr, AMBER);
@@ -5007,6 +5096,13 @@ impl App {
                 controls.push(("COPY".into(), Hit::ViewCopyFile, AMBER));
             }
         }
+        #[cfg(linux_desk)]
+        if let Some(p) = &v.prog {
+            if p.run.is_some() {
+                controls.push(("SOURCE".into(), Hit::ProgSource, LILAC));
+                controls.push(("RESTART".into(), Hit::ProgRun, GREEN));
+            }
+        }
         if v.text.is_some() {
             controls.push((if v.sel.is_some() { "COPY SELECTION".into() } else { "COPY ALL".into() }, Hit::ViewCopy, AMBER));
             controls.push(("A+".into(), Hit::ViewFont(1.0), BLUE));
@@ -5016,7 +5112,13 @@ impl App {
         let (bx, by, bw, bh);
         let mut anim_ep = 1.0;
         if lcars {
-            let what = if v.image.is_some() {
+            #[cfg(linux_desk)]
+            let prog_what = v.prog.as_ref().map(|p| format!("LCARS PROGRAM  ·  {}  ·  {}", if p.run.is_some() { "RUNNING" } else if p.error.is_some() { "STOPPED" } else { "NOT RUN" }, &p.hash[..8].to_uppercase()));
+            #[cfg(not(linux_desk))]
+            let prog_what: Option<String> = None;
+            let what = if let Some(w) = prog_what {
+                w
+            } else if v.image.is_some() {
                 "PICTURE".to_string()
             } else {
                 let n = v.text.as_deref().map(|t| t.lines().count()).unwrap_or(0);
@@ -5265,7 +5367,19 @@ impl App {
         cr.rectangle(bx, by, bw, bh);
         cr.clip();
         self.hit_clip.set(Some((bx, by, bw, bh)));
-        if let Some(p) = &v.image {
+        #[cfg(linux_desk)]
+        let is_prog = v.prog.is_some();
+        #[cfg(not(linux_desk))]
+        let is_prog = false;
+        if is_prog {
+            #[cfg(linux_desk)]
+            if let Some(p) = &v.prog {
+                if anim_ep > 0.9 {
+                    self.paint_prog(cr, p, (bx, by, bw, bh));
+                }
+            }
+            self.view_lines.borrow_mut().clear();
+        } else if let Some(p) = &v.image {
             if let Some(img) = self.image_max(p, 2048) {
                 let (iw, ih) = (img.width() as f64, img.height() as f64);
                 let k = (bw / iw).min(bh / ih).min(2.0);
@@ -7258,6 +7372,18 @@ impl App {
                 _ => {}
             }
         }
+        #[cfg(linux_desk)]
+        match kind {
+            Ptr::Motion if self.prog_drag((dx, dy), false) => {
+                self.needs_redraw = true;
+                return cursor;
+            }
+            Ptr::Release if self.prog_drag((dx, dy), true) => {
+                self.light(None);
+                return cursor;
+            }
+            _ => {}
+        }
         match kind {
             Ptr::Press if self.in_view_body(self.fill_lx(dx), dy) => {
                 // selecting lines of the viewer's text: from here to where the button is let go
@@ -7322,6 +7448,10 @@ impl App {
                 self.needs_redraw = true;
             } else if self.viewer.is_some() {
                 let d = if value120 != 0 { value120 as f64 / 120.0 * 60.0 } else { absolute * 2.0 };
+                #[cfg(linux_desk)]
+                if self.prog_wheel((dx, dy), d) {
+                    return cursor;
+                }
                 self.view_scroll(d);
             } else if self.menu_open {
                 let d = if value120 != 0 { value120 as f64 / 120.0 * 60.0 } else { absolute };
@@ -7907,6 +8037,20 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
             app.selected = 1;
             app.open_viewer("QWEN4-PORT · CLAUDE ON NODE1".into(), "**Status**: a message opened in full.".into(), None);
         }
+        // --program FILE [--run]: a program as it arrives (asking to run), or running
+        #[cfg(linux_desk)]
+        let prog_file = std::env::args().position(|a| a == "--program").and_then(|j| std::env::args().nth(j + 1)).map(PathBuf::from);
+        #[cfg(linux_desk)]
+        if let Some(f) = &prog_file {
+            app.selected = 1;
+            app.open_viewer("AGENT.CLAUDE.LAPTOP.FORECASTER".into(), String::new(), Some(f.clone()));
+            if let Some(p) = app.viewer.as_mut().and_then(|v| v.prog.as_mut()) {
+                p.from = "agent.claude.laptop.forecaster".into();
+            }
+            if let Some(v) = app.viewer.as_mut() {
+                v.opened = std::time::Instant::now() - Duration::from_secs(3);
+            }
+        }
         if std::env::args().any(|a| a == "--full") {
             app.full = true;
         }
@@ -7945,6 +8089,14 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
         app.focused = true;
         let c = if app.live { GREEN } else { app.target_color(app.selected) };
         app.chrome = (c, c, std::time::Instant::now() - Duration::from_secs(5));
+        #[cfg(linux_desk)]
+        if prog_file.is_some() && std::env::args().any(|a| a == "--run") {
+            let k = app.scale.max(1);
+            let surf = ImageSurface::create(Format::ARgb32, app.width as i32 * k, app.height as i32 * k).expect("surface");
+            let cr = Cr::new(&surf).expect("cr");
+            cr.scale(k as f64 * app.zoom, k as f64 * app.zoom);
+            app.prog_snapshot(&cr);
+        }
         let t0 = std::time::Instant::now();
         let mut pic = app.panel_picture();
         if std::env::var_os("AGENTS_WIDGET_PROFILE").is_some() {
@@ -8035,6 +8187,8 @@ impl App {
             play(Snd::Denied);
             self.status = why;
         }
+        #[cfg(linux_desk)]
+        Msg::Prog(id, f) => self.prog_frame(id, f),
         Msg::Updated => {
             if !self.update_ready {
                 play(Snd::Alert);

@@ -1,0 +1,1057 @@
+//! LCARS TypeScript programs (specs/lcars-ts.md): a program an agent sends runs inside the panel. Oxc compiles its
+//! TypeScript, Boa runs it on a thread of its own, and the panel lays out and paints the tree it builds each frame.
+//! A program never starts by itself: it arrives as a button, and runs once pressed and confirmed (or its code trusted).
+//! It reaches the bus only through bus.publish, to the targets it is allowed (its sender), signed by the panel.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use cairo::Context as Cr;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use super::*;
+
+/// The spec this runtime implements (its name carries its version: the start of its sha-256)
+pub(crate) const SPEC: &str = include_str!("../specs/lcars-ts.md");
+const RUNTIME_JS: &str = include_str!("prog_runtime.js");
+const MAX_SOURCE: usize = 2 * 1024 * 1024;
+const MAX_MESSAGE: usize = 256 * 1024;
+const RATE_PER_MIN: u32 = 10;
+
+pub(crate) fn spec_name() -> String {
+    format!("lcars-ts-{}", &sha_hex(SPEC.as_bytes())[..4])
+}
+
+fn sha_hex(b: &[u8]) -> String {
+    Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// A file that is a program: NAME.lcars.ts
+pub(crate) fn is_program(p: &Path) -> bool {
+    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().ends_with(".lcars.ts"))
+}
+
+/// The button a program is shown as: its `// @title` line, else its file's name
+pub(crate) fn title_of(path: &Path) -> String {
+    let src = fs::read_to_string(path).unwrap_or_default();
+    if let Some(t) = src.lines().take(20).find_map(|l| l.trim().strip_prefix("// @title")).map(str::trim).filter(|t| !t.is_empty()) {
+        return t.to_uppercase();
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    // the bus keeps a file as TS-HASH8-NAME
+    let name = match name.splitn(3, '-').collect::<Vec<_>>()[..] {
+        [a, b, rest] if a.chars().all(|c| c.is_ascii_digit()) && b.len() == 8 => rest.to_string(),
+        _ => name,
+    };
+    name.trim_end_matches(".lcars.ts").trim_end_matches(".LCARS.TS").replace(['-', '_'], " ").to_uppercase()
+}
+
+fn trusted_file() -> PathBuf {
+    settings_file().with_file_name("trusted-programs.json")
+}
+
+pub(crate) fn trusted(hash: &str) -> bool {
+    fs::read_to_string(trusted_file()).ok().and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok()).is_some_and(|v| v.iter().any(|h| h == hash))
+}
+
+pub(crate) fn trust(hash: &str) {
+    let mut v: Vec<String> = fs::read_to_string(trusted_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    if !v.iter().any(|h| h == hash) {
+        v.push(hash.to_string());
+    }
+    let _ = fs::write(trusted_file(), serde_json::to_string_pretty(&v).unwrap_or_default());
+}
+
+/// TypeScript to JavaScript (types removed), in memory. Runtime imports are refused: a program is one file.
+pub(crate) fn compile(source: &str, name: &str) -> Result<String, String> {
+    use oxc::{allocator::Allocator, codegen::Codegen, parser::Parser, semantic::SemanticBuilder, span::SourceType, transformer::{TransformOptions, Transformer}};
+    let report = |errors: &[oxc::diagnostics::OxcDiagnostic]| -> Result<(), String> {
+        if errors.is_empty() {
+            return Ok(());
+        }
+        Err(errors
+            .iter()
+            .take(6)
+            .map(|e| {
+                let at = e.labels.first().map_or(0, |l| l.offset() as usize).min(source.len());
+                let at = (0..=at).rev().find(|i| source.is_char_boundary(*i)).unwrap_or(0);
+                let line = source[..at].bytes().filter(|b| *b == b'\n').count() + 1;
+                format!("{name}:{line}: {e}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n"))
+    };
+    if source.len() > MAX_SOURCE {
+        return Err("the program is larger than 2 MB".into());
+    }
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, SourceType::ts()).parse();
+    report(&parsed.diagnostics)?;
+    let mut program = parsed.program;
+    let semantic = SemanticBuilder::new().with_excess_capacity(2.0).build(&program);
+    report(&semantic.diagnostics)?;
+    let mut options = TransformOptions::default();
+    options.typescript.only_remove_type_imports = true;
+    let out = Transformer::new(&allocator, Path::new(name), &options).build_with_scoping(semantic.semantic.into_scoping(), &mut program);
+    report(&out.diagnostics)?;
+    program.body.retain(|s| !matches!(s, oxc::ast::ast::Statement::ExportNamedDeclaration(d) if d.specifiers.is_empty()));
+    if program.body.iter().any(|s| s.is_module_declaration()) {
+        return Err(format!("{name}: a program is one file: no imports or exports"));
+    }
+    Ok(Codegen::new().build(&program).code)
+}
+
+/// What the program built this frame
+#[derive(Debug, Default)]
+pub(crate) struct Frame {
+    pub title: String,
+    pub root: Value,
+    pub canvases: HashMap<String, Vec<Value>>,
+    pub animate: bool,
+    pub publish: Vec<Value>,
+    pub logs: Vec<String>,
+}
+
+enum In {
+    Event(Value),
+    Stop,
+}
+
+/// A running program: its thread is told to stop when this is dropped
+pub(crate) struct Handle {
+    tx: mpsc::Sender<In>,
+    pub id: u64,
+}
+
+impl Handle {
+    pub fn send(&self, e: Value) {
+        let _ = self.tx.send(In::Event(e));
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        let _ = self.tx.send(In::Stop);
+    }
+}
+
+/// A program's JavaScript context: its runtime, its code, and the frames it builds
+pub(crate) struct Engine {
+    cx: boa_engine::Context,
+}
+
+impl Engine {
+    pub fn new(source: &str, name: &str, info: &Value) -> Result<Engine, String> {
+        let js = compile(source, name)?;
+        let mut cx = boa_engine::Context::default();
+        cx.runtime_limits_mut().set_loop_iteration_limit(20_000_000);
+        cx.runtime_limits_mut().set_recursion_limit(256);
+        cx.runtime_limits_mut().set_stack_size_limit(64 * 1024);
+        let mut e = Engine { cx };
+        e.eval(RUNTIME_JS).map_err(|e| format!("runtime: {e}"))?;
+        e.eval(&format!("__rt.init({info}); undefined")).map_err(|e| format!("runtime: {e}"))?;
+        e.eval(&js)?;
+        Ok(e)
+    }
+
+    fn eval(&mut self, code: &str) -> Result<Value, String> {
+        use boa_engine::Source;
+        let v = self.cx.eval(Source::from_bytes(code)).map_err(|e| e.to_string())?;
+        self.cx.run_jobs().map_err(|e| e.to_string())?;
+        match v.as_string() {
+            Some(s) => serde_json::from_str(&s.to_std_string_escaped()).map_err(|e| e.to_string()),
+            None => Ok(Value::Null),
+        }
+    }
+
+    pub fn event(&mut self, e: &Value) -> Result<(), String> {
+        self.eval(&format!("__rt.event({e}); undefined")).map(|_| ())
+    }
+
+    pub fn frame(&mut self, ms: f64) -> Result<Frame, String> {
+        let f = self.eval(&format!("__rt.frame({ms})"))?;
+        Ok(Frame {
+            title: f["title"].as_str().unwrap_or("PROGRAM").to_string(),
+            root: f["root"].clone(),
+            canvases: f["canvases"].as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_array().cloned().unwrap_or_default())).collect()).unwrap_or_default(),
+            animate: f["animate"].as_bool().unwrap_or(false),
+            publish: f["publish"].as_array().cloned().unwrap_or_default(),
+            logs: f["logs"].as_array().map(|a| a.iter().filter_map(|l| l.as_str().map(String::from)).collect()).unwrap_or_default(),
+        })
+    }
+}
+
+/// Start a program on a thread of its own; its frames (or its error) come to the panel as Msg::Prog
+pub(crate) fn start(id: u64, source: String, name: String, info: Value, out: Sender<Msg>) -> Handle {
+    let (tx, rx) = mpsc::channel::<In>();
+    std::thread::spawn(move || {
+        let fail = |e: String| {
+            let _ = out.send(Msg::Prog(id, Err(e)));
+        };
+        let mut eng = match Engine::new(&source, &name, &info) {
+            Ok(e) => e,
+            Err(e) => return fail(e),
+        };
+        let t0 = std::time::Instant::now();
+        loop {
+            let frame = match eng.frame(t0.elapsed().as_secs_f64() * 1000.0) {
+                Ok(f) => f,
+                Err(e) => return fail(e),
+            };
+            let animate = frame.animate;
+            if out.send(Msg::Prog(id, Ok(frame))).is_err() {
+                return;
+            }
+            // the next frame: at once for input, 30 a second while it animates, else when something happens
+            let first = if animate {
+                match rx.recv_timeout(Duration::from_millis(33)) {
+                    Ok(m) => Some(m),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(_) => return,
+                }
+            } else {
+                match rx.recv() {
+                    Ok(m) => Some(m),
+                    Err(_) => return,
+                }
+            };
+            for m in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+                match m {
+                    In::Stop => return,
+                    In::Event(e) => {
+                        if let Err(e) = eng.event(&e) {
+                            return fail(e);
+                        }
+                    }
+                }
+            }
+        }
+    });
+    Handle { tx, id }
+}
+
+/// A program in the viewer: waiting to be allowed, running, or failed
+pub(crate) struct ProgView {
+    pub path: PathBuf,
+    pub source: String,
+    pub hash: String,
+    pub title: String,
+    pub from: String,
+    pub run: Option<Handle>,
+    pub frame: Option<Frame>,
+    pub error: Option<String>,
+    /// the canvases' sizes last told to the program
+    pub sizes: RefCell<HashMap<String, (f64, f64)>>,
+    /// a canvas or slider being dragged: its id, whether a slider, and its rectangle (hit coordinates)
+    pub drag: Option<(String, bool, (f64, f64, f64, f64))>,
+}
+
+impl ProgView {
+    pub fn new(path: &Path, from: &str) -> Option<ProgView> {
+        let source = fs::read_to_string(path).ok()?;
+        Some(ProgView {
+            path: path.to_path_buf(),
+            hash: sha_hex(source.as_bytes()),
+            source,
+            title: title_of(path),
+            from: from.to_string(),
+            run: None,
+            frame: None,
+            error: None,
+            sizes: RefCell::new(HashMap::new()),
+            drag: None,
+        })
+    }
+
+    /// bus.info: what the program is told about itself
+    pub fn info(&self, panel: &str) -> Value {
+        json!({
+            "id": format!("p-{}", &self.hash[..8]),
+            "from": self.from,
+            "allow": [self.from],
+            "kind": spec_name(),
+            "spec": format!("spec.{}", spec_name()),
+            "panel": panel,
+            "sha256": self.hash,
+            "limits": {"max_program": MAX_SOURCE, "max_message": MAX_MESSAGE, "rate_per_min": RATE_PER_MIN},
+        })
+    }
+}
+
+static NEXT_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The palette a program names its colours from (or #rrggbb)
+pub(crate) fn color(v: &Value, dflt: (f64, f64, f64)) -> (f64, f64, f64) {
+    let Some(s) = v.as_str() else { return dflt };
+    let s = s.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "amber" => AMBER,
+        "orange" => ORANGE,
+        "lilac" => LILAC,
+        "rose" => ROSE,
+        "blue" => BLUE,
+        "green" => GREEN,
+        "red" => RED,
+        "peach" => hex(0xf7c798),
+        "text" | "white" => TEXT,
+        "dim" | "grey" | "gray" => DIM,
+        "idle" => IDLE_C,
+        "black" => BLACK,
+        "surface" => SURFACE2,
+        _ => {
+            let h = s.trim_start_matches('#');
+            let h = if h.len() == 3 { h.chars().flat_map(|c| [c, c]).collect::<String>() } else { h.chars().take(6).collect() };
+            u32::from_str_radix(&h, 16).ok().filter(|_| h.len() == 6).map(hex).unwrap_or(dflt)
+        }
+    }
+}
+
+/// The LCARS colours parts take when the program names none: from the part's id, so they stay put
+fn auto_color(id: &str) -> (f64, f64, f64) {
+    const C: [(f64, f64, f64); 5] = [AMBER, LILAC, BLUE, ORANGE, ROSE];
+    let h = id.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+    C[(h % C.len() as u32) as usize]
+}
+
+fn num(v: &Value) -> Option<f64> {
+    v.as_f64().filter(|f| f.is_finite())
+}
+
+const BTN_H: f64 = 40.0;
+const FRAME_L: f64 = 52.0;
+const FRAME_T: f64 = 40.0;
+const FRAME_B: f64 = 22.0;
+
+/// A part's size wanted: width and height it needs, and whether it grows across (x) and down (y)
+struct Want {
+    w: f64,
+    h: f64,
+    gx: bool,
+    gy: bool,
+}
+
+impl App {
+    /// Open a program: it runs at once if its code is trusted, else it waits for RUN
+    pub(crate) fn prog_open(&mut self) {
+        let trusted = self.viewer.as_ref().and_then(|v| v.prog.as_ref()).is_some_and(|p| trusted(&p.hash));
+        if trusted {
+            self.prog_run();
+        }
+    }
+
+    pub(crate) fn prog_run(&mut self) {
+        let me = self.me.clone();
+        let tx = self.tx.clone();
+        let Some(p) = self.viewer.as_mut().and_then(|v| v.prog.as_mut()) else { return };
+        let info = p.info(&me);
+        p.error = None;
+        p.frame = None;
+        p.sizes.borrow_mut().clear();
+        let name = p.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "program.lcars.ts".into());
+        p.run = None;
+        p.run = Some(start(NEXT_RUN.fetch_add(1, Ordering::Relaxed), p.source.clone(), name, info, tx));
+        self.needs_redraw = true;
+    }
+
+    /// --snapshot --program FILE --run: its frames made here, in order, to paint one (the canvases sized as painted)
+    pub(crate) fn prog_snapshot(&mut self, cr: &Cr) {
+        let me = self.me.clone();
+        let Some(p) = self.viewer.as_mut().and_then(|v| v.prog.as_mut()) else { return };
+        let mut eng = match Engine::new(&p.source, "snapshot.lcars.ts", &p.info(&me)) {
+            Ok(e) => e,
+            Err(e) => {
+                p.error = Some(e);
+                return;
+            }
+        };
+        p.frame = eng.frame(0.0).ok();
+        // paint once to learn the canvases' sizes, tell the program, and make the frame to show
+        self.paint(cr, self.width as f64 / self.zoom, self.height as f64 / self.zoom);
+        let Some(p) = self.viewer.as_mut().and_then(|v| v.prog.as_mut()) else { return };
+        let sizes: serde_json::Map<String, Value> = p.sizes.borrow().iter().map(|(k, (w, h))| (k.clone(), json!({"width": w, "height": h}))).collect();
+        let _ = eng.event(&json!({"type": "sizes", "sizes": sizes}));
+        p.frame = eng.frame(1500.0).ok();
+    }
+
+    pub(crate) fn prog_event(&self, e: Value) {
+        if let Some(h) = self.viewer.as_ref().and_then(|v| v.prog.as_ref()).and_then(|p| p.run.as_ref()) {
+            h.send(e);
+        }
+    }
+
+    /// A frame (or the program's end) from its thread
+    pub(crate) fn prog_frame(&mut self, id: u64, f: Result<Frame, String>) {
+        let from = self.me.clone();
+        let space = current_space();
+        let tx = self.tx.clone();
+        let mut status = None;
+        let Some(p) = self.viewer.as_mut().and_then(|v| v.prog.as_mut()) else { return };
+        if p.run.as_ref().map(|h| h.id) != Some(id) {
+            return;
+        }
+        match f {
+            Err(e) => {
+                p.error = Some(e);
+                p.run = None;
+            }
+            Ok(f) => {
+                if let Some(l) = f.logs.last() {
+                    status = Some(format!("{}: {}", p.title.to_lowercase(), l));
+                }
+                // bus.publish: only to what it is allowed, wrapped (a program's data, never a path the bus would send)
+                for m in &f.publish {
+                    let n = m["n"].as_u64().unwrap_or(0);
+                    let rk = m["routing_key"].as_str().unwrap_or("").to_string();
+                    let data = m["body"].as_str().unwrap_or("").to_string();
+                    let h = p.run.as_ref().map(|h| h.tx.clone());
+                    if rk != p.from || data.len() > MAX_MESSAGE {
+                        if let Some(h) = &h {
+                            let _ = h.send(In::Event(json!({"type": "published", "n": n, "ok": false, "error": "not-allowed"})));
+                        }
+                        continue;
+                    }
+                    let body = json!({"program": p.title, "sha256": &p.hash[..16], "data": data}).to_string();
+                    let (from, space, tx) = (from.clone(), space.clone(), tx.clone());
+                    std::thread::spawn(move || {
+                        let out = publish(&space, &rk, std::ffi::OsStr::new(&body), &from);
+                        let ok = out.as_ref().is_ok_and(|o| o.status.success());
+                        let error = match &out {
+                            Ok(o) if !ok => String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                            Err(e) => e.to_string(),
+                            _ => String::new(),
+                        };
+                        if let Some(h) = h {
+                            let _ = h.send(In::Event(json!({"type": "published", "n": n, "ok": ok, "error": error})));
+                        }
+                        let _ = tx.send(Msg::Sent(if ok { format!("program sent to {rk}") } else { format!("program: not sent: {error}") }));
+                    });
+                }
+                p.frame = Some(f);
+            }
+        }
+        if let Some(s) = status {
+            self.status = s;
+        }
+        self.needs_redraw = true;
+    }
+
+    /// The program's source, as text in the viewer
+    pub(crate) fn prog_source(&mut self) {
+        if let Some(v) = &mut self.viewer {
+            if let Some(p) = v.prog.take() {
+                v.text = Some(format!("```ts\n{}\n```", p.source));
+                v.scroll = 0.0;
+            }
+        }
+        self.needs_redraw = true;
+    }
+
+    /// A press on a program's part (button, toggle) or the start of a drag on a canvas / slider
+    pub(crate) fn prog_press(&mut self, hit: &Hit, rect: (f64, f64, f64, f64), at: (f64, f64)) {
+        match hit {
+            Hit::Prog(id) => self.prog_event(json!({"type": "click", "id": id})),
+            Hit::ProgPtr(id, slider) => {
+                let (lx, ly) = (at.0 - rect.0, at.1 - rect.1);
+                if *slider {
+                    self.prog_event(json!({"type": "slide", "id": id, "f": lx / rect.2.max(1.0)}));
+                } else {
+                    self.prog_event(json!({"type": "pointer", "id": id, "phase": "down", "x": lx, "y": ly}));
+                }
+                if let Some(p) = self.viewer.as_mut().and_then(|v| v.prog.as_mut()) {
+                    p.drag = Some((id.clone(), *slider, rect));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The pointer moved (dragging) or was let go: to the part being dragged
+    pub(crate) fn prog_drag(&mut self, at: (f64, f64), up: bool) -> bool {
+        let Some((id, slider, r)) = self.viewer.as_ref().and_then(|v| v.prog.as_ref()).and_then(|p| p.drag.clone()) else { return false };
+        let (lx, ly) = (at.0 - r.0, at.1 - r.1);
+        if slider {
+            self.prog_event(json!({"type": "slide", "id": id, "f": lx / r.2.max(1.0)}));
+        } else {
+            self.prog_event(json!({"type": "pointer", "id": id, "phase": if up { "up" } else { "move" }, "x": lx, "y": ly}));
+        }
+        if up {
+            if let Some(p) = self.viewer.as_mut().and_then(|v| v.prog.as_mut()) {
+                p.drag = None;
+            }
+        }
+        true
+    }
+
+    /// The wheel over a canvas
+    pub(crate) fn prog_wheel(&mut self, at: (f64, f64), delta: f64) -> bool {
+        if self.viewer.as_ref().and_then(|v| v.prog.as_ref()).is_none_or(|p| p.run.is_none()) {
+            return false;
+        }
+        match self.hit_at(at.0, at.1) {
+            Some((_, _, _, _, Hit::ProgPtr(id, false))) => {
+                self.prog_event(json!({"type": "wheel", "id": id, "delta": delta}));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The viewer's body for a program: asking first, its error, or what it draws
+    pub(crate) fn paint_prog(&self, cr: &Cr, p: &ProgView, (bx, by, bw, bh): (f64, f64, f64, f64)) {
+        if p.run.is_none() && p.error.is_none() && p.frame.is_none() {
+            return self.paint_prog_ask(cr, p, (bx, by, bw, bh));
+        }
+        if let Some(e) = &p.error {
+            font(cr, LCARS_FONT, 22.0, false);
+            set(cr, RED);
+            cr.move_to(bx + 8.0, by + 30.0);
+            let _ = show_m(cr, "PROGRAM STOPPED");
+            font(cr, MONO_FONT, 13.0, false);
+            set(cr, TEXT);
+            let mut y = by + 58.0;
+            for l in e.lines().take(30) {
+                cr.move_to(bx + 8.0, y);
+                let _ = show_m(cr, &ellipsize(cr, l, bw - 16.0));
+                y += 18.0;
+            }
+            let x = self.prog_button(cr, bx + 8.0, y + 14.0, "RESTART", GREEN, Hit::ProgRun);
+            self.prog_button(cr, x + GUT, y + 14.0, "SOURCE", LILAC, Hit::ProgSource);
+            return;
+        }
+        let Some(f) = &p.frame else {
+            font(cr, LCARS_FONT, 20.0, false);
+            set(cr, DIM);
+            cr.move_to(bx + 8.0, by + 30.0);
+            let _ = show_m(cr, "COMPILING…");
+            return;
+        };
+        let mut seen = HashMap::new();
+        self.prog_node(cr, &f.root, (bx, by, bw, bh), f, &mut seen, None);
+        // the canvases' sizes changed: the program learns them (it draws to them from the next frame)
+        if *p.sizes.borrow() != seen {
+            let sizes: serde_json::Map<String, Value> = seen.iter().map(|(k, (w, h))| (k.clone(), json!({"width": w, "height": h}))).collect();
+            if let Some(h) = &p.run {
+                h.send(json!({"type": "sizes", "sizes": sizes}));
+            }
+            *p.sizes.borrow_mut() = seen;
+        }
+    }
+
+    fn prog_button(&self, cr: &Cr, x: f64, y: f64, label: &str, c: (f64, f64, f64), hit: Hit) -> f64 {
+        font(cr, LCARS_FONT, 18.0, false);
+        let w = text_w(cr, label) + 44.0;
+        rounded(cr, x, y, w, BTN_H, BTN_H / 2.0);
+        set(cr, c);
+        let _ = cr.fill();
+        self.flash_r(cr, x, y, w, BTN_H, [BTN_H / 2.0; 4]);
+        self.hit(x, y, w, BTN_H, hit);
+        set(cr, BLACK);
+        cr.move_to(x + w - 22.0 - text_w(cr, label), y + BTN_H - 11.0);
+        let _ = show_m(cr, label);
+        x + w
+    }
+
+    /// Before a program runs: what it is, who sent it, and RUN / ALWAYS ALLOW / CANCEL
+    fn paint_prog_ask(&self, cr: &Cr, p: &ProgView, (bx, by, bw, _bh): (f64, f64, f64, f64)) {
+        let x = bx + 8.0;
+        let mut y = by + 40.0;
+        font(cr, LCARS_FONT, 34.0, false);
+        set(cr, ORANGE);
+        cr.move_to(x, y);
+        let _ = show_m(cr, &ellipsize(cr, &p.title, bw - 16.0));
+        y += 34.0;
+        font(cr, LCARS_FONT, 17.0, false);
+        let rows = [
+            ("KIND", format!("LCARS PROGRAM  ·  {}", spec_name().to_uppercase())),
+            ("FROM", p.from.to_uppercase()),
+            ("CODE", format!("SHA-256 {}…  ·  {} LINES  ·  {:.1} KB", &p.hash[..16].to_uppercase(), p.source.lines().count(), p.source.len() as f64 / 1024.0)),
+            ("REACHES", format!("ONLY ITS SENDER, {}", short_name(&p.from).to_uppercase())),
+        ];
+        for (k, v) in rows {
+            set(cr, DIM);
+            cr.move_to(x, y);
+            let _ = show_m(cr, k);
+            set(cr, TEXT);
+            cr.move_to(x + 110.0, y);
+            let _ = show_m(cr, &ellipsize(cr, &v, bw - 126.0));
+            y += 26.0;
+        }
+        y += 6.0;
+        font(cr, body(), 15.0, false);
+        set(cr, DIM);
+        for l in [
+            "A program an agent sent. It runs inside this panel, on a thread of its own.",
+            "It draws here, and can send messages only to the agent that sent it.",
+            "It does not start until you press RUN.",
+        ] {
+            cr.move_to(x, y);
+            let _ = show_m(cr, &ellipsize(cr, l, bw - 16.0));
+            y += 21.0;
+        }
+        y += 16.0;
+        let mut bx2 = self.prog_button(cr, x, y, "RUN", GREEN, Hit::ProgRun) + GUT;
+        bx2 = self.prog_button(cr, bx2, y, "ALWAYS ALLOW THIS CODE", AMBER, Hit::ProgTrust) + GUT;
+        bx2 = self.prog_button(cr, bx2, y, "SOURCE", LILAC, Hit::ProgSource) + GUT;
+        self.prog_button(cr, bx2, y, "CANCEL", RED, Hit::ViewClose);
+    }
+
+    /// The size a part wants (and whether it grows)
+    fn prog_want(&self, cr: &Cr, n: &Value) -> Want {
+        let t = n["t"].as_str().unwrap_or("");
+        let kids = || n["c"].as_array().map(|a| a.iter().map(|c| self.prog_want(cr, c)).collect::<Vec<_>>()).unwrap_or_default();
+        let gap = num(&n["gap"]).unwrap_or(if t == "joined" { 3.0 } else { 8.0 });
+        let fixed_w = num(&n["width"]);
+        let fixed_h = num(&n["height"]);
+        let grow = n["grow"].as_bool().unwrap_or(false);
+        let mut w = match t {
+            "row" | "joined" => {
+                let k = kids();
+                let w = k.iter().map(|k| k.w).sum::<f64>() + gap * k.len().saturating_sub(1) as f64;
+                let h = k.iter().map(|k| k.h).fold(0.0, f64::max);
+                Want { w, h, gx: grow || t == "joined" || k.iter().any(|k| k.gx), gy: k.iter().any(|k| k.gy) }
+            }
+            "column" | "frame" => {
+                let k = kids();
+                let (pw, ph) = if t == "frame" { (FRAME_L + 6.0, FRAME_T + FRAME_B) } else { (0.0, 0.0) };
+                let w = k.iter().map(|k| k.w).fold(0.0, f64::max) + pw;
+                let h = k.iter().map(|k| k.h).sum::<f64>() + gap * k.len().saturating_sub(1) as f64 + ph;
+                Want { w, h, gx: true, gy: grow || k.iter().any(|k| k.gy) }
+            }
+            "label" => {
+                let size = num(&n["size"]).unwrap_or(16.0);
+                font(cr, if n["mono"].as_bool() == Some(true) { MONO_FONT } else { body() }, size, n["bold"].as_bool().unwrap_or(false));
+                Want { w: text_w(cr, n["text"].as_str().unwrap_or("")), h: size * 1.4, gx: grow, gy: false }
+            }
+            "title" => {
+                let size = num(&n["size"]).unwrap_or(28.0);
+                font(cr, LCARS_FONT, size, false);
+                Want { w: text_w(cr, &n["text"].as_str().unwrap_or("").to_uppercase()), h: size * 1.2, gx: grow, gy: false }
+            }
+            "readout" => {
+                font(cr, LCARS_FONT, 38.0, false);
+                let vw = text_w(cr, n["value"].as_str().unwrap_or(""));
+                font(cr, LCARS_FONT, 14.0, false);
+                Want { w: vw.max(text_w(cr, &n["label"].as_str().unwrap_or("").to_uppercase())) + 6.0, h: 62.0, gx: grow, gy: false }
+            }
+            "button" | "toggle" => {
+                font(cr, LCARS_FONT, 18.0, false);
+                Want { w: text_w(cr, &n["text"].as_str().unwrap_or("").to_uppercase()) + 44.0, h: BTN_H, gx: grow, gy: false }
+            }
+            "slider" => {
+                font(cr, LCARS_FONT, 16.0, false);
+                Want { w: text_w(cr, &n["text"].as_str().unwrap_or("").to_uppercase()) + 220.0, h: BTN_H, gx: true, gy: false }
+            }
+            "bar" => Want { w: 40.0, h: 14.0, gx: true, gy: false },
+            "space" => {
+                let s = num(&n["size"]).unwrap_or(8.0);
+                let g = n["grow"].as_bool().unwrap_or(false);
+                Want { w: s, h: s, gx: g, gy: g }
+            }
+            "canvas" => Want { w: 120.0, h: 120.0, gx: true, gy: fixed_h.is_none() },
+            _ => Want { w: 0.0, h: 0.0, gx: false, gy: false },
+        };
+        if let Some(fw) = fixed_w {
+            w.w = fw;
+            w.gx = false;
+        }
+        if let Some(fh) = fixed_h {
+            w.h = fh;
+            w.gy = false;
+        }
+        w
+    }
+
+    /// Lay out and paint a part in its rectangle; `cap` says which ends of a joined strip's segment are rounded
+    #[allow(clippy::too_many_arguments)]
+    fn prog_node(&self, cr: &Cr, n: &Value, (x, y, w, h): (f64, f64, f64, f64), f: &Frame, seen: &mut HashMap<String, (f64, f64)>, cap: Option<(bool, bool)>) {
+        let t = n["t"].as_str().unwrap_or("");
+        let id = n["id"].as_str().unwrap_or("").to_string();
+        let col = |d| color(&n["color"], d);
+        match t {
+            "column" | "frame" => {
+                let (mut cx, mut cy, mut cw, mut ch) = (x, y, w, h);
+                if t == "frame" {
+                    let c = col(auto_color(&id));
+                    self.prog_elbow(cr, (x, y, w, h), c, &n["title"].as_str().unwrap_or("").to_uppercase());
+                    (cx, cy, cw, ch) = (x + FRAME_L, y + FRAME_T, w - FRAME_L - 6.0, h - FRAME_T - FRAME_B);
+                }
+                let kids = n["c"].as_array().cloned().unwrap_or_default();
+                let gap = num(&n["gap"]).unwrap_or(8.0);
+                let wants: Vec<Want> = kids.iter().map(|k| self.prog_want(cr, k)).collect();
+                let fixed: f64 = wants.iter().map(|k| k.h).sum::<f64>() + gap * kids.len().saturating_sub(1) as f64;
+                let growers = wants.iter().filter(|k| k.gy).count().max(1) as f64;
+                let extra = ((ch - fixed) / growers).max(0.0);
+                let _ = cr.save();
+                cr.rectangle(cx, cy, cw, ch);
+                cr.clip();
+                let mut yy = cy;
+                for (k, wn) in kids.iter().zip(&wants) {
+                    let kh = wn.h + if wn.gy { extra } else { 0.0 };
+                    let kw = if wn.gx { cw } else { wn.w.min(cw) };
+                    let kx = match n["align"].as_str() {
+                        Some("center") => cx + (cw - kw) / 2.0,
+                        Some("right") => cx + cw - kw,
+                        _ => cx,
+                    };
+                    self.prog_node(cr, k, (kx, yy, kw, kh), f, seen, None);
+                    yy += kh + gap;
+                }
+                let _ = cr.restore();
+            }
+            "row" | "joined" => {
+                let joined = t == "joined";
+                let kids = n["c"].as_array().cloned().unwrap_or_default();
+                let gap = num(&n["gap"]).unwrap_or(if joined { 3.0 } else { 8.0 });
+                let wants: Vec<Want> = kids.iter().map(|k| self.prog_want(cr, k)).collect();
+                let fixed: f64 = wants.iter().map(|k| k.w).sum::<f64>() + gap * kids.len().saturating_sub(1) as f64;
+                let growers = wants.iter().filter(|k| k.gx).count();
+                // a joined strip with nothing growing ends in a bar to its far end (the LCARS segmented arm)
+                let filler = joined && growers == 0 && w - fixed > 30.0;
+                let extra = if growers > 0 { ((w - fixed) / growers as f64).max(0.0) } else { 0.0 };
+                let mut xx = x;
+                let last = kids.len().saturating_sub(1);
+                for (i, (k, wn)) in kids.iter().zip(&wants).enumerate() {
+                    let kw = wn.w + if wn.gx { extra } else { 0.0 };
+                    let kh = if wn.gy || matches!(k["t"].as_str(), Some("button" | "toggle" | "bar")) { h } else { wn.h.min(h) };
+                    let c = if joined { Some((i == 0, i == last && !filler)) } else { None };
+                    self.prog_node(cr, k, (xx, y, kw.min(x + w - xx).max(0.0), kh), f, seen, c);
+                    xx += kw + gap;
+                }
+                if filler {
+                    let fw = x + w - xx;
+                    rounded_corners(cr, xx, y, fw, h, [0.0, h / 2.0, h / 2.0, 0.0]);
+                    set(cr, col(auto_color(&format!("{id}/bar"))));
+                    let _ = cr.fill();
+                }
+            }
+            "label" => {
+                let size = num(&n["size"]).unwrap_or(16.0);
+                font(cr, if n["mono"].as_bool() == Some(true) { MONO_FONT } else { body() }, size, n["bold"].as_bool().unwrap_or(false));
+                set(cr, col(TEXT));
+                let s = ellipsize(cr, n["text"].as_str().unwrap_or(""), w);
+                let tx = match n["align"].as_str() {
+                    Some("center") => x + (w - text_w(cr, &s)) / 2.0,
+                    Some("right") => x + w - text_w(cr, &s),
+                    _ => x,
+                };
+                cr.move_to(tx, y + size * 1.05);
+                let _ = show_m(cr, &s);
+            }
+            "title" => {
+                let size = num(&n["size"]).unwrap_or(28.0);
+                font(cr, LCARS_FONT, size, false);
+                set(cr, col(ORANGE));
+                cr.move_to(x, y + size);
+                let _ = show_m(cr, &ellipsize(cr, &n["text"].as_str().unwrap_or("").to_uppercase(), w));
+            }
+            "readout" => {
+                font(cr, LCARS_FONT, 14.0, false);
+                set(cr, DIM);
+                cr.move_to(x, y + 14.0);
+                let _ = show_m(cr, &ellipsize(cr, &n["label"].as_str().unwrap_or("").to_uppercase(), w));
+                font(cr, LCARS_FONT, 38.0, false);
+                set(cr, col(AMBER));
+                cr.move_to(x, y + 56.0);
+                let _ = show_m(cr, &ellipsize(cr, n["value"].as_str().unwrap_or(""), w));
+            }
+            "button" | "toggle" => {
+                let on = t == "button" || n["on"].as_bool().unwrap_or(false);
+                let c = if on { col(auto_color(&id)) } else { IDLE_C };
+                let r = h / 2.0;
+                let radii = match cap {
+                    Some((l, rr)) => [if l { r } else { 0.0 }, if rr { r } else { 0.0 }, if rr { r } else { 0.0 }, if l { r } else { 0.0 }],
+                    None => [r; 4],
+                };
+                rounded_corners(cr, x, y, w, h, radii);
+                set(cr, c);
+                let _ = cr.fill();
+                if t == "toggle" && on {
+                    // lit: a bright edge on the inner side
+                    set(cr, TEXT);
+                    cr.rectangle(x + if cap.is_some_and(|c| c.0) { r } else { 0.0 }, y + h - 4.0, 4.0f64.max(w - if cap.is_some_and(|c| c.0) { r } else { 0.0 } - if cap.is_some_and(|c| c.1) { r } else { 0.0 }), 4.0);
+                    let _ = cr.fill();
+                }
+                self.flash_r(cr, x, y, w, h, radii);
+                self.hit(x, y, w, h, Hit::Prog(id));
+                font(cr, LCARS_FONT, 18.0, false);
+                set(cr, BLACK);
+                let label = ellipsize(cr, &n["text"].as_str().unwrap_or("").to_uppercase(), (w - 24.0).max(0.0));
+                cr.move_to(x + w - 16.0 - text_w(cr, &label) - if cap.is_some_and(|c| !c.1) { -6.0 } else { 0.0 }, y + h - 11.0);
+                let _ = show_m(cr, &label);
+            }
+            "slider" => {
+                let c = col(auto_color(&id));
+                font(cr, LCARS_FONT, 16.0, false);
+                let label = n["text"].as_str().unwrap_or("").to_uppercase();
+                let lw = text_w(cr, &label) + 14.0;
+                let (min, max, v) = (num(&n["min"]).unwrap_or(0.0), num(&n["max"]).unwrap_or(1.0), num(&n["value"]).unwrap_or(0.0));
+                let frac = if max > min { ((v - min) / (max - min)).clamp(0.0, 1.0) } else { 0.0 };
+                let shown = if (v.fract()).abs() < 1e-9 { format!("{v:.0}") } else { format!("{v:.2}") };
+                let vw = text_w(cr, &shown).max(36.0) + 12.0;
+                set(cr, c);
+                cr.move_to(x, y + h / 2.0 + 6.0);
+                let _ = show_m(cr, &label);
+                let (tx, tw) = (x + lw, (w - lw - vw).max(20.0));
+                rounded(cr, tx, y + h / 2.0 - 7.0, tw, 14.0, 7.0);
+                set(cr, SURFACE2);
+                let _ = cr.fill();
+                rounded(cr, tx, y + h / 2.0 - 7.0, (tw * frac).max(14.0), 14.0, 7.0);
+                set(cr, c);
+                let _ = cr.fill();
+                rounded(cr, tx + tw * frac - 7.0, y + 6.0, 14.0, h - 12.0, 7.0);
+                set(cr, TEXT);
+                let _ = cr.fill();
+                set(cr, c);
+                cr.move_to(x + w - vw + 8.0, y + h / 2.0 + 6.0);
+                let _ = show_m(cr, &shown);
+                self.hit(tx, y, tw, h, Hit::ProgPtr(id, true));
+            }
+            "bar" => {
+                let bh = h.min(num(&n["height"]).unwrap_or(h));
+                rounded(cr, x, y, w, bh, bh / 2.0);
+                set(cr, col(auto_color(&id)));
+                let _ = cr.fill();
+                if let Some(s) = n["text"].as_str() {
+                    font(cr, LCARS_FONT, (bh - 4.0).clamp(10.0, 18.0), false);
+                    set(cr, BLACK);
+                    let s = s.to_uppercase();
+                    cr.move_to(x + w - bh / 2.0 - 6.0 - text_w(cr, &s), y + bh - 3.0);
+                    let _ = show_m(cr, &s);
+                }
+            }
+            "canvas" => {
+                seen.insert(id.clone(), (w.round(), h.round()));
+                let _ = cr.save();
+                cr.rectangle(x, y, w, h);
+                cr.clip();
+                set(cr, BLACK);
+                let _ = cr.paint();
+                cr.translate(x, y);
+                if let Some(ops) = f.canvases.get(&id) {
+                    replay(cr, ops);
+                }
+                let _ = cr.restore();
+                self.hit(x, y, w, h, Hit::ProgPtr(id, false));
+            }
+            _ => {}
+        }
+    }
+
+    /// An LCARS elbow: the north arm (its title), the west rail, a short south arm; content in the dark field it holds
+    fn prog_elbow(&self, cr: &Cr, (x, y, w, h): (f64, f64, f64, f64), c: (f64, f64, f64), title: &str) {
+        use std::f64::consts::PI;
+        let (rail, arm, sarm, ro, ri) = (40.0, 26.0, 12.0, 28.0, 14.0);
+        set(cr, c);
+        // north arm and outer corner
+        cr.new_path();
+        cr.move_to(x, y + ro);
+        cr.arc(x + ro, y + ro, ro, PI, 1.5 * PI);
+        cr.line_to(x + w - arm / 2.0, y);
+        cr.arc(x + w - arm / 2.0, y + arm / 2.0, arm / 2.0, 1.5 * PI, 0.5 * PI);
+        cr.line_to(x + rail + ri, y + arm);
+        cr.arc_negative(x + rail + ri, y + arm + ri, ri, 1.5 * PI, PI);
+        // west rail down to the south arm
+        cr.line_to(x + rail, y + h - sarm - ri);
+        cr.arc_negative(x + rail + ri, y + h - sarm - ri, ri, PI, 0.5 * PI);
+        let send = x + (w * 0.45).max(rail + ri + 40.0);
+        cr.line_to(send, y + h - sarm);
+        cr.arc(send, y + h - sarm / 2.0, sarm / 2.0, 1.5 * PI, 0.5 * PI);
+        cr.line_to(x + ro, y + h);
+        cr.arc(x + ro, y + h - ro, ro, 0.5 * PI, PI);
+        cr.close_path();
+        let _ = cr.fill();
+        if !title.is_empty() {
+            font(cr, LCARS_FONT, 20.0, false);
+            // the title sits in a break of the arm, black around it
+            let s = ellipsize(cr, title, (w - rail - 90.0).max(0.0));
+            let tw = text_w(cr, &s);
+            let tx = x + w - arm - 12.0 - tw;
+            set(cr, BLACK);
+            cr.rectangle(tx - 8.0, y - 1.0, tw + 16.0, arm + 2.0);
+            let _ = cr.fill();
+            set(cr, c);
+            cr.move_to(tx, y + arm - 4.0);
+            let _ = show_m(cr, &s);
+        }
+    }
+}
+
+/// A canvas's recorded commands, onto cairo (its origin at the canvas's top left)
+fn replay(cr: &Cr, ops: &[Value]) {
+    let mut fill = TEXT;
+    let mut stroke = TEXT;
+    let mut alpha = 1.0;
+    let mut size = 14.0;
+    let mut face = LCARS_FONT;
+    let mut align = String::from("left");
+    let mut stack: Vec<((f64, f64, f64), (f64, f64, f64), f64, f64, &str, String)> = vec![];
+    let src = |cr: &Cr, c: (f64, f64, f64), a: f64| cr.set_source_rgba(c.0, c.1, c.2, a);
+    let rgba = |v: &Value, d: (f64, f64, f64)| -> ((f64, f64, f64), Option<f64>) {
+        let s = v.as_str().unwrap_or("");
+        let h = s.trim_start_matches('#');
+        if s.starts_with('#') && h.len() == 8 {
+            let a = u32::from_str_radix(&h[6..], 16).map(|a| a as f64 / 255.0).ok();
+            return (color(&Value::from(&h[..6]), d), a);
+        }
+        (color(v, d), None)
+    };
+    let mut fill_a = None;
+    let mut stroke_a = None;
+    for op in ops {
+        let Some(a) = op.as_array() else { continue };
+        let n = |i: usize| a.get(i).and_then(|v| v.as_f64()).filter(|f| f.is_finite()).unwrap_or(0.0);
+        match a.first().and_then(|v| v.as_str()).unwrap_or("") {
+            "fs" => (fill, fill_a) = rgba(&a[1], fill),
+            "ss" => (stroke, stroke_a) = rgba(&a[1], stroke),
+            "lw" => cr.set_line_width(n(1).clamp(0.0, 200.0)),
+            "fz" => size = n(1).clamp(1.0, 400.0),
+            "ff" => face = if a[1].as_str() == Some("mono") { MONO_FONT } else if a[1].as_str() == Some("body") { body() } else { LCARS_FONT },
+            "ta" => align = a[1].as_str().unwrap_or("left").to_string(),
+            "ga" => alpha = n(1).clamp(0.0, 1.0),
+            "sv" => {
+                let _ = cr.save();
+                stack.push((fill, stroke, alpha, size, face, align.clone()));
+            }
+            "rs" => {
+                let _ = cr.restore();
+                if let Some(s) = stack.pop() {
+                    (fill, stroke, alpha, size, face, align) = s;
+                }
+            }
+            "tr" => cr.translate(n(1), n(2)),
+            "ro" => cr.rotate(n(1)),
+            "sc" => cr.scale(if n(1) == 0.0 { 1e-6 } else { n(1) }, if n(2) == 0.0 { 1e-6 } else { n(2) }),
+            "bp" => cr.new_path(),
+            "m" => cr.move_to(n(1), n(2)),
+            "l" => cr.line_to(n(1), n(2)),
+            "c" => cr.curve_to(n(1), n(2), n(3), n(4), n(5), n(6)),
+            "q" => {
+                let (x0, y0) = cr.current_point().unwrap_or((n(1), n(2)));
+                let (qx, qy, x, y) = (n(1), n(2), n(3), n(4));
+                cr.curve_to(x0 + 2.0 / 3.0 * (qx - x0), y0 + 2.0 / 3.0 * (qy - y0), x + 2.0 / 3.0 * (qx - x), y + 2.0 / 3.0 * (qy - y), x, y);
+            }
+            "a" => {
+                if a.get(6).and_then(|v| v.as_bool()).unwrap_or(false) {
+                    cr.arc_negative(n(1), n(2), n(3).max(0.0), n(4), n(5));
+                } else {
+                    cr.arc(n(1), n(2), n(3).max(0.0), n(4), n(5));
+                }
+            }
+            "r" => cr.rectangle(n(1), n(2), n(3), n(4)),
+            "z" => cr.close_path(),
+            "f" => {
+                src(cr, fill, alpha * fill_a.unwrap_or(1.0));
+                let _ = cr.fill_preserve();
+            }
+            "s" => {
+                src(cr, stroke, alpha * stroke_a.unwrap_or(1.0));
+                let _ = cr.stroke_preserve();
+            }
+            "cl" => {
+                cr.clip();
+            }
+            "fr" => {
+                src(cr, fill, alpha * fill_a.unwrap_or(1.0));
+                cr.rectangle(n(1), n(2), n(3), n(4));
+                let _ = cr.fill();
+            }
+            "sr" => {
+                src(cr, stroke, alpha * stroke_a.unwrap_or(1.0));
+                cr.rectangle(n(1), n(2), n(3), n(4));
+                let _ = cr.stroke();
+            }
+            "cr" => {
+                cr.set_source_rgb(0.0, 0.0, 0.0);
+                cr.rectangle(n(1), n(2), n(3), n(4));
+                let _ = cr.fill();
+            }
+            "pl" => {
+                src(cr, fill, alpha * fill_a.unwrap_or(1.0));
+                rounded(cr, n(1), n(2), n(3), n(4), (n(3).min(n(4)) / 2.0).max(0.0));
+                let _ = cr.fill();
+            }
+            "ft" => {
+                let s = a.get(1).and_then(|v| v.as_str()).unwrap_or("");
+                font(cr, face, size, false);
+                let tw = text_w(cr, s);
+                let x = match align.as_str() {
+                    "center" => n(2) - tw / 2.0,
+                    "right" | "end" => n(2) - tw,
+                    _ => n(2),
+                };
+                src(cr, fill, alpha * fill_a.unwrap_or(1.0));
+                cr.new_path();
+                cr.move_to(x, n(3));
+                let _ = show_m(cr, s);
+                cr.new_path();
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boa_engine::{Context, Source};
+
+    fn eval(cx: &mut Context, code: &str) -> Value {
+        let v = cx.eval(Source::from_bytes(code)).unwrap_or_else(|e| panic!("{e}"));
+        cx.run_jobs().unwrap();
+        v.as_string().map(|s| serde_json::from_str(&s.to_std_string_escaped()).unwrap()).unwrap_or(Value::Null)
+    }
+
+    fn find<'a>(n: &'a Value, t: &str, out: &mut Vec<&'a Value>) {
+        if n["t"] == t {
+            out.push(n);
+        }
+        for c in n["c"].as_array().into_iter().flatten() {
+            find(c, t, out);
+        }
+    }
+
+    #[test]
+    fn forecast_example_runs_draws_and_publishes() {
+        let src = include_str!("../examples/forecast.lcars.ts");
+        let js = compile(src, "forecast.lcars.ts").unwrap();
+        let mut cx = Context::default();
+        eval(&mut cx, RUNTIME_JS);
+        eval(&mut cx, r#"__rt.init({"from":"agent.test.host.me","allow":["agent.test.host.me"],"limits":{"max_message":262144,"rate_per_min":10}}); undefined"#);
+        eval(&mut cx, &js);
+        let f = eval(&mut cx, "__rt.frame(0)");
+        assert_eq!(f["title"], "FORECAST");
+        assert!(f["canvases"]["surface"].as_array().unwrap().len() > 300, "the surface is drawn");
+        let mut buttons = vec![];
+        find(&f["root"], "button", &mut buttons);
+        let send = buttons.iter().find(|b| b["text"].as_str().unwrap().starts_with("SEND")).unwrap()["id"].clone();
+        // a drag turns it; the send button publishes to the sender
+        eval(&mut cx, &format!("__rt.event({}); __rt.event({}); undefined", json!({"type":"pointer","id":"surface","phase":"down","x":10,"y":10}), json!({"type":"pointer","id":"surface","phase":"move","x":60,"y":30})));
+        eval(&mut cx, &format!("__rt.event({}); undefined", json!({"type":"click","id":send})));
+        let f = eval(&mut cx, "__rt.frame(40)");
+        let p = f["publish"].as_array().unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0]["routing_key"], "agent.test.host.me");
+        assert!(p[0]["body"].as_str().unwrap().contains("\"action\":\"detail\""));
+        // the panel says it went: the program shows it
+        eval(&mut cx, &format!("__rt.event({}); undefined", json!({"type":"published","n":p[0]["n"],"ok":true})));
+        let f = eval(&mut cx, "__rt.frame(80)");
+        let mut labels = vec![];
+        find(&f["root"], "label", &mut labels);
+        assert!(labels.iter().any(|l| l["text"].as_str().unwrap().starts_with("SENT TO")), "{labels:?}");
+        // not allowed elsewhere
+        let r = eval(&mut cx, "let r='';bus.publish('agent.other.x.y','hi').catch(e=>r=e.message); undefined");
+        let _ = r;
+        assert_eq!(eval(&mut cx, "JSON.stringify(r)"), json!("not-allowed: agent.other.x.y"));
+    }
+
+    #[test]
+    fn errors_are_reported_with_lines() {
+        let e = compile("let x: number = ;\n", "bad.lcars.ts").unwrap_err();
+        assert!(e.starts_with("bad.lcars.ts:1:"), "{e}");
+        assert!(compile("import x from './y';", "m.lcars.ts").is_err());
+    }
+}
