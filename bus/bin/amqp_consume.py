@@ -394,9 +394,17 @@ def consume(name, pid, key, log, ready, bind=None):
     c.expect(50, 21)
     c.method(1, 60, 20, struct.pack(">H", 0) + shortstr(name) + shortstr("inbox") + b"\x00" + table({}))  # basic.consume, acked
     c.expect(60, 21)
+    # channel 2 asks every 30 s whether the inbox is still there (passive declare): a node lost with the queue on it
+    # may leave this consumer connected to nothing, without a basic.cancel; a 404 closes channel 2 and we redeclare
+    c.method(2, 20, 10, shortstr(""))
+    c.expect(20, 11)
     open(ready, "w").write(node + "\n")
+    checked = time.time()
     while alive(pid):
         c.heartbeat()
+        if time.time() - checked > 30:
+            checked = time.time()
+            c.method(2, 50, 10, struct.pack(">H", 0) + shortstr(name) + bytes([0b00000001]) + table({}))
         f = c.frame()
         if f is None:
             continue
@@ -460,6 +468,8 @@ def consume(name, pid, key, log, ready, bind=None):
                 with open(log, "a") as f:
                     f.write(json.dumps(rec) + "\n")
             c.method(1, 60, 80, struct.pack(">QB", tag, 0))  # basic.ack
+        elif (cls, mid) == (20, 40) and ch == 2:
+            raise IOError(f"the inbox is gone ({r.u16()} {r.shortstr()}); declaring it again")
         elif (cls, mid) in ((10, 50), (20, 40), (60, 30)):
             raise IOError("the broker closed the channel")
     try:
