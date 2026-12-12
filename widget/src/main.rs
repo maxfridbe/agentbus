@@ -11,6 +11,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod md;
+mod swipe;
 /// LCARS TypeScript programs an agent sends (specs/lcars-ts.md)
 #[cfg(linux_desk)]
 mod prog;
@@ -659,6 +660,8 @@ enum Hit {
     KeyEnter,
     /// caps lock; the caret one character left or right
     KeyCaps,
+    /// one of the other words a swipe may have meant: in place of the one it put in
+    SwipeAlt(usize),
     KeyLeft,
     KeyRight,
     /// hold to talk: speech to text (sttme) into the line while held, transcribed when let go
@@ -987,6 +990,8 @@ enum Finger {
     Held,
     /// a box being drawn round what is wrong in a QA picture
     Mark,
+    /// drawn across the keyboard's letters: a word (or, not moving off its key, a tap on it)
+    Swipe,
 }
 
 /// TALK held: pw-record writing the microphone to the reader thread, which conditions it, keeps it and drives the trace
@@ -1864,6 +1869,11 @@ struct App {
     /// letter), the symbols page
     osk: bool,
     osk_shift: bool,
+    /// swipe typing on that keyboard: the path being drawn (design px), the word it put in the line (where), and the
+    /// other words it may have been (shown in place of the number row until the next key)
+    swipe: Option<Vec<(f64, f64)>>,
+    swipe_word: Option<(usize, usize)>,
+    swipe_alts: Vec<String>,
     /// the keyboard is on the panel (the caret shows, the placeholder goes)
     kb_focus: bool,
     /// LCARS: the west rail's width (the drag handle between it and the messages moves it); kept in the settings
@@ -2171,6 +2181,102 @@ impl App {
         iy
     }
 
+    /// The keyboard's letter keys as they were drawn: (letter, x, y, w, h)
+    fn osk_letters(&self) -> Vec<(char, f64, f64, f64, f64)> {
+        self.hits
+            .borrow()
+            .iter()
+            .filter_map(|(x, y, w, h, hit)| match hit {
+                Hit::Key(k) if k.len() == 1 && k.as_bytes()[0].is_ascii_lowercase() => Some((k.as_bytes()[0] as char, *x, *y, *w, *h)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A swipe can start here: the keyboard is up and this is one of its letters
+    fn swipe_starts(&self, dx: f64, dy: f64) -> bool {
+        self.osk && self.hit_at(dx, dy).is_some_and(|h| matches!(&h.4, Hit::Key(k) if k.len() == 1 && k.as_bytes()[0].is_ascii_lowercase()))
+    }
+
+    /// The finger (or button) let go: a word from the path, or, if it never left its key, that key typed
+    fn swipe_end(&mut self) {
+        let Some(path) = self.swipe.take() else { return };
+        let keys = self.osk_letters();
+        let kw = keys.first().map(|k| k.3).unwrap_or(40.0);
+        let start = path[0];
+        let moved = path.iter().any(|p| ((p.0 - start.0).powi(2) + (p.1 - start.1).powi(2)).sqrt() > kw * 0.75);
+        self.light(None);
+        self.needs_redraw = true;
+        if !moved {
+            if let Some((_, _, _, _, Hit::Key(k))) = self.hit_at(start.0, start.1) {
+                self.swipe_alts.clear();
+                self.swipe_word = None;
+                let t = self.osk_char(&k);
+                self.osk_edit(|a| a.insert(&t));
+                self.osk_shift = false;
+                play(Snd::KeyLetter);
+            }
+            return;
+        }
+        let centres: Vec<(char, f64, f64)> = keys.iter().map(|(c, x, y, w, h)| (*c, x + w / 2.0, y + h / 2.0)).collect();
+        let words = swipe::decode(&path, &centres, kw + OSK_GAP, 5);
+        let Some(first) = words.first().cloned() else {
+            play(Snd::Denied);
+            self.status = "no word for that swipe".into();
+            return;
+        };
+        self.swipe_alts = words[1..].to_vec();
+        self.swipe_put(&first);
+        play(Snd::KeyLetter);
+    }
+
+    /// A swiped word into the line: a space before it if it needs one, one after; Shift capitalises it, CAPS shouts it
+    fn swipe_put(&mut self, w: &str) {
+        let w = if self.osk_caps {
+            w.to_uppercase()
+        } else if self.osk_shift {
+            let mut c = w.chars();
+            c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+        } else {
+            w.to_string()
+        };
+        self.osk_shift = false;
+        self.osk_edit(|a| {
+            let c = a.caret.min(a.input.len());
+            let sp = a.input[..c].chars().last().is_some_and(|ch| !ch.is_whitespace() && !"([{\"'".contains(ch));
+            let at = c + if sp { 1 } else { 0 };
+            a.insert(&format!("{}{w} ", if sp { " " } else { "" }));
+            a.swipe_word = Some((at, at + w.len()));
+        });
+        self.needs_redraw = true;
+    }
+
+    /// One of the other words for the last swipe, in place of the one it put in (that one joins the others)
+    fn swipe_alt(&mut self, i: usize) {
+        let (Some((a, b)), Some(alt)) = (self.swipe_word, self.swipe_alts.get(i).cloned()) else { return };
+        self.osk_edit(|app| {
+            if b > app.input.len() || !app.input.is_char_boundary(a) || !app.input.is_char_boundary(b) {
+                return;
+            }
+            let old = app.input[a..b].to_string();
+            // (in the case it was put in)
+            let alt = if old.chars().all(|c| !c.is_lowercase()) && old.len() > 1 {
+                alt.to_uppercase()
+            } else if old.chars().next().is_some_and(char::is_uppercase) {
+                let mut c = alt.chars();
+                c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+            } else {
+                alt.clone()
+            };
+            app.input.replace_range(a..b, &alt);
+            app.caret = (a + alt.len() + 1).min(app.input.len());
+            app.swipe_word = Some((a, a + alt.len()));
+            app.swipe_alts[i] = old.to_lowercase();
+        });
+        play(Snd::KeyLetter);
+        self.needs_redraw = true;
+    }
+
     fn osk_h(&self) -> f64 {
         if self.osk { 5.0 * (OSK_KEY + OSK_GAP) + 10.0 } else { 0.0 }
     }
@@ -2209,7 +2315,38 @@ impl App {
         row4.push((">", Some(Hit::KeyRight), 1.0, AMBER));
         let unit = (w - 14.0 * OSK_GAP) / 15.0;
         let mut ky = y + 6.0;
-        for row in [row0, row1, row2, row3, row4] {
+        for (ri, row) in [row0, row1, row2, row3, row4].into_iter().enumerate() {
+            // after a swipe: the other words it may have been, where the numbers were (BKSP stays)
+            if ri == 0 && !self.swipe_alts.is_empty() {
+                let bk = 2.0 * unit;
+                let n = self.swipe_alts.len().min(4);
+                let aw = (w - bk - n as f64 * OSK_GAP) / n as f64;
+                for (i, alt) in self.swipe_alts.iter().take(n).enumerate() {
+                    let ax = x + i as f64 * (aw + OSK_GAP);
+                    rounded(cr, ax, ky, aw, OSK_KEY, 16.0);
+                    set(cr, GREEN);
+                    let _ = cr.fill();
+                    self.flash_r(cr, ax, ky, aw, OSK_KEY, [16.0; 4]);
+                    font(cr, LCARS_FONT, 22.0, false);
+                    set(cr, BLACK);
+                    let t = ellipsize(cr, &alt.to_uppercase(), aw - 16.0);
+                    cr.move_to(ax + (aw - text_w(cr, &t)) / 2.0, ky + OSK_KEY / 2.0 + 8.0);
+                    let _ = show_m(cr, &t);
+                    self.hit(ax, ky, aw, OSK_KEY, Hit::SwipeAlt(i));
+                }
+                let bx = x + w - bk;
+                rounded(cr, bx, ky, bk, OSK_KEY, 16.0);
+                set(cr, RED);
+                let _ = cr.fill();
+                self.flash_r(cr, bx, ky, bk, OSK_KEY, [16.0; 4]);
+                font(cr, LCARS_FONT, 17.0, false);
+                set(cr, BLACK);
+                cr.move_to(bx + bk - 8.0 - text_w(cr, "BKSP"), ky + OSK_KEY - 8.0);
+                let _ = show_m(cr, "BKSP");
+                self.hit(bx, ky, bk, OSK_KEY, Hit::KeyBack);
+                ky += OSK_KEY + OSK_GAP;
+                continue;
+            }
             let n = row.len() as f64;
             let units: f64 = row.iter().map(|k| k.2).sum();
             // the row's keys share the width exactly (the gaps between them included)
@@ -2250,6 +2387,18 @@ impl App {
                 kx += kw + OSK_GAP;
             }
             ky += OSK_KEY + OSK_GAP;
+        }
+        // a swipe being drawn: its trail over the keys
+        if let Some(path) = self.swipe.as_ref().filter(|p| p.len() > 1) {
+            cr.set_line_cap(cairo::LineCap::Round);
+            cr.set_line_join(cairo::LineJoin::Round);
+            cr.set_source_rgba(TEXT.0, TEXT.1, TEXT.2, 0.75);
+            cr.set_line_width(7.0);
+            cr.move_to(path[0].0, path[0].1);
+            for p in &path[1..] {
+                cr.line_to(p.0, p.1);
+            }
+            let _ = cr.stroke();
         }
     }
 
@@ -2469,6 +2618,8 @@ impl App {
 
     /// A held key's action again (BKSP, the caret)
     fn key_action(&mut self, hit: &Hit) {
+        self.swipe_alts.clear();
+        self.swipe_word = None;
         self.osk_edit(|app| match hit {
             Hit::KeyBack => app.backspace(),
             Hit::KeyLeft => app.caret = app.prev_boundary(app.caret.min(app.input.len())),
@@ -2873,7 +3024,10 @@ impl App {
                 self.osk = !self.osk;
                 self.osk_shift = false;
             }
+            Some(Hit::SwipeAlt(i)) => self.swipe_alt(i),
             Some(Hit::Key(k)) => {
+                self.swipe_alts.clear();
+                self.swipe_word = None;
                 let t = self.osk_char(&k);
                 self.osk_edit(|a| a.insert(&t));
                 self.osk_shift = false;
@@ -7199,6 +7353,13 @@ impl App {
                 }
             }
         }
+        if self.swipe_starts(dx, dy) {
+            self.swipe = Some(vec![(dx, dy)]);
+            self.light(self.hit_at(dx, dy).map(|(hx, hy, hw, hh, _)| (hx, hy, hw, hh)));
+            self.finger = Some((id, pos, pos, Finger::Swipe));
+            self.needs_redraw = true;
+            return;
+        }
         let hit = self.hit_at(dx, dy);
         if let Some((hx, hy, hw, hh, Hit::Talk)) = hit {
             self.start_talk((hx, hy, hw, hh));
@@ -7231,6 +7392,7 @@ impl App {
                 save_rail(self.rail_w);
             }
             Finger::Talk => self.stop_talk(),
+            Finger::Swipe => self.swipe_end(),
             Finger::Drag => self.light(None),
             Finger::Held => {
                 self.repeat = None;
@@ -7282,6 +7444,13 @@ impl App {
             }
             Finger::Talk => Finger::Talk,
             Finger::Held => Finger::Held,
+            Finger::Swipe => {
+                if let Some(p) = &mut self.swipe {
+                    p.push((pos.0 / self.zoom, pos.1 / self.zoom));
+                }
+                self.needs_redraw = true;
+                Finger::Swipe
+            }
             Finger::Mark => {
                 let (dx, dy) = (self.fill_lx(pos.0 / self.zoom), pos.1 / self.zoom);
                 let (ox, oy, k, iw, ih) = self.mark_xf.get();
@@ -7434,6 +7603,27 @@ impl App {
             }
             Ptr::Release if self.prog_drag((dx, dy), true) => {
                 self.light(None);
+                return cursor;
+            }
+            _ => {}
+        }
+        // swipe typing: pressed on a letter, the path follows until let go
+        match kind {
+            Ptr::Press if self.swipe_starts(dx, dy) => {
+                self.swipe = Some(vec![(dx, dy)]);
+                self.light(self.hit_at(dx, dy).map(|(hx, hy, hw, hh, _)| (hx, hy, hw, hh)));
+                self.needs_redraw = true;
+                return cursor;
+            }
+            Ptr::Motion if self.swipe.is_some() => {
+                if let Some(p) = &mut self.swipe {
+                    p.push((dx, dy));
+                }
+                self.needs_redraw = true;
+                return cursor;
+            }
+            Ptr::Release if self.swipe.is_some() => {
+                self.swipe_end();
                 return cursor;
             }
             _ => {}
@@ -7979,6 +8169,9 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
         sttme: find_sttme(),
         osk: false,
         osk_shift: false,
+        swipe: None,
+        swipe_word: None,
+        swipe_alts: vec![],
         kb_focus: false,
         rail_w: load_rail(),
         rail_scroll: 0.0,
@@ -8165,6 +8358,31 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
             let cr = Cr::new(&surf).expect("cr");
             cr.scale(k as f64 * app.zoom, k as f64 * app.zoom);
             app.prog_snapshot(&cr);
+        }
+        // --swipe WORDS: each drawn across the on-screen keyboard (through the pointer, as a hand would), what the line
+        // got printed; --swipe-hold: the last one left mid-stroke (its trail shows)
+        if let Some(words) = std::env::args().position(|a| a == "--swipe").and_then(|j| std::env::args().nth(j + 1)) {
+            let hold = std::env::args().any(|a| a == "--swipe-hold");
+            let list: Vec<&str> = words.split(',').collect();
+            for (wi, w) in list.iter().enumerate() {
+                let _ = app.panel_picture();
+                let keys = app.osk_letters();
+                let at = |c: char| keys.iter().find(|k| k.0 == c).map(|k| (k.1 + k.3 / 2.0 + 7.0, k.2 + k.4 / 2.0 - 5.0));
+                let pts: Vec<(f64, f64)> = w.chars().filter_map(at).collect();
+                let z = app.zoom;
+                let last = wi + 1 == list.len();
+                app.pointer_event(Ptr::Press, (pts[0].0 * z, pts[0].1 * z));
+                for p in pts.windows(2) {
+                    for k in 1..=8 {
+                        let t = k as f64 / 8.0;
+                        app.pointer_event(Ptr::Motion, ((p[0].0 + (p[1].0 - p[0].0) * t) * z, (p[0].1 + (p[1].1 - p[0].1) * t) * z));
+                    }
+                }
+                if !(hold && last) {
+                    app.pointer_event(Ptr::Release, (pts[pts.len() - 1].0 * z, pts[pts.len() - 1].1 * z));
+                }
+                eprintln!("swipe {w}: line {:?}  others {:?}", app.input, app.swipe_alts);
+            }
         }
         let t0 = std::time::Instant::now();
         let mut pic = app.panel_picture();
