@@ -2,7 +2,7 @@
 # agy_statusline.sh - Antigravity CLI (agy) status line + agent bus title sync.
 # Shows model, context bar, weekly quota bar (gemini-weekly / 3p-weekly), session name, cwd (+ git branch), and disk.
 # One line when it fits terminal_width, two lines otherwise.
-# Keeps the agent bus inbox synced with the conversation's title via rename.sh.
+# Shows the agent bus inbox's name (set by the user in the panel).
 set -uo pipefail
 
 input="$(cat)"
@@ -121,16 +121,8 @@ fi
 if [ -n "$agent_pid" ]; then
   cur_inbox="$(cat "$inbox_dir/pid-$agent_pid" 2>/dev/null || true)"
   cur_title="$(cat "$inbox_dir/title-$agent_pid" 2>/dev/null || true)"
-  if [ -n "$title_slug" ] && [ "$conv_title" != "$cur_title" ] && [ -x "$HOME/.config/rabbitmq/bin/rename.sh" ]; then
-    lock_dir="/tmp/agy-rename-lock-${agent_pid}"
-    if mkdir "$lock_dir" 2>/dev/null; then
-      (
-        trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
-        "$HOME/.config/rabbitmq/bin/rename.sh" --pid "$agent_pid" --title "$conv_title" "$title_slug" >/dev/null 2>&1 || true
-      ) </dev/null >/dev/null 2>&1 &
-    fi
-    session="$title_slug"
-  elif [ -n "$cur_inbox" ]; then
+  # (the conversation's title no longer renames the inbox: the user names agents in the panel, NAME)
+  if [ -n "$cur_inbox" ]; then
     # (v2: the inbox's alias; a v1 inbox's last word)
     session="$(cat "$inbox_dir/alias-$cur_inbox" 2>/dev/null || true)"
     [ -n "$session" ] || session="${cur_inbox##*.}"

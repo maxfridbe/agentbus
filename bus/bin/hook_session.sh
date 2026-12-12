@@ -33,10 +33,8 @@ if [ -z "$name" ]; then
   if [ -n "$name" ]; then
     if [ -n "$title" ]; then echo "$title" > "$RMQ_INBOX_DIR/title-$agent"; else rm -f "$RMQ_INBOX_DIR/title-$agent"; fi
   fi
-elif [ -n "$title" ]; then
-  # kept its inbox, but renamed since
-  "$RMQ_DIR/bin/rename.sh" --pid "$agent" --title "$title" "$title" >/dev/null 2>&1 && name="$(cat "$RMQ_INBOX_DIR/pid-$agent")"
 fi
+# (a session's title no longer renames it: the user names agents in the panel, NAME)
 if [ -z "$name" ]; then
   echo "Agent bus: no inbox (no RabbitMQ node answered; see ~/.config/rabbitmq/README.md)."
   exit 0

@@ -88,7 +88,7 @@ fn declare(space: &str, name: &str, binding: &str) -> Result<(), String> {
     api(space, "POST", &format!("/bindings/{vh}/e/agents/q/{name}"), Some(&serde_json::json!({"routing_key": binding})))?;
     // v2: the panel's own inbox is called by its host's name and says what it can receive (each spec kept on the broker)
     if name == binding && name.starts_with("panel.") {
-        let mut keys = vec![format!("{name}.alias.{}", host_label())];
+        let mut keys = vec![format!("{name}.alias.{}", crate::panel_alias())];
         for (kind, spec) in crate::receive_kinds() {
             let sha = hex(&Sha256::digest(spec.as_bytes()));
             let _ = api(space, "PUT", &format!("/queues/{vh}/spec.{kind}"), Some(&serde_json::json!({"durable": true, "auto_delete": false,
@@ -221,6 +221,30 @@ fn matches(pattern: &[&str], name: &[&str]) -> bool {
 
 /// pubsub_pub.sh: the text, or a file's contents, signed, to every inbox the pattern matches, and once to the history
 pub(crate) fn publish(space: &str, pattern: &str, what: &OsStr, from: &str) -> Output {
+    publish_as(space, pattern, what, from, None)
+}
+
+/// This panel's name changed: its alias binding moved (its queue is not exclusive here: the API can bind it)
+pub(crate) fn realias(space: &str, name: &str, word: &str) {
+    let vh = space_vhost(space);
+    let pre = format!("{name}.alias.");
+    let old: Vec<String> = api(space, "GET", &format!("/bindings/{vh}/e/agents/q/{name}"), None)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter(|b| b["routing_key"].as_str().is_some_and(|k| k.starts_with(&pre)))
+        .filter_map(|b| b["properties_key"].as_str().map(String::from))
+        .collect();
+    if api(space, "POST", &format!("/bindings/{vh}/e/agents/q/{name}"), Some(&serde_json::json!({"routing_key": format!("{pre}{word}")}))).is_ok() {
+        for pk in old.iter().filter(|pk| **pk != format!("{pre}{word}")) {
+            let _ = api(space, "DELETE", &format!("/bindings/{vh}/e/agents/q/{name}/{pk}"), None);
+        }
+    }
+}
+
+/// The same, as a kind of its own when given (set-alias)
+pub(crate) fn publish_as(space: &str, pattern: &str, what: &OsStr, from: &str, as_kind: Option<&str>) -> Output {
     let done = |ok: bool, out: String, err: String| Output { status: ExitStatus::from_raw(if ok { 0 } else if cfg!(unix) { 256 } else { 1 }), stdout: out.into_bytes(), stderr: err.into_bytes() };
     let fail = |e: String| done(false, String::new(), e);
     let path = std::path::Path::new(what);
@@ -232,6 +256,7 @@ pub(crate) fn publish(space: &str, pattern: &str, what: &OsStr, from: &str) -> O
     } else {
         (what.to_string_lossy().into_owned().into_bytes(), "text".to_string())
     };
+    let kind = as_kind.map(String::from).unwrap_or(kind);
     let Some(key) = signing_key(space) else { return fail("no signing key: the bus is not set up on this machine".into()) };
     let (payload, encoding) = match std::str::from_utf8(&body) {
         Ok(t) if !t.chars().any(|c| c.is_control() && !"\t\r\n".contains(c)) => (t.to_string(), "string"),
@@ -268,7 +293,7 @@ pub(crate) fn publish(space: &str, pattern: &str, what: &OsStr, from: &str) -> O
             targets = reach(&format!("{pattern}.*"));
         }
     }
-    let from_alias = if from == crate::panel_queue() { host_label() } else { crate::alias_of(from).unwrap_or_default() };
+    let from_alias = if from == crate::panel_queue() { crate::panel_alias() } else { crate::alias_of(from).unwrap_or_default() };
     let ts = (now_secs() as i64).to_string();
     let send = |routing_key: &str| {
         let mut headers = serde_json::json!({"x-ts": ts, "x-sig": sign(&key, &ts, routing_key, &body), "x-from": from, "x-kind": kind, "x-pattern": pattern});

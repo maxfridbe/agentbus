@@ -507,6 +507,15 @@ def consume(name, pid, key, log, ready, bind=None):
                 except UnicodeDecodeError:
                     text = f"(file {kind[5:] or '?'}, {len(body)} bytes: {rec.get('file', 'not kept')})"
                 rec["body"] = text
+                # a name for this inbox, from the user's panel (only a panel names an agent): the binding moves
+                # (in the loop, as for rename.sh), and the agent reads in its log what it is called now
+                if kind == "set-alias" and str(rec["from"]).startswith("panel.") and not bind:
+                    new = re.sub(r"-+", "-", re.sub(r"[^a-z0-9-]", "-", text.strip().lower())).strip("-")[:40].strip("-")
+                    if new:
+                        with open(os.path.join(INBOX, f"alias-{name}"), "w") as f:
+                            f.write(new + "\n")
+                        _realias[0] = True
+                        rec["body"] = f"The user named this inbox {new} (from their panel); others reach you as 'agent.*.*.*.alias.{new}'."
                 with open(log, "a") as f:
                     f.write(json.dumps(rec) + "\n")
             c.method(1, 60, 80, struct.pack(">QB", tag, 0))  # basic.ack

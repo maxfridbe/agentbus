@@ -63,6 +63,11 @@ if [ "$was" = "$word" ]; then
 fi
 # the listener owns the queue (exclusive): it moves the binding, told by a signal after the file says the new alias
 lp="$RMQ_INBOX_DIR/listener-$q.pid"
+# (a v1 listener has no alias, and no handler for the signal: it would die of it)
+if [ -z "$was" ]; then
+  echo "Agent bus: your inbox is a v1 one (no alias); register again to be renamed (register.sh)."
+  exit 0
+fi
 listener="$(cat "$lp" 2>/dev/null || true)"
 if [ -z "$listener" ] || ! kill -0 "$listener" 2>/dev/null; then
   echo "Agent bus: your inbox has no live listener; not renamed (register.sh)."

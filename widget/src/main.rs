@@ -699,6 +699,10 @@ enum Hit {
     /// the server and keys: open it; one of its fields; paste into one; paste a whole bus file; work only; try and save;
     /// close
     BusForm,
+    /// NAME: the conversation's inbox (an agent, a panel) gets a name, typed in the input line
+    Name,
+    /// SETTINGS' PANEL NAME: this panel's own
+    NamePanel,
     FormField(usize),
     FormPaste(usize),
     FormFile,
@@ -1984,6 +1988,8 @@ struct App {
     update_ready: bool,
     /// the server and keys, being typed (busform.rs)
     form: Option<busform::Form>,
+    /// the inbox being named (NAME): what is typed and sent is its new name
+    naming: Option<String>,
     /// Android: the phone is listening since then
     listening: Option<std::time::Instant>,
     /// the button held down (it glows white until let go, then fades)
@@ -2136,7 +2142,8 @@ impl App {
             font(cr, face, 16.0, false);
             set(cr, DIM);
             // (a phone has none of the desktop's keys)
-            let hint = if cfg!(droid) { "MESSAGE" } else if self.focused { "TYPE  ·  ENTER SENDS  ·  SHIFT+ENTER NEW LINE  ·  CTRL+V PASTES" } else { "SUPER+Z OR CLICK TO ANSWER" };
+            let naming = self.naming.as_ref().map(|q| format!("A NAME FOR {}  ·  ENTER SETS IT  ·  ESC CANCELS", short_name(q).to_uppercase()));
+            let hint = if let Some(n) = naming.as_deref() { n } else if cfg!(droid) { "MESSAGE" } else if self.focused { "TYPE  ·  ENTER SENDS  ·  SHIFT+ENTER NEW LINE  ·  CTRL+V PASTES" } else { "SUPER+Z OR CLICK TO ANSWER" };
             cr.move_to(mx + ipad, iy + 26.0);
             let _ = show_m(cr, &ellipsize(cr, hint, iw - 2.0 * ipad));
         }
@@ -2944,6 +2951,15 @@ impl App {
             Some(Hit::ForwardClose) => {
                 self.forward = None;
                 self.needs_redraw = true;
+            }
+            Some(Hit::Name) => {
+                let to = self.chat();
+                self.start_naming(to);
+            }
+            Some(Hit::NamePanel) => {
+                self.menu_open = false;
+                let me = self.me.clone();
+                self.start_naming(me);
             }
             Some(Hit::Qa) => {
                 // the picture is of what was on screen when QA was pressed: the menu too, when it was open
@@ -4291,6 +4307,13 @@ impl App {
             actions.push((if self.pinned { "UNPIN" } else { "PIN" }, Hit::Pin));
         }
         actions.push(("MENU", Hit::Menu));
+        // naming the conversation's agent (or panel): its name on the bus, for everyone
+        {
+            let to = self.chat();
+            if (to.starts_with("agent.") || is_panel(&to)) && !to.contains(['*', '#']) && to != self.me {
+                actions.insert(0, ("NAME", Hit::Name));
+            }
+        }
         if self.update_ready {
             actions.insert(0, ("UPDATE", Hit::Update));
         }
@@ -4381,6 +4404,8 @@ impl App {
                 Hit::Menu if self.menu_open => AMBER,
                 Hit::Menu => BLUE,
                 Hit::Qa => ORANGE,
+                Hit::Name if self.naming.is_some() => AMBER,
+                Hit::Name => LILAC,
                 _ => ROSE,
             };
             self.segment(cr, px, 0.0, bw, nh, color, label, 17.0, hit);
@@ -5038,6 +5063,7 @@ impl App {
                 vec![("ON".into(), Hit::AndroidInput(true), on), ("OFF".into(), Hit::AndroidInput(false), !on)]
             }),
             ("BUS", vec![("SERVER AND KEYS".into(), Hit::BusForm, false)]),
+            ("PANEL NAME", vec![(panel_alias().to_uppercase(), Hit::NamePanel, false), ("CHANGE".into(), Hit::NamePanel, false)]),
             ("PANEL", vec![("CLOSE".into(), Hit::Close, false), ("RESTART PANEL".into(), Hit::Update, false)]),
             ("NAME", vec![(if self.user_name.is_empty() { if mw < 420.0 { "TYPE /NAME <NAME>".into() } else { "NOT SET: TYPE /NAME <NAME> AND ENTER".into() } } else if mw < 420.0 { self.user_name.to_uppercase() } else { format!("{}  ·  /NAME <NAME> CHANGES IT", self.user_name.to_uppercase()) }, Hit::Input, false)]),
         ];
@@ -6262,6 +6288,12 @@ impl App {
         if self.prog_modifying() {
             return self.prog_modify_send();
         }
+        if let Some(q) = self.naming.take() {
+            let text = self.input.trim().to_string();
+            self.input.clear();
+            self.caret = 0;
+            return self.set_name(q, &text);
+        }
         let text = self.input.trim().to_string();
         // the panel's own commands (not sent): /name NAME
         if let Some(n) = text.strip_prefix("/name") {
@@ -6382,6 +6414,56 @@ impl App {
     }
 
     /// The label of the view of this panel's own inbox: its address (PANEL.LAPTOP), or TO ME before it has one
+    /// NAME: the input line asks for a name for this inbox (what it is called now, ready to change)
+    fn start_naming(&mut self, q: String) {
+        if q.is_empty() {
+            return;
+        }
+        let now = if q == self.me { panel_alias() } else { alias_of(&q).unwrap_or_default() };
+        self.input = now;
+        self.caret = self.input.len();
+        self.status = format!("a new name for {}: Enter sets it, Esc cancels", short_name(&q));
+        self.naming = Some(q);
+        self.focused = true;
+        self.kb_focus = true;
+        self.needs_redraw = true;
+    }
+
+    /// The name set: this panel's own (kept in its settings, its listener moves the binding), or an agent's (told to
+    /// its listener, which takes a name only from a panel)
+    fn set_name(&mut self, q: String, text: &str) {
+        let word = name_word(text);
+        if word.is_empty() {
+            self.status = "not renamed: a name is letters, digits and dashes".into();
+            return;
+        }
+        let was = short_name(&q);
+        set_alias(&q, &word);
+        if q == self.me {
+            save_panel_alias(&word);
+            if q == panel_queue() {
+                for sp in configured_spaces() {
+                    realias_panel(&sp, &q, &word);
+                }
+                self.status = format!("this panel is now called {word}");
+            } else {
+                self.status = format!("this panel will be called {word} once this machine has the v2 bus scripts");
+            }
+        } else {
+            let (space, from, tx, to, w) = (current_space(), self.me.clone(), self.tx.clone(), q.clone(), word.clone());
+            std::thread::spawn(move || {
+                let out = publish_kind(&space, &to, std::ffi::OsStr::new(&w), &from, "set-alias");
+                let msg = match out {
+                    Ok(o) if o.status.success() => format!("{was} is now called {w}"),
+                    Ok(o) => format!("not renamed: {}", String::from_utf8_lossy(&o.stderr).trim()),
+                    Err(e) => format!("not renamed: {e}"),
+                };
+                let _ = tx.send(Msg::Sent(msg));
+            });
+        }
+        self.needs_redraw = true;
+    }
+
     fn mine_label(&self) -> String {
         if self.me.is_empty() { "TO ME".into() } else { self.me.to_uppercase() }
     }
@@ -6998,6 +7080,15 @@ impl App {
                 _ => {}
             }
         }
+        // NAME: Esc leaves it (Enter sets it, through send)
+        if self.naming.is_some() && ev.keysym == Keysym::Escape {
+            self.naming = None;
+            self.input.clear();
+            self.caret = 0;
+            self.status = "not renamed".into();
+            self.needs_redraw = true;
+            return;
+        }
         // MODIFY: Enter sends the change asked for, Esc leaves it (the program stays)
         #[cfg(linux_desk)]
         if self.prog_modifying() && !self.shift {
@@ -7260,6 +7351,53 @@ fn panel_id() -> String {
 /// This panel's queue: panel.<host>.<id>
 fn panel_queue() -> String {
     format!("panel.{}.{}", host_label(), panel_id())
+}
+
+/// What this panel is called (set in SETTINGS; its host's name at first)
+fn panel_alias() -> String {
+    let v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    v["panel_name"].as_str().map(name_word).filter(|n| !n.is_empty()).unwrap_or_else(host_label)
+}
+
+fn save_panel_alias(n: &str) {
+    let mut v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
+    if !v.is_object() {
+        v = serde_json::json!({});
+    }
+    v["panel_name"] = serde_json::json!(n);
+    let _ = fs::create_dir_all(settings_file().parent().unwrap_or(&home()));
+    let _ = fs::write(settings_file(), v.to_string());
+}
+
+/// A name as the bus takes it: one word of lower-case letters, digits and dashes
+fn name_word(t: &str) -> String {
+    let mut w = String::new();
+    for c in t.trim().to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            w.push(c);
+        } else if !w.ends_with('-') && !w.is_empty() {
+            w.push('-');
+        }
+    }
+    w.trim_matches('-').chars().take(40).collect::<String>().trim_end_matches('-').to_string()
+}
+
+/// This panel's inbox renamed in a space: its listener moves the binding (an exclusive queue binds only from its own
+/// connection), told by the alias file and a signal; a v1 inbox (panel.<host>, an old listener) is left alone
+#[cfg(linux_desk)]
+fn realias_panel(space: &str, q: &str, word: &str) {
+    if q != panel_queue() {
+        return;
+    }
+    let dir = inbox_dir(space);
+    let Ok(pid) = fs::read_to_string(dir.join(format!("listener-{q}.pid"))) else { return };
+    if fs::write(dir.join(format!("alias-{q}")), format!("{word}\n")).is_ok() {
+        let _ = std::process::Command::new("kill").args(["-USR1", pid.trim()]).status();
+    }
+}
+#[cfg(api_bus)]
+fn realias_panel(space: &str, q: &str, word: &str) {
+    winbus::realias(space, q, word);
 }
 
 /// This machine's label, read once
@@ -7831,8 +7969,22 @@ static TOGGLE: AtomicBool = AtomicBool::new(false);
 /// The panel's inbox in a space (panel.<host>), held while it runs: register.sh (Linux); "" when it failed
 #[cfg(linux_desk)]
 fn register_panel(space: &str) -> String {
-    // v2: its queue panel.<host>.<id>, called by its host's name; what it can receive (each kind's spec on the broker)
-    let mut args: Vec<String> = vec!["--name".into(), panel_queue(), "--alias".into(), host_label(), "--kind".into(), "user".into(), "--pid".into(), std::process::id().to_string()];
+    // the bus's scripts here still v1 (they know no --receive): panel.<host>, as before
+    let v2 = fs::read_to_string(home().join("Scripts/register.sh")).is_ok_and(|t| t.contains("--receive)"));
+    if !v2 {
+        return bus_script("register.sh", space)
+            .args(["--name", &format!("panel.{}", host_label()), "--kind", "user", "--pid", &std::process::id().to_string()])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
+    }
+    // v2: its queue panel.<host>.<id>, called by its name; what it can receive (each kind's spec on the broker)
+    let mut args: Vec<String> = vec!["--name".into(), panel_queue(), "--alias".into(), panel_alias(), "--kind".into(), "user".into(), "--pid".into(), std::process::id().to_string()];
     for (kind, file) in receive_specs() {
         args.push("--receive".into());
         args.push(format!("{kind}={}", file.display()));
@@ -7894,6 +8046,16 @@ fn publish(space: &str, target: &str, what: &std::ffi::OsStr, from: &str) -> std
 #[cfg(api_bus)]
 fn publish(space: &str, target: &str, what: &std::ffi::OsStr, from: &str) -> std::io::Result<std::process::Output> {
     Ok(winbus::publish(space, target, what, from))
+}
+
+/// The same, as a kind of its own (set-alias: an agent's name, which its listener takes from a panel)
+#[cfg(linux_desk)]
+fn publish_kind(space: &str, target: &str, what: &std::ffi::OsStr, from: &str, kind: &str) -> std::io::Result<std::process::Output> {
+    bus_script("pubsub_pub.sh", space).arg(target).arg(what).arg("--from").arg(from).arg("--kind").arg(kind).output()
+}
+#[cfg(api_bus)]
+fn publish_kind(space: &str, target: &str, what: &std::ffi::OsStr, from: &str, kind: &str) -> std::io::Result<std::process::Output> {
+    Ok(winbus::publish_as(space, target, what, from, Some(kind)))
 }
 
 #[cfg(api_bus)]
@@ -8343,6 +8505,7 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
         menu_max: std::cell::Cell::new(0.0),
         update_ready: false,
         form: None,
+        naming: None,
         listening: None,
         rail_pos: std::cell::RefCell::new(std::collections::HashMap::new()),
         rail_from: std::cell::RefCell::new(std::collections::HashMap::new()),

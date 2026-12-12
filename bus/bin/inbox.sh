@@ -38,6 +38,4 @@ show() {
   jq -r '"[\(.ts|todate)] from \(.from)\(if .alias then " (\(.alias))" else "" end) (\(.kind)):\n\(.body)\n"' <<<"$lines"
 }
 show
-if [ -n "$transcript" ]; then
-  "$(dirname "$(readlink -f "$0")")/rename.sh" --transcript "$transcript" || true
-fi
+# (a session's title no longer renames the inbox: the user names agents in the panel, NAME)
