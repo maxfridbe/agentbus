@@ -106,14 +106,62 @@ lcars.app({ title: "3D FORECAST" }, (ui) => {
   lastT = now;
   if (spin) { yaw += dt * 0.6; lcars.redraw(); }
 
-  ui.frame("3D FORECAST · 7 DAYS", (ui) => {
-    ui.bar({ text: "DEMO DATA · NOT A REAL FORECAST", color: "red" });
+  ui.frame("3D FORECAST · 7 DAYS · DEMO DATA", (ui) => {
 
     ui.row((ui) => {
       metric = ui.select(METRICS, metric, { id: "metric" });
-      ui.grow();
+      // (the hour is picked on the graph; RELIEF here, out of the way)
+      height = ui.slider("RELIEF", height, 0.3, 2, { id: "relief", grow: true });
       spin = ui.toggle("SPIN", spin, { id: "spin" });
-      if (ui.button("RESET VIEW", { id: "reset", color: "blue" })) { yaw = -0.7; pitch = 0.55; zoom = 1; height = 1; }
+      if (ui.button("RESET", { id: "reset", color: "blue" })) { yaw = -0.7; pitch = 0.55; zoom = 1; height = 1; }
+    });
+
+    // the selected day, hour by hour: a 2D graph on top (tap or drag along it to pick the hour)
+    ui.canvas({ id: "hourly", height: 96 }, (g, size, input) => {
+      const W = size.width, H = size.height, m = metric;
+      const [lo, hi] = RANGES[m];
+      const L = 56, R = 16, T = 26, B = 24;
+      const px = (h: number) => L + (h / (HOURS.length - 1)) * (W - L - R);
+      const py = (v: number) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
+      if (input.down && input.x !== null) {
+        selHour = Math.round(clamp((input.x - L) / (W - L - R), 0, 1) * (HOURS.length - 1));
+        status = "SELECTED " + DAYS[selDay] + " " + pad(HOURS[selHour]) + "00";
+      }
+      const vals = data[m][selDay];
+      const col = ramp(m, 0.85);
+      // title, scale, grid
+      g.font = "lcars"; g.fontSize = 15; g.textAlign = "left"; g.fillStyle = "#ff9900";
+      g.fillText(DAYS[selDay] + " · " + METRICS[m] + " BY HOUR", L, 17);
+      // what was last selected or sent, at the right of the title line
+      g.font = "mono"; g.fontSize = 12; g.textAlign = "right"; g.fillStyle = "#ffffff";
+      g.fillText(status, W - R, 17);
+      g.font = "mono"; g.fontSize = 11; g.textAlign = "right"; g.fillStyle = "#99aacc";
+      g.strokeStyle = "#222244"; g.lineWidth = 1;
+      for (let k = 0; k <= 2; k++) {
+        const v = lo + ((hi - lo) * k) / 2, y = py(v);
+        g.beginPath(); g.moveTo(L, y); g.lineTo(W - R, y); g.stroke();
+        g.fillText(Math.round(v) + UNITS[m], L - 6, y + 4);
+      }
+      g.textAlign = "center";
+      HOURS.forEach((h, i) => g.fillText(pad(h) + "00", px(i), H - 6));
+      // the area under the line, then the line and its points
+      g.globalAlpha = 0.25; g.fillStyle = col;
+      g.beginPath(); g.moveTo(px(0), py(lo));
+      vals.forEach((v, i) => g.lineTo(px(i), py(v)));
+      g.lineTo(px(vals.length - 1), py(lo)); g.closePath(); g.fill();
+      g.globalAlpha = 1; g.strokeStyle = col; g.lineWidth = 3;
+      g.beginPath();
+      vals.forEach((v, i) => (i ? g.lineTo(px(i), py(v)) : g.moveTo(px(i), py(v))));
+      g.stroke();
+      vals.forEach((v, i) => {
+        const on = i === selHour;
+        g.fillStyle = on ? "#ffffff" : col;
+        g.beginPath(); g.arc(px(i), py(v), on ? 6 : 3.5, 0, Math.PI * 2); g.fill();
+        if (on) {
+          g.font = "mono"; g.fontSize = 13; g.textAlign = "center"; g.fillStyle = "#ffffff";
+          g.fillText(v + " " + UNITS[m], px(i), py(v) - 12);
+        }
+      });
     });
 
     ui.canvas({ id: "surface" }, (g, size, input) => {
@@ -230,13 +278,8 @@ lcars.app({ title: "3D FORECAST" }, (ui) => {
     // the day: one press, MON..SUN
     selDay = ui.select(DAYS, selDay, { id: "day" });
 
-    ui.row((ui) => {
-      selHour = Math.round(ui.slider("HOUR", selHour, 0, HOURS.length - 1, { step: 1, id: "hour", grow: true }));
-      height = ui.slider("RELIEF", height, 0.3, 2, { id: "relief", grow: true });
-    });
-
     // the readouts, each with its icon: thermometer, raindrop, wind
-    ui.canvas({ id: "readouts", height: 74 }, (g, size) => {
+    ui.canvas({ id: "readouts", height: 60 }, (g, size) => {
       const W = size.width, cw = W / 3;
       const t = data[0][selDay][selHour], r = data[1][selDay][selHour], w = data[2][selDay][selHour];
       const cells: [string, string, string, (x: number, y: number) => void][] = [
@@ -247,12 +290,12 @@ lcars.app({ title: "3D FORECAST" }, (ui) => {
       cells.forEach(([label, value, col, icon], i) => {
         const x = i * cw;
         g.fillStyle = col; g.strokeStyle = col;
-        icon(x + 26, 38);
+        icon(x + 26, 34);
         g.textAlign = "left";
         g.font = "lcars"; g.fontSize = 15; g.fillStyle = "#99aacc";
         g.fillText(label, x + 58, 22);
-        g.fontSize = 34; g.fillStyle = col;
-        g.fillText(value, x + 58, 60);
+        g.fontSize = 32; g.fillStyle = col;
+        g.fillText(value, x + 58, 54);
       });
       function thermo(x: number, y: number) {
         g.lineWidth = 3;
@@ -289,6 +332,5 @@ lcars.app({ title: "3D FORECAST" }, (ui) => {
       if (ui.button("SET ALERT", { id: "alert", color: "rose", agent: true })) sendSelection("alert");
       if (ui.button("HOURLY DETAIL", { id: "hourly", color: "lilac", long: true })) sendSelection("hourly");
     });
-    ui.label(status, { mono: true, size: 13 });
   });
 });
