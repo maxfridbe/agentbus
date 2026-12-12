@@ -628,6 +628,11 @@ enum Hit {
     ProgTrust,
     #[cfg(linux_desk)]
     ProgSource,
+    /// a program: MODIFY (the line to say what to change, or away again); send the change asked for
+    #[cfg(linux_desk)]
+    ProgModify,
+    #[cfg(linux_desk)]
+    ProgModifySend,
     /// the viewer's controls
     ViewFont(f64),
     ViewCopy,
@@ -2629,6 +2634,13 @@ impl App {
             }
             #[cfg(linux_desk)]
             Some(Hit::ProgSource) => self.prog_source(),
+            #[cfg(linux_desk)]
+            Some(Hit::ProgModify) => {
+                let on = !self.prog_modifying();
+                self.prog_modify(on);
+            }
+            #[cfg(linux_desk)]
+            Some(Hit::ProgModifySend) => self.prog_modify_send(),
             Some(Hit::ViewForward) => self.forward_view(),
             Some(Hit::ForwardTo(target)) => self.forward_send(target),
             Some(Hit::ForwardClose) => {
@@ -5098,6 +5110,9 @@ impl App {
         }
         #[cfg(linux_desk)]
         if let Some(p) = &v.prog {
+            if !p.from.is_empty() {
+                controls.push((if p.modify { "MODIFYING".into() } else { "MODIFY".into() }, Hit::ProgModify, ORANGE));
+            }
             if p.run.is_some() {
                 controls.push(("SOURCE".into(), Hit::ProgSource, LILAC));
                 controls.push(("RESTART".into(), Hit::ProgRun, GREEN));
@@ -6790,6 +6805,15 @@ impl App {
                 _ => {}
             }
         }
+        // MODIFY: Enter sends the change asked for, Esc leaves it (the program stays)
+        #[cfg(linux_desk)]
+        if self.prog_modifying() && !self.shift {
+            match ev.keysym {
+                Keysym::Return | Keysym::KP_Enter => return self.prog_modify_send(),
+                Keysym::Escape => return self.prog_modify(false),
+                _ => {}
+            }
+        }
         if self.viewer.is_some() {
             match ev.keysym {
                 Keysym::Escape => return self.close_viewer(),
@@ -8049,6 +8073,18 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
             }
             if let Some(v) = app.viewer.as_mut() {
                 v.opened = std::time::Instant::now() - Duration::from_secs(3);
+            }
+            // --modify: the line to ask for a change, something typed in it
+            if std::env::args().any(|a| a == "--modify") {
+                if let Some(p) = app.viewer.as_mut().and_then(|v| v.prog.as_mut()) {
+                    p.modify = true;
+                }
+                app.input = "make the rain layer a bar chart per day, and add a units toggle".into();
+                app.caret = app.input.len();
+            }
+            // --source: its source, highlighted
+            if std::env::args().any(|a| a == "--source") {
+                app.prog_source();
             }
         }
         if std::env::args().any(|a| a == "--full") {

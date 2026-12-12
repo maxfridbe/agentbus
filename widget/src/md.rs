@@ -31,6 +31,8 @@ enum Kind {
     Link,
     Head(u8),
     Quote,
+    /// code, highlighted: 0 plain, 1 keyword, 2 string, 3 number, 4 comment, 5 type, 6 a call
+    Hl(u8),
 }
 
 #[derive(Clone, Debug)]
@@ -151,7 +153,7 @@ fn set_font(cr: &Cr, st: &Style, kind: Kind) -> f64 {
         Kind::Plain | Kind::Link | Kind::Strike => (st.body, FontSlant::Normal, FontWeight::Normal, st.size),
         Kind::Bold => (st.body, FontSlant::Normal, FontWeight::Bold, st.size),
         Kind::Italic => (st.body, FontSlant::Italic, FontWeight::Normal, st.size),
-        Kind::Code => (st.mono, FontSlant::Normal, FontWeight::Normal, st.size * 0.92),
+        Kind::Code | Kind::Hl(_) => (st.mono, FontSlant::Normal, FontWeight::Normal, st.size * 0.92),
         Kind::Quote => (st.body, FontSlant::Italic, FontWeight::Normal, st.size),
         Kind::Head(n) => {
             let k = [1.55, 1.35, 1.18, 1.06][(n.clamp(1, 4) - 1) as usize];
@@ -416,6 +418,9 @@ pub fn layout(cr: &Cr, src: &str, width: f64, st: &Style) -> Vec<Line> {
     let mut out: Vec<Line> = Vec::new();
     let lh = st.size * 1.42;
     let mut in_code = false;
+    // the fence's language (highlighted when it names one), and a /* comment */ open across lines
+    let mut lang = String::new();
+    let mut in_comment = false;
     let blocks = join_blocks(src);
     let mut i = 0;
     while i < blocks.len() {
@@ -436,12 +441,19 @@ pub fn layout(cr: &Cr, src: &str, width: f64, st: &Style) -> Vec<Line> {
         }
         if t.trim_start().starts_with("```") {
             in_code = !in_code;
+            lang = if in_code { t.trim_start()[3..].trim().to_ascii_lowercase() } else { String::new() };
+            in_comment = false;
             out.push(Line::text(vec![], 0.0, st.size * 0.35));
             continue;
         }
         if in_code {
             let text = t.replace('\t', "    ");
-            for l in wrap_spans(cr, st, vec![Span { text: if text.is_empty() { " ".into() } else { text }, kind: Kind::Code }], width - 20.0) {
+            let spans = if !lang.is_empty() && lang != "text" && !text.is_empty() {
+                highlight(&text, &lang, &mut in_comment)
+            } else {
+                vec![Span { text: if text.is_empty() { " ".into() } else { text }, kind: Kind::Code }]
+            };
+            for l in wrap_spans(cr, st, spans, width - 20.0) {
                 out.push(Line { code: true, ..Line::text(l, 10.0, lh) });
             }
             continue;
@@ -630,6 +642,7 @@ pub fn draw_line(cr: &Cr, l: &Line, x: f64, y: f64, width: f64, st: &Style) {
             Kind::Head(_) => st.accent,
             Kind::Link => st.link,
             Kind::Quote | Kind::Strike => st.dim,
+            Kind::Hl(k) => hl_color(k, st),
             _ => st.text,
         };
         cr.set_source_rgb(c.0, c.1, c.2);
@@ -670,5 +683,138 @@ mod fallback_tests {
         }
         cr.select_font_face("Arial", FontSlant::Normal, FontWeight::Normal);
         assert!(width_fb(&cr, "a ✅ b") > width_fb(&cr, "a  b"));
+    }
+}
+
+/// A code token's colour (LCARS-ish: keywords orange, strings green, numbers lilac, types blue, calls amber)
+fn hl_color(k: u8, st: &Style) -> Rgb {
+    match k {
+        1 => (0.91, 0.49, 0.27),
+        2 => (0.47, 0.77, 0.60),
+        3 => (0.72, 0.63, 0.87),
+        4 => st.dim,
+        5 => (0.51, 0.62, 0.82),
+        6 => (0.95, 0.68, 0.39),
+        _ => st.text,
+    }
+}
+
+const KEYWORDS: &[&str] = &[
+    "const", "let", "var", "function", "return", "if", "else", "for", "while", "do", "break", "continue", "new", "class",
+    "extends", "implements", "interface", "type", "enum", "import", "export", "from", "as", "of", "in", "instanceof",
+    "typeof", "void", "delete", "try", "catch", "finally", "throw", "switch", "case", "default", "this", "super", "null",
+    "undefined", "true", "false", "async", "await", "yield", "static", "public", "private", "protected", "readonly", "fn",
+    "pub", "mut", "impl", "struct", "trait", "use", "mod", "match", "loop", "where", "self", "Self", "def", "lambda",
+    "None", "True", "False", "elif", "pass", "with", "is", "not", "and", "or", "keyof", "declare", "namespace", "unsafe",
+    "crate", "ref", "move", "dyn", "local", "then", "fi", "done", "esac", "echo",
+];
+
+/// One line of code as coloured tokens (a lexer for the C family, Python and shell: good enough to read by)
+fn highlight(line: &str, lang: &str, in_comment: &mut bool) -> Vec<Span> {
+    let hash_comment = matches!(lang, "py" | "python" | "sh" | "bash" | "shell" | "zsh" | "toml" | "yaml" | "yml");
+    let cs: Vec<char> = line.chars().collect();
+    let mut out: Vec<Span> = Vec::new();
+    let mut push = |out: &mut Vec<Span>, text: String, k: u8| {
+        if let Some(last) = out.last_mut() {
+            if last.kind == Kind::Hl(k) {
+                last.text.push_str(&text);
+                return;
+            }
+        }
+        out.push(Span { text, kind: Kind::Hl(k) });
+    };
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        let rest = |n: usize| cs[i..].iter().take(n).collect::<String>();
+        if *in_comment {
+            let start = i;
+            while i < cs.len() && !(cs[i] == '*' && cs.get(i + 1) == Some(&'/')) {
+                i += 1;
+            }
+            if i < cs.len() {
+                i += 2;
+                *in_comment = false;
+            }
+            push(&mut out, cs[start..i.min(cs.len())].iter().collect(), 4);
+            continue;
+        }
+        if (!hash_comment && rest(2) == "//") || (hash_comment && c == '#') {
+            push(&mut out, cs[i..].iter().collect(), 4);
+            break;
+        }
+        if !hash_comment && rest(2) == "/*" {
+            *in_comment = true;
+            push(&mut out, "/*".into(), 4);
+            i += 2;
+            continue;
+        }
+        if c == '"' || c == '\'' || c == '`' {
+            let start = i;
+            i += 1;
+            while i < cs.len() && cs[i] != c {
+                if cs[i] == '\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i = (i + 1).min(cs.len());
+            push(&mut out, cs[start..i].iter().collect(), 2);
+            continue;
+        }
+        if c.is_ascii_digit() {
+            let start = i;
+            while i < cs.len() && (cs[i].is_ascii_alphanumeric() || cs[i] == '.' || cs[i] == '_') {
+                i += 1;
+            }
+            push(&mut out, cs[start..i].iter().collect(), 3);
+            continue;
+        }
+        if c.is_alphabetic() || c == '_' || c == '$' {
+            let start = i;
+            while i < cs.len() && (cs[i].is_alphanumeric() || cs[i] == '_' || cs[i] == '$') {
+                i += 1;
+            }
+            let w: String = cs[start..i].iter().collect();
+            let next = cs[i..].iter().find(|c| **c != ' ');
+            let k = if KEYWORDS.contains(&w.as_str()) {
+                1
+            } else if next == Some(&'(') {
+                6
+            } else if w.chars().next().is_some_and(|c| c.is_uppercase()) {
+                5
+            } else {
+                0
+            };
+            push(&mut out, w, k);
+            continue;
+        }
+        push(&mut out, c.to_string(), 0);
+        i += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod hl_tests {
+    use super::*;
+
+    #[test]
+    fn tokens_are_coloured() {
+        let mut c = false;
+        let s = highlight("const x: Foo = bar(1.5, \"a\") // hi", "ts", &mut c);
+        let kind_of = |t: &str| s.iter().find(|s| s.text.contains(t)).map(|s| s.kind);
+        assert_eq!(kind_of("const"), Some(Kind::Hl(1)));
+        assert_eq!(kind_of("Foo"), Some(Kind::Hl(5)));
+        assert_eq!(kind_of("bar"), Some(Kind::Hl(6)));
+        assert_eq!(kind_of("1.5"), Some(Kind::Hl(3)));
+        assert_eq!(kind_of("\"a\""), Some(Kind::Hl(2)));
+        assert_eq!(kind_of("// hi"), Some(Kind::Hl(4)));
+        // a block comment carries to the next line
+        highlight("x /* open", "ts", &mut c);
+        assert!(c);
+        let s = highlight("still */ y", "ts", &mut c);
+        assert_eq!(s[0].kind, Kind::Hl(4));
+        assert!(!c);
     }
 }

@@ -253,6 +253,8 @@ pub(crate) struct ProgView {
     pub drag: Option<(String, bool, (f64, f64, f64, f64))>,
     /// the last answer to it, when it does not listen itself: shown at the foot of its view
     pub answer: Option<(String, std::time::Instant)>,
+    /// MODIFY: the line to type in under it, for a change to ask its sender for
+    pub modify: bool,
 }
 
 impl ProgView {
@@ -270,6 +272,7 @@ impl ProgView {
             sizes: RefCell::new(HashMap::new()),
             drag: None,
             answer: None,
+            modify: false,
         })
     }
 
@@ -289,6 +292,15 @@ impl ProgView {
 }
 
 static NEXT_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A program's file name as its sender named it (the bus keeps it as TS-HASH8-NAME)
+fn original_name(path: &Path) -> String {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    match name.splitn(3, '-').collect::<Vec<_>>()[..] {
+        [a, b, rest] if a.chars().all(|c| c.is_ascii_digit()) && b.len() == 8 => rest.to_string(),
+        _ => name,
+    }
+}
 
 /// The palette a program names its colours from (or #rrggbb)
 pub(crate) fn color(v: &Value, dflt: (f64, f64, f64)) -> (f64, f64, f64) {
@@ -411,6 +423,125 @@ impl App {
         self.status = format!("{} answered {}", short_name(&e.from), p.title.to_lowercase());
         self.needs_redraw = true;
         true
+    }
+
+    /// MODIFY: open (or close) the line under the program to say what to change
+    pub(crate) fn prog_modify(&mut self, on: bool) {
+        if let Some(p) = self.viewer.as_mut().and_then(|v| v.prog.as_mut()) {
+            p.modify = on;
+            if on {
+                self.status = format!("say what to change in {}; Enter sends it (with the program) to {}", p.title.to_lowercase(), short_name(&p.from));
+            }
+        }
+        self.focused = true;
+        self.needs_redraw = true;
+    }
+
+    pub(crate) fn prog_modifying(&self) -> bool {
+        self.viewer.as_ref().and_then(|v| v.prog.as_ref()).is_some_and(|p| p.modify)
+    }
+
+    /// The change asked for goes to the program's sender: its source attached, then what to change and its context
+    pub(crate) fn prog_modify_send(&mut self) {
+        let text = self.input.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let me = self.me.clone();
+        let space = current_space();
+        let tx = self.tx.clone();
+        let Some(p) = self.viewer.as_mut().and_then(|v| v.prog.as_mut()) else { return };
+        if p.from.is_empty() {
+            self.status = "this program has no sender to ask".into();
+            return;
+        }
+        let name = original_name(&p.path);
+        let state = if p.run.is_some() { "running" } else if p.error.is_some() { "stopped with an error" } else { "not run yet" };
+        let error = p.error.as_ref().map(|e| format!("\n\nIt stopped with:\n```\n{}\n```", e.lines().take(12).collect::<Vec<_>>().join("\n"))).unwrap_or_default();
+        let body = format!(
+            "**Change request** for your program **{}** (`{}`, sha256 `{}`, {}; it is {state}).\n\n> {}{error}\n\nIts source is attached. Send back the whole changed program as one file named `{}` (to the same spec); it arrives as a new program to run.",
+            p.title,
+            name,
+            &p.hash[..16],
+            spec_name(),
+            text.replace('\n', "\n> "),
+            name,
+        );
+        let (to, file) = (p.from.clone(), p.path.clone());
+        p.modify = false;
+        self.input.clear();
+        self.caret = 0;
+        self.status = format!("asking {} for the change…", short_name(&to));
+        std::thread::spawn(move || {
+            let sent = publish(&space, &to, file.as_os_str(), &me).and_then(|o| if o.status.success() { publish(&space, &to, std::ffi::OsStr::new(&body), &me) } else { Ok(o) });
+            let ok = sent.as_ref().is_ok_and(|o| o.status.success());
+            if ok && !me.is_empty() {
+                // kept with this panel's messages, as a sent message is
+                let ts = now_secs() as i64;
+                let lines = format!("{}\n", json!({"ts": ts, "from": me, "kind": "text", "to": to, "body": body}));
+                use std::io::Write;
+                if let Ok(mut fh) = fs::OpenOptions::new().create(true).append(true).open(inbox_dir(&space).join(format!("{me}.jsonl"))) {
+                    let _ = fh.write_all(lines.as_bytes());
+                }
+            }
+            let _ = tx.send(Msg::Sent(match sent {
+                Ok(o) if o.status.success() => format!("change asked of {}", short_name(&to)),
+                Ok(o) => format!("not sent: {}", String::from_utf8_lossy(&o.stderr).trim()),
+                Err(e) => format!("not sent: {e}"),
+            }));
+        });
+        self.needs_redraw = true;
+    }
+
+    /// The line to type a change in, at the foot of the program's view; its height
+    fn paint_prog_modify(&self, cr: &Cr, p: &ProgView, (bx, by, bw, bh): (f64, f64, f64, f64)) -> f64 {
+        let inner = bw - 2.0 * 18.0 - 200.0;
+        let (rows, ih) = self.input_layout(cr, inner.max(80.0));
+        let h = ih + 46.0;
+        let y = by + bh - h;
+        // its own LCARS strip: a rail on the west, the line, SEND CHANGE / CANCEL
+        set(cr, BLACK);
+        cr.rectangle(bx, y - 6.0, bw, h + 6.0);
+        let _ = cr.fill();
+        rounded_corners(cr, bx, y, 18.0, h, [9.0, 0.0, 0.0, 9.0]);
+        set(cr, LILAC);
+        let _ = cr.fill();
+        font(cr, LCARS_FONT, 15.0, false);
+        set(cr, LILAC);
+        cr.move_to(bx + 28.0, y + 16.0);
+        let _ = show_m(cr, &ellipsize(cr, &format!("MODIFY  ·  TELL {} WHAT TO CHANGE  ·  THE PROGRAM GOES WITH IT", short_name(&p.from).to_uppercase()), bw - 40.0));
+        let (ix, iy) = (bx + 28.0, y + 26.0);
+        rounded(cr, ix, iy, inner + 36.0, ih, 16.0);
+        set(cr, SURFACE2);
+        let _ = cr.fill();
+        font(cr, body(), 16.0, false);
+        if self.input.is_empty() {
+            set(cr, DIM);
+            cr.move_to(ix + 18.0, iy + 26.0);
+            let _ = show_m(cr, &ellipsize(cr, "e.g. make the rain layer a bar chart per day", inner));
+        }
+        let c = self.caret.min(self.input.len());
+        let mut ly = iy + 26.0;
+        for (a, b) in &rows {
+            let row = &self.input[*a..*b];
+            set(cr, TEXT);
+            cr.move_to(ix + 18.0, ly);
+            let _ = show_m(cr, row);
+            if *a <= c && c <= *b {
+                set(cr, ORANGE);
+                cr.rectangle(ix + 18.0 + text_w(cr, &row[..c - a]), ly - 16.0, 2.0, 20.0);
+                let _ = cr.fill();
+            }
+            ly += 22.0;
+        }
+        if self.input.is_empty() {
+            set(cr, ORANGE);
+            cr.rectangle(ix + 18.0, iy + 10.0, 2.0, 20.0);
+            let _ = cr.fill();
+        }
+        let x = self.prog_button(cr, bx + bw - 186.0 - 4.0, iy + (ih - BTN_H) / 2.0, "SEND", GREEN, Hit::ProgModifySend);
+        self.prog_button(cr, x + GUT, iy + (ih - BTN_H) / 2.0, "CANCEL", RED, Hit::ProgModify);
+        h + 10.0
     }
 
     pub(crate) fn prog_event(&self, e: Value) {
@@ -538,6 +669,8 @@ impl App {
 
     /// The viewer's body for a program: asking first, its error, or what it draws
     pub(crate) fn paint_prog(&self, cr: &Cr, p: &ProgView, (bx, by, bw, bh): (f64, f64, f64, f64)) {
+        // MODIFY: the program shrinks above the line to type the change in
+        let bh = if p.modify { bh - self.paint_prog_modify(cr, p, (bx, by, bw, bh)) } else { bh };
         if p.run.is_none() && p.error.is_none() && p.frame.is_none() {
             return self.paint_prog_ask(cr, p, (bx, by, bw, bh));
         }
