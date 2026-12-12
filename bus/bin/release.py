@@ -74,15 +74,44 @@ def log(msg):
 
 def publish(name, path):
     raw = open(path, "rb").read()
-    body = gzip.compress(raw, 6)
+    body = gzip.compress(raw, 9)
     ts = str(int(time.time()))
     rk = "release." + name
     headers = {"x-ts": ts, "x-sig": wire.sign(KEY, ts, rk, body), "x-from": f"host.{wire.host_label()}",
                "x-kind": "release", "x-name": name, "x-sha256": hashlib.sha256(raw).hexdigest(), "x-size": str(len(raw))}
     ensure_queue()
-    r = api("POST", f"/exchanges/{VH}/agents/publish", {"routing_key": rk, "payload": base64.b64encode(body).decode(),
-             "payload_encoding": "base64", "properties": {"delivery_mode": 2, "timestamp": int(ts), "headers": headers}})
-    print(f"published {name}: {len(raw)} bytes ({len(body)} gzipped), sha256 {headers['x-sha256'][:16]}, routed {r.get('routed')}")
+    amqp_publish(rk, body, headers, int(ts))
+    print(f"published {name}: {len(raw)} bytes ({len(body)} gzipped), sha256 {headers['x-sha256'][:16]}")
+
+
+def amqp_publish(rk, body, headers, ts):
+    """Published over AMQP, with a publisher confirm: the gzip as it is (no base64, no HTTP body limit; the broker
+    takes messages up to its max_message_size, 16 MiB by default)"""
+    user, password = wire.creds()
+    last = None
+    for _, ip in wire.nodes():
+        try:
+            c = wire.Conn(ip, user, password)
+        except OSError as e:
+            last = e
+            continue
+        c.method(1, 85, 10, b"\x00")  # confirm.select
+        c.expect(85, 11)
+        c.method(1, 60, 40, struct.pack(">H", 0) + wire.shortstr(wire.EXCHANGE) + wire.shortstr(rk) + b"\x00")
+        # content header: headers (bit 13), delivery_mode (12), timestamp (6)
+        flags = (1 << 13) | (1 << 12) | (1 << 6)
+        c.send(wire.FRAME_HEADER, 1, struct.pack(">HHQH", 60, 0, len(body), flags) + wire.table(headers) + bytes([2]) + struct.pack(">Q", ts))
+        step = c.frame_max - 8
+        for i in range(0, len(body), step):
+            c.send(wire.FRAME_BODY, 1, body[i:i + step])
+        c.s.settimeout(120)
+        c.expect(60, 80)  # basic.ack: the broker has it
+        try:
+            c.method(0, 10, 50, struct.pack(">H", 200) + wire.shortstr("published") + struct.pack(">HH", 0, 0))
+        except OSError:
+            pass
+        return
+    raise IOError(f"no node took the build: {last}")
 
 
 def check(rk, hd, body):
