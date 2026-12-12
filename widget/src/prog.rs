@@ -114,6 +114,8 @@ pub(crate) struct Frame {
     pub animate: bool,
     pub publish: Vec<Value>,
     pub logs: Vec<String>,
+    /// the program set bus.onmessage (else the panel shows an answer to it itself)
+    pub listens: bool,
 }
 
 enum In {
@@ -181,6 +183,7 @@ impl Engine {
             animate: f["animate"].as_bool().unwrap_or(false),
             publish: f["publish"].as_array().cloned().unwrap_or_default(),
             logs: f["logs"].as_array().map(|a| a.iter().filter_map(|l| l.as_str().map(String::from)).collect()).unwrap_or_default(),
+            listens: f["listens"].as_bool().unwrap_or(false),
         })
     }
 }
@@ -248,6 +251,8 @@ pub(crate) struct ProgView {
     pub sizes: RefCell<HashMap<String, (f64, f64)>>,
     /// a canvas or slider being dragged: its id, whether a slider, and its rectangle (hit coordinates)
     pub drag: Option<(String, bool, (f64, f64, f64, f64))>,
+    /// the last answer to it, when it does not listen itself: shown at the foot of its view
+    pub answer: Option<(String, std::time::Instant)>,
 }
 
 impl ProgView {
@@ -264,6 +269,7 @@ impl ProgView {
             error: None,
             sizes: RefCell::new(HashMap::new()),
             drag: None,
+            answer: None,
         })
     }
 
@@ -375,6 +381,36 @@ impl App {
         let sizes: serde_json::Map<String, Value> = p.sizes.borrow().iter().map(|(k, (w, h))| (k.clone(), json!({"width": w, "height": h}))).collect();
         let _ = eng.event(&json!({"type": "sizes", "sizes": sizes}));
         p.frame = eng.frame(1500.0).ok();
+    }
+
+    /// A message to this panel that answers the running program: from its sender, its body JSON naming the program
+    /// ({"program": SHA256-PREFIX, "data": ...}, the prefix as the program's own messages carry it). True: taken.
+    pub(crate) fn prog_reply(&mut self, e: &Entry) -> bool {
+        let Some(p) = self.viewer.as_mut().and_then(|v| v.prog.as_mut()) else { return false };
+        if p.run.is_none() || e.from != p.from {
+            return false;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&e.body) else { return false };
+        let Some(tag) = v["program"].as_str() else { return false };
+        if tag.len() < 8 || !p.hash.starts_with(tag) {
+            return false;
+        }
+        let data = v.get("data").cloned().unwrap_or(Value::Null);
+        let listens = p.frame.as_ref().is_some_and(|f| f.listens);
+        if !listens {
+            let text = match &data {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            p.answer = Some((text, std::time::Instant::now()));
+        }
+        if let Some(h) = &p.run {
+            h.send(json!({"type": "message", "msg": {"from": e.from, "data": data, "ts": e.ts}}));
+        }
+        play(Snd::Message);
+        self.status = format!("{} answered {}", short_name(&e.from), p.title.to_lowercase());
+        self.needs_redraw = true;
+        true
     }
 
     pub(crate) fn prog_event(&self, e: Value) {
@@ -530,7 +566,42 @@ impl App {
             return;
         };
         let mut seen = HashMap::new();
-        self.prog_node(cr, &f.root, (bx, by, bw, bh), f, &mut seen, None);
+        // an answer the program does not take itself: a strip at its foot, the program above it
+        let strip = p.answer.as_ref().map(|(t, _)| t.clone());
+        let sh = if strip.is_some() { 64.0 } else { 0.0 };
+        self.prog_node(cr, &f.root, (bx, by, bw, bh - sh), f, &mut seen, None);
+        if let Some(t) = strip {
+            let y = by + bh - sh + 8.0;
+            rounded_corners(cr, bx, y, 150.0, sh - 8.0, [28.0, 0.0, 0.0, 28.0]);
+            set(cr, GREEN);
+            let _ = cr.fill();
+            font(cr, LCARS_FONT, 16.0, false);
+            set(cr, BLACK);
+            let who = short_name(&p.from).to_uppercase();
+            let who = who.split(" · ").next().unwrap_or("").to_string();
+            cr.move_to(bx + 150.0 - 12.0 - text_w(cr, "ANSWER"), y + 22.0);
+            let _ = show_m(cr, "ANSWER");
+            cr.move_to(bx + 150.0 - 12.0 - text_w(cr, &ellipsize(cr, &who, 120.0)), y + 44.0);
+            let _ = show_m(cr, &ellipsize(cr, &who, 120.0));
+            font(cr, body(), 15.0, false);
+            set(cr, TEXT);
+            let words: Vec<&str> = t.split_whitespace().collect();
+            let mut lines = vec![String::new()];
+            for w in words {
+                let l = lines.last_mut().unwrap();
+                let cand = if l.is_empty() { w.to_string() } else { format!("{l} {w}") };
+                if text_w(cr, &cand) > bw - 176.0 && !l.is_empty() {
+                    lines.push(w.to_string());
+                } else {
+                    *l = cand;
+                }
+            }
+            for (i, l) in lines.iter().take(2).enumerate() {
+                cr.move_to(bx + 164.0, y + 22.0 + i as f64 * 21.0);
+                let s = if i == 1 && lines.len() > 2 { format!("{l} …") } else { l.clone() };
+                let _ = show_m(cr, &ellipsize(cr, &s, bw - 176.0));
+            }
+        }
         // the canvases' sizes changed: the program learns them (it draws to them from the next frame)
         if *p.sizes.borrow() != seen {
             let sizes: serde_json::Map<String, Value> = seen.iter().map(|(k, (w, h))| (k.clone(), json!({"width": w, "height": h}))).collect();
@@ -716,7 +787,7 @@ impl App {
                 let last = kids.len().saturating_sub(1);
                 for (i, (k, wn)) in kids.iter().zip(&wants).enumerate() {
                     let kw = wn.w + if wn.gx { extra } else { 0.0 };
-                    let kh = if wn.gy || matches!(k["t"].as_str(), Some("button" | "toggle" | "bar")) { h } else { wn.h.min(h) };
+                    let kh = if wn.gy || (joined && matches!(k["t"].as_str(), Some("button" | "toggle" | "bar"))) { h } else { wn.h.min(h) };
                     let c = if joined { Some((i == 0, i == last && !filler)) } else { None };
                     self.prog_node(cr, k, (xx, y, kw.min(x + w - xx).max(0.0), kh), f, seen, c);
                     xx += kw + gap;
@@ -1042,6 +1113,13 @@ mod tests {
         let mut labels = vec![];
         find(&f["root"], "label", &mut labels);
         assert!(labels.iter().any(|l| l["text"].as_str().unwrap().starts_with("SENT TO")), "{labels:?}");
+        // the agent answers: the program takes it (bus.onmessage) and shows it
+        assert_eq!(f["listens"], true);
+        eval(&mut cx, &format!("__rt.event({}); undefined", json!({"type":"message","msg":{"from":"agent.test.host.me","data":"gusts to 60"}})));
+        let f = eval(&mut cx, "__rt.frame(120)");
+        let mut labels = vec![];
+        find(&f["root"], "label", &mut labels);
+        assert!(labels.iter().any(|l| l["text"] == "AGENT: gusts to 60"), "{labels:?}");
         // not allowed elsewhere
         let r = eval(&mut cx, "let r='';bus.publish('agent.other.x.y','hi').catch(e=>r=e.message); undefined");
         let _ = r;

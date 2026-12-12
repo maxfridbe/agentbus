@@ -8255,6 +8255,13 @@ impl App {
                 return;
             }
         }
+        // an answer to the program running in the viewer: into the program (and kept with the messages)
+        #[cfg(linux_desk)]
+        Msg::Reply(e) if self.prog_reply(&e) => {
+            if e.space == current_space() {
+                self.reload_messages();
+            }
+        }
         Msg::Reply(e) if e.from == self.me_of(&e.space) => {
             // what this panel sent: history only (and shown: sending goes back to the newest)
             if e.space == current_space() {

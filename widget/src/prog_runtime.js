@@ -254,7 +254,7 @@ const __rt = (() => {
       }
       clicks.clear();
       slides.clear();
-      const out = { title: String(opts.title || "PROGRAM"), root, canvases, animate: !!opts.animate || wantFrame, publish: outbox, logs };
+      const out = { title: String(opts.title || "PROGRAM"), root, canvases, animate: !!opts.animate || wantFrame, publish: outbox, logs, listens: typeof bus.onmessage === "function" };
       wantFrame = false;
       outbox = [];
       logs = [];

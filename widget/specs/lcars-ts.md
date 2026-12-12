@@ -88,7 +88,15 @@ bus.publish(bus.info.from, { action: "more", day: "tue" })   // → Promise: res
 - The body (a string, or JSON) is at most `limits.max_message`; at most `limits.rate_per_min` publishes a minute.
 - The sender receives `{"program": TITLE, "sha256": "…", "data": BODY}` from the panel's inbox: it is the program's data
   (a button the person pressed), not the person's words.
-- `bus.onmessage`: reserved for replies to a running program (not delivered yet).
+- **Answering a running program.** The program's sender answers by sending the panel (the `from` of the program's
+  message) a text message whose body is JSON: `{"program": "<the sha256 prefix it received>", "data": <anything>}`.
+  While the program runs, the panel hands it over: `bus.onmessage = (m) => { … }` gets `{from, data, ts}`, and a frame
+  follows. A program that sets no `onmessage` still gets an answer shown: an ANSWER strip at the foot of its view (`data`
+  as text). An answer that comes when the program is not running stays an ordinary message.
+
+  ```sh
+  pubsub_pub.sh panel.HOST '{"program":"c589fbf097fbef17","data":"Thursday noon: 46 km/h, gusts to 60."}'
+  ```
 
 ## Limits
 

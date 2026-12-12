@@ -27,6 +27,11 @@ let zoom = 1;
 let spin = true;
 let day = 2;
 let sent = "";
+let answer = "";
+// the agent answers a press: shown under the buttons
+bus.onmessage = (m: { data: unknown }) => {
+  answer = typeof m.data === "string" ? m.data : JSON.stringify(m.data);
+};
 
 // value 0..1 to an LCARS-ish ramp: blue, lilac, amber, orange
 function ramp(t: number): string {
@@ -128,5 +133,6 @@ lcars.app({ title: "FORECAST", animate: true }, (ui) => {
       }
     });
     ui.label(sent || "A PRESS SENDS THIS DAY'S NUMBERS BACK TO THE AGENT THAT SENT THIS PROGRAM", { color: "dim", size: 13 });
+    if (answer) ui.label("AGENT: " + answer, { color: "green", size: 15 });
   });
 });
