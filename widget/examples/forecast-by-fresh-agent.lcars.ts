@@ -75,9 +75,10 @@ function project(p: [number, number, number], w: number, hgt: number): [number, 
   const cp = Math.cos(pitch), sp = Math.sin(pitch);
   const y2 = p[1] * cp - z1 * sp;
   const z2 = p[1] * sp + z1 * cp;
-  const dist = 4;
-  const f = (Math.min(w, hgt) * 0.75 * zoom) / (dist + z2) * 2.2;
-  return [w / 2 + x1 * f, hgt / 2 - y2 * f, z2];
+  // a camera close to the surface: real perspective (near parts larger, the grid converging away)
+  const dist = 2.3;
+  const f = (Math.min(w, hgt) * 0.75 * zoom) * 0.46 * dist / Math.max(0.3, dist + z2);
+  return [w / 2 + x1 * f, hgt * 0.56 - y2 * f, z2];
 }
 
 function sendSelection(action: string) {
