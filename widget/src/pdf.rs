@@ -29,7 +29,7 @@ pub(crate) fn pages(p: &Path) -> Option<usize> {
 /// Where a page drawn at a scale is kept: the cache, by the file's contents
 fn cached(p: &Path, page: usize, scale: f64, bytes: &[u8]) -> PathBuf {
     let h: String = Sha256::digest(bytes).iter().take(8).map(|b| format!("{b:02x}")).collect();
-    crate::home().join(".cache/agents-widget/pdf").join(format!("{h}-p{page}-x{}.png", (scale * 10.0).round() as u32))
+    super::home().join(".cache/agents-widget/pdf").join(format!("{h}-p{page}-x{}.png", (scale * 10.0).round() as u32))
 }
 
 /// A page (from 0) drawn `scale` times its size in points (1.0: 72 dpi), as a PNG in the cache; kept under 4800 px

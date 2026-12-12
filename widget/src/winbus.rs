@@ -88,8 +88,8 @@ fn declare(space: &str, name: &str, binding: &str) -> Result<(), String> {
     api(space, "POST", &format!("/bindings/{vh}/e/agents/q/{name}"), Some(&serde_json::json!({"routing_key": binding})))?;
     // v2: the panel's own inbox is called by its host's name and says what it can receive (each spec kept on the broker)
     if name == binding && name.starts_with("panel.") {
-        let mut keys = vec![format!("{name}.alias.{}", crate::panel_alias())];
-        for (kind, spec) in crate::receive_kinds() {
+        let mut keys = vec![format!("{name}.alias.{}", super::panel_alias())];
+        for (kind, spec) in super::receive_kinds() {
             let sha = hex(&Sha256::digest(spec.as_bytes()));
             let _ = api(space, "PUT", &format!("/queues/{vh}/spec.{kind}"), Some(&serde_json::json!({"durable": true, "auto_delete": false,
                 "arguments": {"x-expires": 2_592_000_000u64, "x-max-length": 0, "spec": spec, "spec-sha256": sha}})));
@@ -171,7 +171,7 @@ fn take(space: &str, m: &serde_json::Value, log: &std::path::Path) {
 
 /// The panel's inbox in a space: panel.<host>.<id> (v2), called <host>; "" when the bus is not reachable
 pub(crate) fn register(space: &str) -> String {
-    let name = crate::panel_queue();
+    let name = super::panel_queue();
     if declare(space, &name, &name).is_err() {
         return String::new();
     }
@@ -293,7 +293,7 @@ pub(crate) fn publish_as(space: &str, pattern: &str, what: &OsStr, from: &str, a
             targets = reach(&format!("{pattern}.*"));
         }
     }
-    let from_alias = if from == crate::panel_queue() { crate::panel_alias() } else { crate::alias_of(from).unwrap_or_default() };
+    let from_alias = if from == super::panel_queue() { super::panel_alias() } else { super::alias_of(from).unwrap_or_default() };
     let ts = (now_secs() as i64).to_string();
     let send = |routing_key: &str| {
         let mut headers = serde_json::json!({"x-ts": ts, "x-sig": sign(&key, &ts, routing_key, &body), "x-from": from, "x-kind": kind, "x-pattern": pattern});
