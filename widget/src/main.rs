@@ -703,6 +703,11 @@ enum Hit {
     Name,
     /// SETTINGS' PANEL NAME: this panel's own
     NamePanel,
+    /// the naming dialog: its field, SET, CANCEL, and the veil over what is under it (takes the clicks)
+    NameField,
+    NameSet,
+    NameCancel,
+    NameVeil,
     FormField(usize),
     FormPaste(usize),
     FormFile,
@@ -1988,8 +1993,8 @@ struct App {
     update_ready: bool,
     /// the server and keys, being typed (busform.rs)
     form: Option<busform::Form>,
-    /// the inbox being named (NAME): what is typed and sent is its new name
-    naming: Option<String>,
+    /// the naming dialog (NAME, PANEL NAME): the inbox being named, and the name as typed
+    naming: Option<(String, String)>,
     /// Android: the phone is listening since then
     listening: Option<std::time::Instant>,
     /// the button held down (it glows white until let go, then fades)
@@ -2142,8 +2147,7 @@ impl App {
             font(cr, face, 16.0, false);
             set(cr, DIM);
             // (a phone has none of the desktop's keys)
-            let naming = self.naming.as_ref().map(|q| format!("A NAME FOR {}  ·  ENTER SETS IT  ·  ESC CANCELS", short_name(q).to_uppercase()));
-            let hint = if let Some(n) = naming.as_deref() { n } else if cfg!(droid) { "MESSAGE" } else if self.focused { "TYPE  ·  ENTER SENDS  ·  SHIFT+ENTER NEW LINE  ·  CTRL+V PASTES" } else { "SUPER+Z OR CLICK TO ANSWER" };
+            let hint = if cfg!(droid) { "MESSAGE" } else if self.focused { "TYPE  ·  ENTER SENDS  ·  SHIFT+ENTER NEW LINE  ·  CTRL+V PASTES" } else { "SUPER+Z OR CLICK TO ANSWER" };
             cr.move_to(mx + ipad, iy + 26.0);
             let _ = show_m(cr, &ellipsize(cr, hint, iw - 2.0 * ipad));
         }
@@ -2961,6 +2965,13 @@ impl App {
                 let me = self.me.clone();
                 self.start_naming(me);
             }
+            Some(Hit::NameSet) => self.finish_naming(),
+            Some(Hit::NameCancel) => self.cancel_naming(),
+            Some(Hit::NameField) => {
+                #[cfg(droid)]
+                android::keyboard(true);
+            }
+            Some(Hit::NameVeil) => {}
             Some(Hit::Qa) => {
                 // the picture is of what was on screen when QA was pressed: the menu too, when it was open
                 self.menu_open = menu_was;
@@ -5007,6 +5018,9 @@ impl App {
         if self.forward.is_some() {
             self.paint_forward_bar(cr, fx, fy, fw, fh);
         }
+        if self.naming.is_some() {
+            self.paint_naming(cr, fx, fy, fw, fh);
+        }
         // the content's reveal: dimmed, then a little over-bright, then itself
         if (b - 1.0).abs() > 0.004 {
             if b < 1.0 {
@@ -6288,12 +6302,6 @@ impl App {
         if self.prog_modifying() {
             return self.prog_modify_send();
         }
-        if let Some(q) = self.naming.take() {
-            let text = self.input.trim().to_string();
-            self.input.clear();
-            self.caret = 0;
-            return self.set_name(q, &text);
-        }
         let text = self.input.trim().to_string();
         // the panel's own commands (not sent): /name NAME
         if let Some(n) = text.strip_prefix("/name") {
@@ -6414,19 +6422,90 @@ impl App {
     }
 
     /// The label of the view of this panel's own inbox: its address (PANEL.LAPTOP), or TO ME before it has one
-    /// NAME: the input line asks for a name for this inbox (what it is called now, ready to change)
+    /// NAME: a dialog in the middle of the pane asks for a name for this inbox (what it is called now, to change)
     fn start_naming(&mut self, q: String) {
         if q.is_empty() {
             return;
         }
         let now = if q == self.me { panel_alias() } else { alias_of(&q).unwrap_or_default() };
-        self.input = now;
-        self.caret = self.input.len();
-        self.status = format!("a new name for {}: Enter sets it, Esc cancels", short_name(&q));
-        self.naming = Some(q);
-        self.focused = true;
-        self.kb_focus = true;
+        self.naming = Some((q, now));
         self.needs_redraw = true;
+    }
+
+    fn finish_naming(&mut self) {
+        if let Some((q, t)) = self.naming.take() {
+            self.set_name(q, &t);
+        }
+        self.needs_redraw = true;
+    }
+
+    fn cancel_naming(&mut self) {
+        self.naming = None;
+        self.needs_redraw = true;
+    }
+
+    /// The naming dialog: centred in the pane over a veil, its own field and buttons
+    fn paint_naming(&self, cr: &Cr, fx: f64, fy: f64, fw: f64, fh: f64) {
+        let Some((q, text)) = &self.naming else { return };
+        let face = LCARS_FONT;
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.72);
+        cr.rectangle(fx, fy, fw, fh);
+        let _ = cr.fill();
+        self.hit(fx, fy, fw, fh, Hit::NameVeil);
+        let (w, h) = ((fw - 60.0).min(600.0), 236.0);
+        let (x, y) = (fx + (fw - w) / 2.0, fy + (fh - h) / 2.0);
+        // an LCARS frame: a lilac bar on top with the title, rounded ends; black inside
+        set(cr, LILAC);
+        rounded(cr, x, y, w, h, 26.0);
+        let _ = cr.fill();
+        set(cr, BLACK);
+        rounded(cr, x + 10.0, y + 50.0, w - 20.0, h - 60.0, 18.0);
+        let _ = cr.fill();
+        let title = if *q == self.me { "NAME THIS PANEL".to_string() } else { format!("NAME {}", short_name(q).to_uppercase()) };
+        font(cr, face, 24.0, false);
+        set(cr, BLACK);
+        cr.move_to(x + 28.0, y + 36.0);
+        let _ = show_m(cr, &ellipsize(cr, &title, w - 56.0));
+        // the field
+        let (ix, iy, iw, ih) = (x + 30.0, y + 72.0, w - 60.0, 50.0);
+        cr.set_source_rgb(0.06, 0.07, 0.1);
+        rounded(cr, ix, iy, iw, ih, 10.0);
+        let _ = cr.fill_preserve();
+        set(cr, AMBER);
+        cr.set_line_width(2.0);
+        let _ = cr.stroke();
+        self.hit(ix, iy, iw, ih, Hit::NameField);
+        font(cr, face, 24.0, false);
+        set(cr, TEXT);
+        cr.move_to(ix + 16.0, iy + 34.0);
+        let _ = show_m(cr, text);
+        let cx = ix + 16.0 + text_w(cr, text) + 2.0;
+        set(cr, AMBER);
+        cr.rectangle(cx, iy + 12.0, 2.0, 27.0);
+        let _ = cr.fill();
+        // what it will be on the bus
+        let word = name_word(text);
+        font(cr, face, 15.0, false);
+        set(cr, DIM);
+        cr.move_to(ix + 4.0, iy + ih + 22.0);
+        let said = if word.is_empty() { "LETTERS, DIGITS AND DASHES".to_string() } else { format!("ON THE BUS: {word}") };
+        let _ = show_m(cr, &ellipsize(cr, &said, iw * 0.55));
+        // SET, CANCEL
+        let (bh, by) = (38.0, y + h - 54.0);
+        let mut bx = x + w - 30.0;
+        for (label, hit, col) in [("SET", Hit::NameSet, if word.is_empty() { IDLE_C } else { AMBER }), ("CANCEL", Hit::NameCancel, RED)] {
+            font(cr, face, 18.0, false);
+            let bw = text_w(cr, label) + 44.0;
+            bx -= bw;
+            set(cr, col);
+            rounded(cr, bx, by, bw, bh, bh / 2.0);
+            let _ = cr.fill();
+            set(cr, BLACK);
+            cr.move_to(bx + 22.0, by + 26.0);
+            let _ = show_m(cr, label);
+            self.hit(bx, by, bw, bh, hit);
+            bx -= 12.0;
+        }
     }
 
     /// The name set: this panel's own (kept in its settings, its listener moves the binding), or an agent's (told to
@@ -7080,12 +7159,28 @@ impl App {
                 _ => {}
             }
         }
-        // NAME: Esc leaves it (Enter sets it, through send)
-        if self.naming.is_some() && ev.keysym == Keysym::Escape {
-            self.naming = None;
-            self.input.clear();
-            self.caret = 0;
-            self.status = "not renamed".into();
+        // the naming dialog takes every key while it is open: Enter sets, Esc cancels, the rest types the name
+        if self.naming.is_some() {
+            match ev.keysym {
+                Keysym::Return | Keysym::KP_Enter => return self.finish_naming(),
+                Keysym::Escape => return self.cancel_naming(),
+                Keysym::BackSpace => {
+                    if let Some((_, t)) = &mut self.naming {
+                        if self.ctrl {
+                            t.clear();
+                        } else {
+                            t.pop();
+                        }
+                    }
+                }
+                _ => {
+                    if let (Some((_, t)), Some(u)) = (&mut self.naming, ev.utf8.as_deref()) {
+                        if !self.ctrl && t.chars().count() < 40 {
+                            t.extend(u.chars().filter(|c| !c.is_control()));
+                        }
+                    }
+                }
+            }
             self.needs_redraw = true;
             return;
         }
@@ -8558,6 +8653,17 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
             app.zoom = z.clamp(0.5, 3.0);
         }
         // --qa: the bug report pane; --form: the server and keys
+        // --naming: the naming dialog over the conversation (--naming self: this panel's)
+        if let Some(i) = std::env::args().position(|a| a == "--naming") {
+            let who = std::env::args().nth(i + 1).unwrap_or_default();
+            if who == "self" {
+                app.me = panel_queue();
+                app.naming = Some((app.me.clone(), "joshua".into()));
+            } else {
+                let to = app.chat();
+                app.naming = Some((to, "Boat CAD port".into()));
+            }
+        }
         if std::env::args().any(|a| a == "--qa") {
             app.open_qa();
         }
