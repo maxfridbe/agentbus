@@ -703,11 +703,10 @@ enum Hit {
     Name,
     /// SETTINGS' PANEL NAME: this panel's own
     NamePanel,
-    /// the naming dialog: its field, SET, CANCEL, and the veil over what is under it (takes the clicks)
+    /// the naming pane: its field, SET, CANCEL
     NameField,
     NameSet,
     NameCancel,
-    NameVeil,
     FormField(usize),
     FormPaste(usize),
     FormFile,
@@ -2971,7 +2970,7 @@ impl App {
                 #[cfg(droid)]
                 android::keyboard(true);
             }
-            Some(Hit::NameVeil) => {}
+
             Some(Hit::Qa) => {
                 // the picture is of what was on screen when QA was pressed: the menu too, when it was open
                 self.menu_open = menu_was;
@@ -3193,7 +3192,7 @@ impl App {
     }
 
     fn interrupted(&self) -> bool {
-        self.menu_open || self.qa.is_some() || self.form.is_some()
+        self.menu_open || self.qa.is_some() || self.form.is_some() || self.naming.is_some()
     }
 
     /// QA: open the pane for the conversation's target, with a picture of the panel as it is now.
@@ -4428,7 +4427,8 @@ impl App {
         prof("north");
         // ---- the west rail: the targets, as edge actions ----
         let targets = self.targets();
-        if !self.live {
+        // (naming takes the Fill: the rail's buttons are put away, not greyed)
+        if !self.live && self.naming.is_none() {
             // the first button sits right under the rail's label (structure) - the label clear above it
             let rail_top = nh + 26.0;
             let rail_bottom = h - sh - ri - 10.0;
@@ -4979,7 +4979,9 @@ impl App {
         }
         let (fx, fy, fw, fh) = whole;
         // the interrupt: the menu in the pane's place, revealed (painted throughout, brightening; never from nothing)
-        if self.menu_open && away >= 0.999 {
+        if self.naming.is_some() && away >= 0.999 {
+            self.paint_naming(cr, (fx, fy, fw, fh), since - 0.32);
+        } else if self.menu_open && away >= 0.999 {
             // a section in MENU's colour
             let (cx, cy, cw, ch) = self.paint_section_north(cr, (fx, fy, fw, fh), AMBER, "SETTINGS", &[("CLOSE".to_string(), Hit::Menu, RED)], "ESC OR MENU RETURNS TO THE MESSAGES");
             self.paint_lcars_menu(cr, cx - 34.0, cy - 70.0, cw + 68.0, ch + 58.0, since - 0.32);
@@ -5018,9 +5020,7 @@ impl App {
         if self.forward.is_some() {
             self.paint_forward_bar(cr, fx, fy, fw, fh);
         }
-        if self.naming.is_some() {
-            self.paint_naming(cr, fx, fy, fw, fh);
-        }
+
         // the content's reveal: dimmed, then a little over-bright, then itself
         if (b - 1.0).abs() > 0.004 {
             if b < 1.0 {
@@ -6429,82 +6429,162 @@ impl App {
         }
         let now = if q == self.me { panel_alias() } else { alias_of(&q).unwrap_or_default() };
         self.naming = Some((q, now));
+        self.menu_open = false;
+        self.menu_t = Some(std::time::Instant::now());
         self.needs_redraw = true;
     }
 
     fn finish_naming(&mut self) {
         if let Some((q, t)) = self.naming.take() {
             self.set_name(q, &t);
+            self.menu_t = Some(std::time::Instant::now());
         }
         self.needs_redraw = true;
     }
 
     fn cancel_naming(&mut self) {
-        self.naming = None;
+        if self.naming.take().is_some() {
+            self.menu_t = Some(std::time::Instant::now());
+        }
         self.needs_redraw = true;
     }
 
-    /// The naming dialog: centred in the pane over a veil, its own field and buttons
-    fn paint_naming(&self, cr: &Cr, fx: f64, fy: f64, fw: f64, fh: f64) {
+    /// NAME: an interrupt, like SETTINGS - a section takes the whole Fill (the messages have gone east). Its opening,
+    /// `t` seconds in: the frame wipes in from the west and flares a little over-bright; the label slides in; the field
+    /// grows across and a light sweeps it; the readout's rows come one after another; SET slides in from the east.
+    fn paint_naming(&self, cr: &Cr, whole: (f64, f64, f64, f64), t: f64) {
         let Some((q, text)) = &self.naming else { return };
         let face = LCARS_FONT;
-        cr.set_source_rgba(0.0, 0.0, 0.0, 0.72);
-        cr.rectangle(fx, fy, fw, fh);
-        let _ = cr.fill();
-        self.hit(fx, fy, fw, fh, Hit::NameVeil);
-        let (w, h) = ((fw - 60.0).min(600.0), 236.0);
-        let (x, y) = (fx + (fw - w) / 2.0, fy + (fh - h) / 2.0);
-        // an LCARS frame: a lilac bar on top with the title, rounded ends; black inside
-        set(cr, LILAC);
-        rounded(cr, x, y, w, h, 26.0);
-        let _ = cr.fill();
-        set(cr, BLACK);
-        rounded(cr, x + 10.0, y + 50.0, w - 20.0, h - 60.0, 18.0);
-        let _ = cr.fill();
-        let title = if *q == self.me { "NAME THIS PANEL".to_string() } else { format!("NAME {}", short_name(q).to_uppercase()) };
-        font(cr, face, 24.0, false);
-        set(cr, BLACK);
-        cr.move_to(x + 28.0, y + 36.0);
-        let _ = show_m(cr, &ellipsize(cr, &title, w - 56.0));
-        // the field
-        let (ix, iy, iw, ih) = (x + 30.0, y + 72.0, w - 60.0, 50.0);
-        cr.set_source_rgb(0.06, 0.07, 0.1);
-        rounded(cr, ix, iy, iw, ih, 10.0);
-        let _ = cr.fill_preserve();
-        set(cr, AMBER);
-        cr.set_line_width(2.0);
-        let _ = cr.stroke();
-        self.hit(ix, iy, iw, ih, Hit::NameField);
-        font(cr, face, 24.0, false);
-        set(cr, TEXT);
-        cr.move_to(ix + 16.0, iy + 34.0);
-        let _ = show_m(cr, text);
-        let cx = ix + 16.0 + text_w(cr, text) + 2.0;
-        set(cr, AMBER);
-        cr.rectangle(cx, iy + 12.0, 2.0, 27.0);
-        let _ = cr.fill();
-        // what it will be on the bus
-        let word = name_word(text);
-        font(cr, face, 15.0, false);
-        set(cr, DIM);
-        cr.move_to(ix + 4.0, iy + ih + 22.0);
-        let said = if word.is_empty() { "LETTERS, DIGITS AND DASHES".to_string() } else { format!("ON THE BUS: {word}") };
-        let _ = show_m(cr, &ellipsize(cr, &said, iw * 0.55));
-        // SET, CANCEL
-        let (bh, by) = (38.0, y + h - 54.0);
-        let mut bx = x + w - 30.0;
-        for (label, hit, col) in [("SET", Hit::NameSet, if word.is_empty() { IDLE_C } else { AMBER }), ("CANCEL", Hit::NameCancel, RED)] {
+        let (fx, fy, fw, fh) = whole;
+        let k = |from: f64, dur: f64| ease_out(((t - from) / dur).clamp(0.0, 1.0));
+        let me = *q == self.me;
+        let title = if me { "NAME THIS PANEL".to_string() } else { format!("NAME  ·  {}", short_name(q).to_uppercase()) };
+        // the frame: wiped in from the west edge
+        let wipe = k(0.0, 0.38);
+        let _ = cr.save();
+        cr.rectangle(fx, fy, fw * wipe, fh);
+        cr.clip();
+        let (cx, cy, cw, ch) =
+            self.paint_section_north(cr, whole, LILAC, &title, &[("CANCEL".to_string(), Hit::NameCancel, RED)], "ENTER SETS IT  ·  ESC OR CANCEL RETURNS TO THE MESSAGES");
+        let _ = cr.restore();
+        // with a group: the content drawn, then put down at an opacity
+        let faded = |a: f64, draw: &dyn Fn()| {
+            if a <= 0.0 {
+                return;
+            }
+            cr.push_group();
+            draw();
+            let _ = cr.pop_group_to_source();
+            let _ = cr.paint_with_alpha(a.min(1.0));
+        };
+        let (mx, mw) = (cx, cw);
+        let mut y = cy + 14.0;
+        // the label, from the west
+        let a = k(0.22, 0.30);
+        faded(a, &|| {
             font(cr, face, 18.0, false);
-            let bw = text_w(cr, label) + 44.0;
-            bx -= bw;
-            set(cr, col);
+            set(cr, DIM);
+            cr.move_to(mx - 40.0 * (1.0 - a), y + 18.0);
+            let _ = show_m(cr, if me { "WHAT TO CALL THIS PANEL" } else { "WHAT TO CALL THIS AGENT" });
+        });
+        y += 34.0;
+        // the field: grows across, its edge amber, the name in it
+        let grow = k(0.30, 0.42);
+        let (ix, iy, ih) = (mx, y, 68.0);
+        let iw = (mw * grow).max(0.0);
+        if iw > 2.0 {
+            cr.set_source_rgb(0.06, 0.07, 0.1);
+            rounded(cr, ix, iy, iw, ih, 12.0);
+            let _ = cr.fill_preserve();
+            set(cr, AMBER);
+            cr.set_line_width(2.5);
+            let _ = cr.stroke();
+            self.hit(ix, iy, iw, ih, Hit::NameField);
+            let _ = cr.save();
+            rounded(cr, ix, iy, iw, ih, 12.0);
+            cr.clip();
+            font(cr, face, 32.0, false);
+            set(cr, TEXT);
+            cr.move_to(ix + 20.0, iy + 46.0);
+            let _ = show_m(cr, text);
+            let tx = ix + 20.0 + text_w(cr, text) + 2.0;
+            if t > 0.72 {
+                set(cr, AMBER);
+                cr.rectangle(tx, iy + 14.0, 3.0, 40.0);
+                let _ = cr.fill();
+            }
+            // the sweep: a band of light crossing the field once it is open
+            let sw = ((t - 0.62) / 0.42).clamp(0.0, 1.0);
+            if sw > 0.0 && sw < 1.0 {
+                let bx = ix - 80.0 + (iw + 160.0) * ease_in_out(sw);
+                let g = cairo::LinearGradient::new(bx - 70.0, 0.0, bx + 70.0, 0.0);
+                g.add_color_stop_rgba(0.0, 1.0, 0.85, 0.6, 0.0);
+                g.add_color_stop_rgba(0.5, 1.0, 0.85, 0.6, 0.32);
+                g.add_color_stop_rgba(1.0, 1.0, 0.85, 0.6, 0.0);
+                let _ = cr.set_source(&g);
+                cr.rectangle(ix, iy, iw, ih);
+                let _ = cr.fill();
+            }
+            let _ = cr.restore();
+        }
+        y += ih + 26.0;
+        // the readout: what it will be on the bus, what it is now, its address (each row in its turn)
+        let word = name_word(text);
+        let now = if me { panel_alias() } else { alias_of(q).unwrap_or_else(|| "-".into()) };
+        let rows: [(&str, String, (f64, f64, f64)); 3] = [
+            ("ON THE BUS", if word.is_empty() { "LETTERS, DIGITS AND DASHES".into() } else { word.clone() }, if word.is_empty() { RED } else { AMBER }),
+            ("CALLED NOW", now, LILAC),
+            ("ADDRESS", q.clone(), BLUE),
+        ];
+        for (i, (label, value, col)) in rows.iter().enumerate() {
+            let a = k(0.70 + i as f64 * 0.11, 0.26);
+            let yy = y;
+            faded(a, &|| {
+                let dx = 30.0 * (1.0 - a);
+                // a small LCARS block in the row's colour, its label, then the value
+                set(cr, *col);
+                rounded_corners(cr, mx + dx, yy, 14.0, 30.0, [6.0, 0.0, 0.0, 6.0]);
+                let _ = cr.fill();
+                font(cr, face, 16.0, false);
+                set(cr, DIM);
+                cr.move_to(mx + 26.0 + dx, yy + 21.0);
+                let _ = show_m(cr, label);
+                font(cr, face, 19.0, false);
+                set(cr, TEXT);
+                cr.move_to(mx + 170.0 + dx, yy + 22.0);
+                let _ = show_m(cr, &ellipsize(cr, value, (mw - 330.0).max(80.0)));
+            });
+            y += 40.0;
+        }
+        // SET, from the east
+        let a = k(1.02, 0.30);
+        font(cr, face, 20.0, false);
+        let (bw, bh) = (text_w(cr, "SET") + 80.0, 46.0);
+        let bx = mx + mw - bw + 60.0 * (1.0 - a);
+        let by = (y + 10.0).min(cy + ch - bh - 6.0);
+        faded(a, &|| {
+            set(cr, if word.is_empty() { IDLE_C } else { AMBER });
             rounded(cr, bx, by, bw, bh, bh / 2.0);
             let _ = cr.fill();
             set(cr, BLACK);
-            cr.move_to(bx + 22.0, by + 26.0);
-            let _ = show_m(cr, label);
-            self.hit(bx, by, bw, bh, hit);
-            bx -= 12.0;
+            font(cr, face, 20.0, false);
+            cr.move_to(bx + 40.0, by + 31.0);
+            let _ = show_m(cr, "SET");
+        });
+        if a > 0.5 {
+            self.hit(bx, by, bw, bh, Hit::NameSet);
+        }
+        // the frame's flare: dim as it wipes, a little over-bright, then itself
+        let r = ((t - 0.05) / 0.9).clamp(0.0, 1.0);
+        let b = if r < 0.5 { 0.6 + 0.52 * ease_out(r / 0.5) } else { 1.12 - 0.12 * ease_out((r - 0.5) / 0.5) };
+        if (b - 1.0).abs() > 0.004 {
+            if b < 1.0 {
+                cr.set_source_rgba(0.0, 0.0, 0.0, 1.0 - b);
+            } else {
+                cr.set_source_rgba(1.0, 1.0, 1.0, (b - 1.0) * 0.5);
+            }
+            cr.rectangle(fx, fy, fw * wipe, fh);
+            let _ = cr.fill();
         }
     }
 
@@ -6690,7 +6770,7 @@ impl App {
     fn animating(&self) -> bool {
         let now = std::time::Instant::now();
         self.anim.is_some()
-            || self.menu_t.is_some_and(|t| now.duration_since(t) < Duration::from_millis(720))
+            || self.menu_t.is_some_and(|t| now.duration_since(t) < Duration::from_millis(if self.naming.is_some() { 1700 } else { 720 }))
             || (self.scroll_to.get() - self.scroll_px.get()).abs() > 0.01
             || self.rail_t.get().is_some_and(|t| now.duration_since(t) < Duration::from_millis(420))
             || self.view_slide.is_some_and(|(_, _, _, t)| now.duration_since(t) < Duration::from_millis(280))
@@ -8656,6 +8736,8 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
         // --naming: the naming dialog over the conversation (--naming self: this panel's)
         if let Some(i) = std::env::args().position(|a| a == "--naming") {
             let who = std::env::args().nth(i + 1).unwrap_or_default();
+            let at: f64 = std::env::args().skip_while(|a| a != "--naming-at").nth(1).and_then(|v| v.parse().ok()).unwrap_or(3.0);
+            app.menu_t = std::time::Instant::now().checked_sub(Duration::from_secs_f64(at));
             if who == "self" {
                 app.me = panel_queue();
                 app.naming = Some((app.me.clone(), "joshua".into()));
