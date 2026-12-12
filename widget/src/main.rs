@@ -2146,7 +2146,7 @@ impl App {
             font(cr, face, 16.0, false);
             set(cr, DIM);
             // (a phone has none of the desktop's keys)
-            let hint = if cfg!(droid) { "MESSAGE" } else if self.focused { "TYPE  ·  ENTER SENDS  ·  SHIFT+ENTER NEW LINE  ·  CTRL+V PASTES" } else { "SUPER+Z OR CLICK TO ANSWER" };
+            let hint = if self.naming.is_some() { "TYPE A NAME  ·  ENTER SETS IT  ·  ESC CANCELS" } else if cfg!(droid) { "MESSAGE" } else if self.focused { "TYPE  ·  ENTER SENDS  ·  SHIFT+ENTER NEW LINE  ·  CTRL+V PASTES" } else { "SUPER+Z OR CLICK TO ANSWER" };
             cr.move_to(mx + ipad, iy + 26.0);
             let _ = show_m(cr, &ellipsize(cr, hint, iw - 2.0 * ipad));
         }
@@ -2199,8 +2199,10 @@ impl App {
         self.hit(sx, iy, send_w, ih, Hit::Send);
         font(cr, face, size, false);
         set(cr, BLACK);
-        cr.move_to(sx + (send_w - text_w(cr, "SEND")) / 2.0, iy + ih / 2.0 + 7.0);
-        let _ = show_m(cr, "SEND");
+        // (the line's action: SET when it is a name being typed)
+        let act = if self.naming.is_some() { "SET" } else { "SEND" };
+        cr.move_to(sx + (send_w - text_w(cr, act)) / 2.0, iy + ih / 2.0 + 7.0);
+        let _ = show_m(cr, act);
         iy
     }
 
@@ -4213,7 +4215,7 @@ impl App {
         // (a folded phone is narrower still)
         let rail = if w < 440.0 { self.rail_w.min(96.0) } else if narrow { self.rail_w.min(112.0) } else { self.rail_w };
         let rail_open = rail.min(w * 0.5).max(96.0);
-        let (sw, nh, sh, ro, ri) = (if self.live { RAIL_SHUT } else { rail_open }, 46.0, 34.0, 52.0, 30.0);
+        let (sw, nh, sh, ro, ri) = (if self.live || self.naming.is_some() { RAIL_SHUT } else { rail_open }, 46.0, 34.0, 52.0, 30.0);
         self.fill_x.set(sw);
         // the navigation on the right: the geometry mirrored (the text in it upright); the Fill unmirrored below
         let mirror = mirrored();
@@ -4317,13 +4319,6 @@ impl App {
             actions.push((if self.pinned { "UNPIN" } else { "PIN" }, Hit::Pin));
         }
         actions.push(("MENU", Hit::Menu));
-        // naming the conversation's agent (or panel): its name on the bus, for everyone
-        {
-            let to = self.chat();
-            if (to.starts_with("agent.") || is_panel(&to)) && !to.contains(['*', '#']) && to != self.me {
-                actions.insert(0, ("NAME", Hit::Name));
-            }
-        }
         if self.update_ready {
             actions.insert(0, ("UPDATE", Hit::Update));
         }
@@ -4414,8 +4409,6 @@ impl App {
                 Hit::Menu if self.menu_open => AMBER,
                 Hit::Menu => BLUE,
                 Hit::Qa => ORANGE,
-                Hit::Name if self.naming.is_some() => AMBER,
-                Hit::Name => LILAC,
                 _ => ROSE,
             };
             self.segment(cr, px, 0.0, bw, nh, color, label, 17.0, hit);
@@ -4753,12 +4746,8 @@ impl App {
         } else {
             short_name(&self.chat()).to_uppercase()
         };
-        font(cr, face, 28.0, false);
         // (the main accent: amber, red in WORK)
         let main = if is_work() { WORK_RED } else { AMBER };
-        set(cr, main);
-        cr.move_to(mx, fy + 44.0);
-        let _ = show_m(cr, &ellipsize(cr, &who, mw - if mw < 520.0 { 90.0 } else { 260.0 }));
         set(cr, main);
         cr.rectangle(mx, fy + 56.0, mw, 3.0);
         let _ = cr.fill();
@@ -4900,6 +4889,38 @@ impl App {
         let _ = cr.restore();
         self.hit_clip.set(None);
         self.hidden_older.set(older);
+        // the title, and RENAME beside it, now that OLDER ABOVE's room is known
+        font(cr, face, 28.0, false);
+        set(cr, main);
+        cr.move_to(mx, fy + 44.0);
+        // room kept east of the title: RENAME beside it, and OLDER ABOVE at the end (as last painted)
+        let to = self.chat();
+        let renamable = !self.live && (to.starts_with("agent.") || is_panel(&to)) && !to.contains(['*', '#']) && to != self.me;
+        let older_w = if older > 0 {
+            font(cr, face, 14.0, false);
+            let l = if mw < 520.0 { format!("{} OLDER", older) } else { format!("{} OLDER ABOVE  ·  TAP, WHEEL OR PAGE UP", older) };
+            text_w(cr, &l) + 28.0 + 18.0
+        } else {
+            0.0
+        };
+        font(cr, face, 28.0, false);
+        let keep = if renamable { 130.0 } else { 0.0 } + older_w.max(if mw < 520.0 { 20.0 } else { 60.0 });
+        let shown = ellipsize(cr, &who, (mw - keep).max(100.0));
+        let _ = show_m(cr, &shown);
+        // RENAME, beside the title: the conversation's agent (or another panel) gets a name on the bus
+        if renamable {
+            let rx = mx + text_w(cr, &shown) + 18.0;
+            font(cr, face, 16.0, false);
+            let rw = text_w(cr, "RENAME") + 32.0;
+            set(cr, LILAC);
+            rounded(cr, rx, fy + 20.0, rw, 30.0, 15.0);
+            let _ = cr.fill();
+            set(cr, BLACK);
+            cr.move_to(rx + 16.0, fy + 41.0);
+            let _ = show_m(cr, "RENAME");
+            self.hit(rx, fy + 20.0, rw, 30.0, Hit::Name);
+            font(cr, face, 28.0, false);
+        }
         // where the list is: older ones above, newer ones below (a click goes back to the newest)
         font(cr, face, 14.0, false);
         if self.hidden_older.get() > 0 {
@@ -6302,6 +6323,9 @@ impl App {
         if self.prog_modifying() {
             return self.prog_modify_send();
         }
+        if self.naming.is_some() {
+            return self.finish_naming();
+        }
         let text = self.input.trim().to_string();
         // the panel's own commands (not sent): /name NAME
         if let Some(n) = text.strip_prefix("/name") {
@@ -6428,46 +6452,50 @@ impl App {
             return;
         }
         let now = if q == self.me { panel_alias() } else { alias_of(&q).unwrap_or_default() };
-        self.naming = Some((q, now));
+        // the line is the chat's own control with its own text: the message being written is kept aside meanwhile
+        let draft = std::mem::replace(&mut self.input, now);
+        self.caret = self.input.len();
+        self.focused = true;
+        self.kb_focus = true;
+        self.naming = Some((q, draft));
         self.menu_open = false;
         self.menu_t = Some(std::time::Instant::now());
         self.needs_redraw = true;
     }
 
     fn finish_naming(&mut self) {
-        if let Some((q, t)) = self.naming.take() {
-            self.set_name(q, &t);
+        if let Some((q, draft)) = self.naming.take() {
+            let name = std::mem::replace(&mut self.input, draft);
+            self.caret = self.input.len();
+            self.set_name(q, &name);
             self.menu_t = Some(std::time::Instant::now());
         }
         self.needs_redraw = true;
     }
 
     fn cancel_naming(&mut self) {
-        if self.naming.take().is_some() {
+        if let Some((_, draft)) = self.naming.take() {
+            self.input = draft;
+            self.caret = self.input.len();
             self.menu_t = Some(std::time::Instant::now());
         }
         self.needs_redraw = true;
     }
 
-    /// NAME: an interrupt, like SETTINGS - a section takes the whole Fill (the messages have gone east). Its opening,
-    /// `t` seconds in: the frame wipes in from the west and flares a little over-bright; the label slides in; the field
-    /// grows across and a light sweeps it; the readout's rows come one after another; SET slides in from the east.
+    /// RENAME: an interrupt - it takes the whole Fill (the messages have gone east, the rail is shut). A title as the
+    /// conversation's (amber over its rule) with CANCEL beside it, the readout, and at the foot the line to type in: the
+    /// chat's own control (TALK, KEYS and the keyboard, swipe, paste), its action SET. Its opening, `t` seconds in:
+    /// the title slides in from the west as its rule draws across; the readout's rows come one after another; the line
+    /// rises into its place; the whole flares a little over-bright and settles.
     fn paint_naming(&self, cr: &Cr, whole: (f64, f64, f64, f64), t: f64) {
-        let Some((q, text)) = &self.naming else { return };
+        let Some((q, _)) = &self.naming else { return };
         let face = LCARS_FONT;
         let (fx, fy, fw, fh) = whole;
         let k = |from: f64, dur: f64| ease_out(((t - from) / dur).clamp(0.0, 1.0));
         let me = *q == self.me;
-        let title = if me { "NAME THIS PANEL".to_string() } else { format!("NAME  ·  {}", short_name(q).to_uppercase()) };
-        // the frame: wiped in from the west edge
-        let wipe = k(0.0, 0.38);
-        let _ = cr.save();
-        cr.rectangle(fx, fy, fw * wipe, fh);
-        cr.clip();
-        let (cx, cy, cw, ch) =
-            self.paint_section_north(cr, whole, LILAC, &title, &[("CANCEL".to_string(), Hit::NameCancel, RED)], "ENTER SETS IT  ·  ESC OR CANCEL RETURNS TO THE MESSAGES");
-        let _ = cr.restore();
-        // with a group: the content drawn, then put down at an opacity
+        let (mx, mw) = (fx + 28.0, fw - 56.0);
+        let ipad = if mw < 300.0 { 10.0 } else { 22.0 };
+        let main = if is_work() { WORK_RED } else { AMBER };
         let faded = |a: f64, draw: &dyn Fn()| {
             if a <= 0.0 {
                 return;
@@ -6477,71 +6505,50 @@ impl App {
             let _ = cr.pop_group_to_source();
             let _ = cr.paint_with_alpha(a.min(1.0));
         };
-        let (mx, mw) = (cx, cw);
-        let mut y = cy + 14.0;
-        // the label, from the west
-        let a = k(0.22, 0.30);
+        // the title and CANCEL, from the west; the rule drawn across under them
+        let title = if me { "RENAME THIS PANEL".to_string() } else { format!("RENAME {}", short_name(q).to_uppercase()) };
+        let a = k(0.0, 0.34);
+        let dx = -60.0 * (1.0 - a);
         faded(a, &|| {
-            font(cr, face, 18.0, false);
-            set(cr, DIM);
-            cr.move_to(mx - 40.0 * (1.0 - a), y + 18.0);
-            let _ = show_m(cr, if me { "WHAT TO CALL THIS PANEL" } else { "WHAT TO CALL THIS AGENT" });
+            font(cr, face, 28.0, false);
+            set(cr, main);
+            cr.move_to(mx + dx, fy + 44.0);
+            let shown = ellipsize(cr, &title, mw - 190.0);
+            let _ = show_m(cr, &shown);
+            let rx = mx + dx + text_w(cr, &shown) + 18.0;
+            font(cr, face, 16.0, false);
+            let rw = text_w(cr, "CANCEL") + 32.0;
+            set(cr, RED);
+            rounded(cr, rx, fy + 20.0, rw, 30.0, 15.0);
+            let _ = cr.fill();
+            set(cr, BLACK);
+            cr.move_to(rx + 16.0, fy + 41.0);
+            let _ = show_m(cr, "CANCEL");
         });
-        y += 34.0;
-        // the field: grows across, its edge amber, the name in it
-        let grow = k(0.30, 0.42);
-        let (ix, iy, ih) = (mx, y, 68.0);
-        let iw = (mw * grow).max(0.0);
-        if iw > 2.0 {
-            cr.set_source_rgb(0.06, 0.07, 0.1);
-            rounded(cr, ix, iy, iw, ih, 12.0);
-            let _ = cr.fill_preserve();
-            set(cr, AMBER);
-            cr.set_line_width(2.5);
-            let _ = cr.stroke();
-            self.hit(ix, iy, iw, ih, Hit::NameField);
-            let _ = cr.save();
-            rounded(cr, ix, iy, iw, ih, 12.0);
-            cr.clip();
-            font(cr, face, 32.0, false);
-            set(cr, TEXT);
-            cr.move_to(ix + 20.0, iy + 46.0);
-            let _ = show_m(cr, text);
-            let tx = ix + 20.0 + text_w(cr, text) + 2.0;
-            if t > 0.72 {
-                set(cr, AMBER);
-                cr.rectangle(tx, iy + 14.0, 3.0, 40.0);
-                let _ = cr.fill();
-            }
-            // the sweep: a band of light crossing the field once it is open
-            let sw = ((t - 0.62) / 0.42).clamp(0.0, 1.0);
-            if sw > 0.0 && sw < 1.0 {
-                let bx = ix - 80.0 + (iw + 160.0) * ease_in_out(sw);
-                let g = cairo::LinearGradient::new(bx - 70.0, 0.0, bx + 70.0, 0.0);
-                g.add_color_stop_rgba(0.0, 1.0, 0.85, 0.6, 0.0);
-                g.add_color_stop_rgba(0.5, 1.0, 0.85, 0.6, 0.32);
-                g.add_color_stop_rgba(1.0, 1.0, 0.85, 0.6, 0.0);
-                let _ = cr.set_source(&g);
-                cr.rectangle(ix, iy, iw, ih);
-                let _ = cr.fill();
-            }
-            let _ = cr.restore();
+        if a > 0.5 {
+            font(cr, face, 28.0, false);
+            let shown = ellipsize(cr, &title, mw - 190.0);
+            let rx = mx + text_w(cr, &shown) + 18.0;
+            font(cr, face, 16.0, false);
+            self.hit(rx, fy + 20.0, text_w(cr, "CANCEL") + 32.0, 30.0, Hit::NameCancel);
         }
-        y += ih + 26.0;
+        set(cr, main);
+        cr.rectangle(mx, fy + 56.0, mw * k(0.05, 0.45), 3.0);
+        let _ = cr.fill();
         // the readout: what it will be on the bus, what it is now, its address (each row in its turn)
-        let word = name_word(text);
+        let word = name_word(&self.input);
         let now = if me { panel_alias() } else { alias_of(q).unwrap_or_else(|| "-".into()) };
         let rows: [(&str, String, (f64, f64, f64)); 3] = [
             ("ON THE BUS", if word.is_empty() { "LETTERS, DIGITS AND DASHES".into() } else { word.clone() }, if word.is_empty() { RED } else { AMBER }),
             ("CALLED NOW", now, LILAC),
             ("ADDRESS", q.clone(), BLUE),
         ];
+        let mut y = fy + 84.0;
         for (i, (label, value, col)) in rows.iter().enumerate() {
-            let a = k(0.70 + i as f64 * 0.11, 0.26);
+            let a = k(0.30 + i as f64 * 0.12, 0.28);
             let yy = y;
             faded(a, &|| {
                 let dx = 30.0 * (1.0 - a);
-                // a small LCARS block in the row's colour, its label, then the value
                 set(cr, *col);
                 rounded_corners(cr, mx + dx, yy, 14.0, 30.0, [6.0, 0.0, 0.0, 6.0]);
                 let _ = cr.fill();
@@ -6552,30 +6559,22 @@ impl App {
                 font(cr, face, 19.0, false);
                 set(cr, TEXT);
                 cr.move_to(mx + 170.0 + dx, yy + 22.0);
-                let _ = show_m(cr, &ellipsize(cr, value, (mw - 330.0).max(80.0)));
+                let _ = show_m(cr, &ellipsize(cr, value, (mw - 190.0).max(80.0)));
             });
             y += 40.0;
         }
-        // SET, from the east
-        let a = k(1.02, 0.30);
-        font(cr, face, 20.0, false);
-        let (bw, bh) = (text_w(cr, "SET") + 80.0, 46.0);
-        let bx = mx + mw - bw + 60.0 * (1.0 - a);
-        let by = (y + 10.0).min(cy + ch - bh - 6.0);
+        // the line, rising into its place at the foot (as the chat's)
+        let a = k(0.55, 0.40);
+        let lift = 70.0 * (1.0 - a);
+        let _ = cr.save();
+        cr.translate(0.0, lift);
         faded(a, &|| {
-            set(cr, if word.is_empty() { IDLE_C } else { AMBER });
-            rounded(cr, bx, by, bw, bh, bh / 2.0);
-            let _ = cr.fill();
-            set(cr, BLACK);
-            font(cr, face, 20.0, false);
-            cr.move_to(bx + 40.0, by + 31.0);
-            let _ = show_m(cr, "SET");
+            self.paint_input_line(cr, mx, mw, fy + fh, ipad);
         });
-        if a > 0.5 {
-            self.hit(bx, by, bw, bh, Hit::NameSet);
-        }
-        // the frame's flare: dim as it wipes, a little over-bright, then itself
-        let r = ((t - 0.05) / 0.9).clamp(0.0, 1.0);
+        let _ = cr.restore();
+        // (its targets are where it settles: hits are kept in the pane's own coordinates, not the lift's)
+        // the flare: dim at first, a little over-bright, then itself
+        let r = (t / 0.95).clamp(0.0, 1.0);
         let b = if r < 0.5 { 0.6 + 0.52 * ease_out(r / 0.5) } else { 1.12 - 0.12 * ease_out((r - 0.5) / 0.5) };
         if (b - 1.0).abs() > 0.004 {
             if b < 1.0 {
@@ -6583,7 +6582,7 @@ impl App {
             } else {
                 cr.set_source_rgba(1.0, 1.0, 1.0, (b - 1.0) * 0.5);
             }
-            cr.rectangle(fx, fy, fw * wipe, fh);
+            cr.rectangle(fx, fy, fw, fh);
             let _ = cr.fill();
         }
     }
@@ -7239,30 +7238,9 @@ impl App {
                 _ => {}
             }
         }
-        // the naming dialog takes every key while it is open: Enter sets, Esc cancels, the rest types the name
-        if self.naming.is_some() {
-            match ev.keysym {
-                Keysym::Return | Keysym::KP_Enter => return self.finish_naming(),
-                Keysym::Escape => return self.cancel_naming(),
-                Keysym::BackSpace => {
-                    if let Some((_, t)) = &mut self.naming {
-                        if self.ctrl {
-                            t.clear();
-                        } else {
-                            t.pop();
-                        }
-                    }
-                }
-                _ => {
-                    if let (Some((_, t)), Some(u)) = (&mut self.naming, ev.utf8.as_deref()) {
-                        if !self.ctrl && t.chars().count() < 40 {
-                            t.extend(u.chars().filter(|c| !c.is_control()));
-                        }
-                    }
-                }
-            }
-            self.needs_redraw = true;
-            return;
+        // naming: Esc leaves it; Enter sets it (send); the rest edits its line as the chat's line is edited
+        if self.naming.is_some() && ev.keysym == Keysym::Escape {
+            return self.cancel_naming();
         }
         // MODIFY: Enter sends the change asked for, Esc leaves it (the program stays)
         #[cfg(linux_desk)]
@@ -8737,14 +8715,18 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
         if let Some(i) = std::env::args().position(|a| a == "--naming") {
             let who = std::env::args().nth(i + 1).unwrap_or_default();
             let at: f64 = std::env::args().skip_while(|a| a != "--naming-at").nth(1).and_then(|v| v.parse().ok()).unwrap_or(3.0);
-            app.menu_t = std::time::Instant::now().checked_sub(Duration::from_secs_f64(at));
             if who == "self" {
                 app.me = panel_queue();
-                app.naming = Some((app.me.clone(), "joshua".into()));
+                app.start_naming(app.me.clone());
+                app.input = "joshua".into();
             } else {
                 let to = app.chat();
-                app.naming = Some((to, "Boat CAD port".into()));
+                app.start_naming(to);
+                app.input = "Boat CAD port".into();
             }
+            app.caret = app.input.len();
+            app.osk = std::env::args().any(|a| a == "--keys");
+            app.menu_t = std::time::Instant::now().checked_sub(Duration::from_secs_f64(at));
         }
         if std::env::args().any(|a| a == "--qa") {
             app.open_qa();
