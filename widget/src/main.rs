@@ -5456,11 +5456,6 @@ impl App {
             south.push((if v.zoom > 1.001 { format!("{}%", (v.zoom * 100.0).round()) } else { "FIT".into() }, Hit::ViewZoom(0), LILAC));
             south.push(("ZOOM -".into(), Hit::ViewZoom(-1), AMBER));
         }
-        if let Some((_, n, page)) = &v.pdf {
-            south.push(("PAGE +".into(), Hit::ViewPage(1), if page + 1 < *n { BLUE } else { IDLE_C }));
-            south.push((format!("{} OF {n}", page + 1), Hit::ViewPage(0), LILAC));
-            south.push(("PAGE -".into(), Hit::ViewPage(-1), if *page > 0 { BLUE } else { IDLE_C }));
-        }
         #[cfg(linux_desk)]
         if let Some(p) = &v.prog {
             if !p.from.is_empty() {
@@ -5622,6 +5617,10 @@ impl App {
                     for (label, hit, col) in &south {
                         font(cr, LCARS_FONT, 16.0, false);
                         let b = text_w(cr, label) + 30.0;
+                        // what does not fit is left off (a phone: pinch zooms)
+                        if fx0 + b > sx + sww - rail - ri_bot - 40.0 {
+                            break;
+                        }
                         set(cr, BLACK);
                         cr.rectangle(fx0 - GUT, fy0, GUT, sh_arm);
                         cr.rectangle(fx0 + b, fy0, GUT, sh_arm);
@@ -5670,6 +5669,9 @@ impl App {
                     for (label, hit, col) in &south {
                         font(cr, LCARS_FONT, 16.0, false);
                         let b = text_w(cr, label) + 30.0;
+                        if fx0 - b - GUT < sx + rail + ri_bot + 40.0 {
+                            break;
+                        }
                         fx0 -= b;
                         set(cr, BLACK);
                         cr.rectangle(fx0 - GUT, fy0, GUT, sh_arm);
@@ -5696,7 +5698,27 @@ impl App {
             let total_cards = self.cards().len();
             let has_prev = v.msg_idx.is_some_and(|i| i > 0);
             let has_next = v.msg_idx.is_some_and(|i| i + 1 < total_cards);
-            if show_controls && v.msg_idx.is_some() && ravail >= 70.0 {
+            // a PDF: the bar pages it instead (PREV, NEXT, the page and the pages above them)
+            if let (true, Some((_, n, page))) = (show_controls && ravail >= 70.0, &v.pdf) {
+                let btn_h = ((ravail - GUT * 3.0 - 14.0) / 2.0).clamp(32.0, 64.0);
+                let mid = rtop + 14.0 + (ravail - 14.0 - (2.0 * btn_h + GUT)) / 2.0;
+                let py = mid;
+                set(cr, BLACK);
+                cr.rectangle(rx, py - GUT, rail, GUT);
+                cr.rectangle(rx, py + btn_h, rail, GUT);
+                let _ = cr.fill();
+                self.section_action(cr, rx, py, rail, btn_h, if *page > 0 { LILAC } else { IDLE_C }, "PREV", Hit::ViewPage(-1));
+                let ny = py + btn_h + GUT;
+                set(cr, BLACK);
+                cr.rectangle(rx, ny + btn_h, rail, GUT);
+                let _ = cr.fill();
+                self.section_action(cr, rx, ny, rail, btn_h, if page + 1 < *n { AMBER } else { IDLE_C }, "NEXT", Hit::ViewPage(1));
+                font(cr, LCARS_FONT, 12.0, false);
+                set(cr, BLACK);
+                let cnt = format!("{}/{}", page + 1, n);
+                cr.move_to(rx + (rail - text_w(cr, &cnt)) / 2.0, rtop + 12.0);
+                let _ = show_m(cr, &cnt);
+            } else if show_controls && v.msg_idx.is_some() && ravail >= 70.0 {
                 let btn_h = ((ravail - GUT * 3.0) / 2.0).clamp(32.0, 64.0);
                 let mid = rtop + (ravail - (2.0 * btn_h + GUT)) / 2.0;
                 // PREV (older)
@@ -9256,6 +9278,148 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
                     app.pointer_event(Ptr::Release, (pts[pts.len() - 1].0 * z, pts[pts.len() - 1].1 * z));
                 }
                 eprintln!("swipe {w}: line {:?}  others {:?}", app.input, app.swipe_alts);
+            }
+        }
+        // --gestures: the viewer's picture worked as a hand would, through the panel's own pointer and touch handling
+        // (wheel, drag, double click, pinch, one-finger pan, swipe, keys), each step's zoom, pan and page printed
+        if std::env::args().any(|a| a == "--gestures") {
+            let _ = app.panel_picture();
+            let z = app.zoom;
+            let (bx, by, bw, bh, _, _) = app.view_img.get().expect("a picture in the viewer");
+            let (cx, cy) = (bx + bw / 2.0, by + bh / 2.0);
+            // Fill coordinates to the surface's (the rail's width added back; the mirror undone)
+            let sp = |app: &App, x: f64, y: f64| {
+                let probe = app.fill_lx(0.0);
+                let sx = if app.fill_lx(10.0) > probe { x - probe } else { probe - x };
+                (sx * z, y * z)
+            };
+            let state = |app: &App, what: &str| {
+                let v = app.viewer.as_ref().unwrap();
+                eprintln!("{what:<34} zoom {:>5.2}  pan ({:>7.1}, {:>7.1})  page {:?}", v.zoom, v.pan.0, v.pan.1, v.pdf.as_ref().map(|p| p.2 + 1));
+            };
+            // a frame drawn (a PDF's page changed: drawn here, as the panel's thread would)
+            let redraw = |app: &mut App| {
+                if let Some(v) = app.viewer.as_mut() {
+                    if let (None, Some((src, _, p))) = (&v.image, &v.pdf) {
+                        v.image = pdf::render(src, *p, 2.0);
+                    }
+                }
+                let _ = app.panel_picture();
+            };
+            state(app, "opened");
+            // the wheel, three notches in, over a point right of and above the centre
+            let p = sp(app, cx + bw / 4.0, cy - bh / 4.0);
+            app.pointer_event(Ptr::Motion, p);
+            for _ in 0..3 {
+                app.pointer_event(Ptr::Axis { value120: -120, absolute: 0.0 }, p);
+            }
+            state(app, "wheel x3 in (right, above)");
+            redraw(app);
+            // the mouse dragging it 120 right, 80 down
+            let (a, b) = (sp(app, cx, cy), sp(app, cx + 120.0, cy + 80.0));
+            app.pointer_event(Ptr::Motion, a);
+            app.pointer_event(Ptr::Press, a);
+            for k in 1..=10 {
+                let t = k as f64 / 10.0;
+                app.pointer_event(Ptr::Motion, (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+            }
+            app.pointer_event(Ptr::Release, b);
+            state(app, "mouse drag (+120, +80)");
+            // a double click: back to fit
+            redraw(app);
+            app.last_tap = None;
+            for _ in 0..2 {
+                app.pointer_event(Ptr::Press, a);
+                app.pointer_event(Ptr::Release, a);
+            }
+            state(app, "double click (zoomed: to fit)");
+            // two fingers spread from 100 apart to 300 apart about the centre, then moved 50 up together
+            redraw(app);
+            let f = |app: &App, x: f64, y: f64| sp(app, x, y);
+            app.touch_down(1, f(app, cx - 50.0, cy));
+            app.touch_down(2, f(app, cx + 50.0, cy));
+            for k in 1..=10 {
+                let d = 50.0 + 100.0 * k as f64 / 10.0;
+                app.touch_motion(1, f(app, cx - d, cy));
+                app.touch_motion(2, f(app, cx + d, cy));
+            }
+            state(app, "pinch out 100 -> 300 apart");
+            for k in 1..=5 {
+                let up = 10.0 * k as f64;
+                app.touch_motion(1, f(app, cx - 150.0, cy - up));
+                app.touch_motion(2, f(app, cx + 150.0, cy - up));
+            }
+            state(app, "both fingers 50 up");
+            app.touch_up(1);
+            app.touch_up(2);
+            state(app, "fingers lifted");
+            // one finger panning 100 left
+            redraw(app);
+            app.touch_down(3, f(app, cx, cy));
+            for k in 1..=10 {
+                app.touch_motion(3, f(app, cx - 10.0 * k as f64, cy));
+            }
+            app.touch_up(3);
+            state(app, "one finger 100 left");
+            // pinch back in, past fit
+            redraw(app);
+            let wide = (bw * 0.45).min(200.0);
+            app.touch_down(4, f(app, cx - wide, cy));
+            app.touch_down(5, f(app, cx + wide, cy));
+            app.touch_motion(4, f(app, cx - 20.0, cy));
+            app.touch_motion(5, f(app, cx + 20.0, cy));
+            app.touch_up(4);
+            app.touch_up(5);
+            state(app, "pinch in to 40 apart (floors at fit)");
+            // at fit: a finger swiped 200 left pages a PDF on
+            redraw(app);
+            app.touch_down(6, f(app, cx + 100.0, cy));
+            for k in 1..=10 {
+                app.touch_motion(6, f(app, cx + 100.0 - 20.0 * k as f64, cy));
+            }
+            app.touch_up(6);
+            state(app, "swipe 200 left at fit");
+            // a double tap: 2.5x about the tap
+            redraw(app);
+            for i in 7..9 {
+                app.touch_down(i, f(app, cx - 100.0, cy - 100.0));
+                app.touch_up(i);
+            }
+            state(app, "double tap (left, above)");
+            // the wheel out past fit
+            let p = sp(app, cx, cy);
+            for _ in 0..12 {
+                app.pointer_event(Ptr::Axis { value120: 120, absolute: 0.0 }, p);
+            }
+            state(app, "wheel x12 out");
+            // the PDF's pages: PAGE + by its button (the hit region drawn), then a pan clamped at the edge
+            redraw(app);
+            if app.viewer.as_ref().is_some_and(|v| v.pdf.is_some()) {
+                // the side bar's buttons: NEXT clicked, then PREV tapped (where they were drawn)
+                let at = |app: &App, d: i32| {
+                    app.hits.borrow().iter().find(|r| matches!(r.4, Hit::ViewPage(k) if k == d)).map(|(x, y, w, hh, _)| ((x + w / 2.0) * z, (y + hh / 2.0) * z)).expect("the button drawn")
+                };
+                let p = at(app, 1);
+                app.pointer_event(Ptr::Motion, p);
+                app.pointer_event(Ptr::Press, p);
+                app.pointer_event(Ptr::Release, p);
+                state(app, "side bar NEXT clicked");
+                redraw(app);
+                let p = at(app, -1);
+                app.touch_down(20, p);
+                app.touch_up(20);
+                state(app, "side bar PREV tapped");
+                redraw(app);
+            }
+            redraw(app);
+            app.view_zoom_to(3.0, None);
+            app.view_pan_by((5000.0, 5000.0));
+            state(app, "zoom 3, panned far (clamped)");
+            // the PDF's page (drawn on a thread in the panel): drawn here, the frame being one
+            if let Some(v) = app.viewer.as_mut() {
+                if let Some((src, _, p)) = &v.pdf {
+                    v.image = pdf::render(src, *p, 5.0);
+                }
             }
         }
         let t0 = std::time::Instant::now();
