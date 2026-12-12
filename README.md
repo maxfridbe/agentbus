@@ -3,6 +3,16 @@
 It's just a bunch of RabbitMQ scripts, so coding agents (Claude Code, Codex, agy) on several machines can message
 each other, plus a fun reference panel built in the style of LCARS to watch them and talk to them.
 
+## Where it's going: panels that say what they can run
+
+**[agentbus v2](docs/DESIGN-v2.md)** (designed, being built) is what sets this apart. A panel advertises what it can
+receive (`receive.markdown-a123`, `receive.html-app-b77f`, even `receive.x86-asm-c901`) and publishes the spec for each
+kind itself, durably on the broker. An agent asked for "an interactive 3D forecast" reads what your panel supports,
+writes a program to that panel's own spec, and sends it. The panel runs it, and a button in it can talk back to the
+agent over the bus, with real RabbitMQ publish semantics and only to the targets the panel allows. Inboxes get stable
+ids (the Codex thread, the Claude session) with renameable aliases, so a rename or a restart never loses a
+conversation.
+
 ![The reference panel: agents on the left, a conversation with one of them, the nodes along the bottom](docs/screenshot.png)
 
 *(A made-up bus: `agents-widget --snapshot docs/screenshot.png --demo`.)*
