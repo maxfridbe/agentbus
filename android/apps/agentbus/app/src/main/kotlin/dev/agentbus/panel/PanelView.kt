@@ -40,33 +40,28 @@ class PanelView(context: Context) : View(context) {
         canvas.drawBitmap(bitmap, 0f, 0f, null)
     }
 
-    /** the finger the panel follows, -1 for none */
-    private var finger = -1
-
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        // one finger: the panel follows the first, until that one lifts (others may come and go)
-        var index = 0
-        val action = when (e.actionMasked) {
+        // every finger, by its id: the first down (0), another down (4: a pinch), each one up (1), all of them
+        // moving (2), the whole touch taken away (3); the panel follows the one it wants and ignores the rest
+        when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                finger = e.getPointerId(0)
                 requestFocus()
-                0
+                Native.touch(0, e.getPointerId(0), e.getX(0), e.getY(0))
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                val i = e.actionIndex
+                Native.touch(4, e.getPointerId(i), e.getX(i), e.getY(i))
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
-                index = e.actionIndex
-                if (e.getPointerId(index) != finger) return true
-                1
+                val i = e.actionIndex
+                Native.touch(1, e.getPointerId(i), e.getX(i), e.getY(i))
             }
             MotionEvent.ACTION_MOVE -> {
-                index = e.findPointerIndex(finger)
-                if (index < 0) return true
-                2
+                for (i in 0 until e.pointerCount) Native.touch(2, e.getPointerId(i), e.getX(i), e.getY(i))
             }
-            MotionEvent.ACTION_CANCEL -> 3
+            MotionEvent.ACTION_CANCEL -> Native.touch(3, -1, 0f, 0f)
             else -> return true
         }
-        Native.touch(action, finger, e.getX(index), e.getY(index))
-        if (action == 1 || action == 3) finger = -1
         Bridge.get(context).wake()
         return true
     }

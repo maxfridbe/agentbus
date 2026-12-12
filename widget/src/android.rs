@@ -334,7 +334,7 @@ pub extern "system" fn Java_dev_agentbus_panel_Native_draw(env: JNIEnv, _: JObje
     });
 }
 
-/// action: 0 down, 1 up, 2 move, 3 cancelled
+/// action: 0 the first finger down, 4 another down, 1 one up, 2 one moved, 3 the touch cancelled
 #[no_mangle]
 pub extern "system" fn Java_dev_agentbus_panel_Native_touch(_: JNIEnv, _: JObject, action: jint, id: jint, x: jfloat, y: jfloat) {
     with(|s| {
@@ -345,6 +345,8 @@ pub extern "system" fn Java_dev_agentbus_panel_Native_touch(_: JNIEnv, _: JObjec
                 s.app.touch_cancel();
                 s.app.touch_down(id, at)
             }
+            // another finger down with one already there (a pinch on the viewer's picture; elsewhere ignored)
+            4 => s.app.touch_down(id, at),
             1 => s.app.touch_up(id),
             2 => s.app.touch_motion(id, at),
             _ => s.app.touch_cancel(),
