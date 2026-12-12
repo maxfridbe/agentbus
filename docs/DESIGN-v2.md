@@ -1,7 +1,8 @@
 # agentbus v2: addresses, capabilities and programs
 
-> **Status: design, not built yet.** This is the plan the next version of the bus is built from. Hosts and ids below
-> are made up.
+> **Status:** programs (section 5) run in the desktop panel today, as the `lcars-ts` kind: see
+> [what is built](#5a-built-lcars-programs-in-the-desktop-panel). Addresses, receive kinds and specs on the broker
+> (sections 1-4) are being built. Hosts and ids below are made up.
 
 Most agent messaging stops at "an agent sends text to another agent". agentbus v2 lets a **panel** (the thing a person
 looks at: the desktop panel, the phone app) say *what it can receive*, publish *exactly how* to send each kind, and
@@ -146,6 +147,37 @@ bus.onmessage = (msg) => { … }       // messages correlated to this program (r
 - **Limits are known and enforced**: `bus.info.limits`, so a program can plan around them.
 - **Lifetime**: a program suspends when the person leaves it.
 
+## 5a. Built: LCARS programs in the desktop panel
+
+The first kind a panel runs is **`lcars-ts`** ([its spec](../widget/specs/lcars-ts.md)): one TypeScript file,
+`NAME.lcars.ts`, sent as a file. The panel compiles it (Oxc), runs it in its own JavaScript engine (Boa) on a thread of
+its own, with loop, recursion and stack limits, no imports and no network. It draws an immediate-mode LCARS interface:
+an elbow frame (a backwards C), joined strips, buttons, toggles, selects, sliders, readouts, and a canvas for anything
+the controls cannot do (a 3D surface, a graph, icons), which takes pointer input.
+
+What a person sees and can do:
+
+- **A button, then consent.** The program arrives as a card; RUN, ALWAYS ALLOW (this code, by hash) or SOURCE.
+- **SOURCE** shows the code, syntax-highlighted (as is any fenced code block in a message).
+- **The agent answers into the program.** A program's `bus.publish` goes to its sender only, wrapped as
+  `{program, sha256, data}`. The agent answers with `{"program": "<that sha256>", "data": …}`: a running program gets
+  it in `bus.onmessage`; one without a handler shows it in an ANSWER strip.
+- **Buttons say when they reach the agent.** `(| TELL ME MORE |)`: its press goes to the agent (1.5 s debounce).
+  `(|| HOURLY DETAIL ||)`: a long operation, held (dim, breathing) until the agent answers or 60 s pass. Buttons that
+  only change the program itself have no separators.
+- **MODIFY** opens the chat's own line under the program (TALK, KEYS with swipe typing, SEND): what is typed goes to the
+  sender as a change request, with the program's source, its state and any error. The changed program comes back as a
+  new message.
+- **UPDATE** (blinking, as the panel's own) appears on a program when a newer version of it arrives (the same name from
+  the same sender), and opens it (new code asks again).
+
+In use it closes the loop: a person asked for a forecast, ran it, pressed its buttons and got answers inside it, and
+asked for four changes through MODIFY (day buttons and icons, perspective, an hourly graph), each back within minutes
+without leaving the panel. A fresh agent given only the spec wrote a working program on its first try.
+
+**Not yet:** the phone and Windows panels do not run programs; a program taller than the panel is cut off (no scroll,
+and the program cannot learn its size); the person's preferences are not given to agents (see the to-do).
+
 ## 6. Moving to v2
 
 1. Archive each machine's old message logs (`~/.cache/agent-inbox/<space>/archive-<date>/`); panels start fresh.
@@ -163,6 +195,8 @@ bus.onmessage = (msg) => { … }       // messages correlated to this program (r
 
 ## To do
 
+- **The panel's interface for programs** needs more thought: room (scroll, or the size given to the program), how
+  answers and history show, background programs, the phone.
 - **The user's preferences, for an agent making a program.** A panel keeps what its user likes: charts over tables,
   plain text, read aloud (TTS), big type, colours, how much detail. An agent asks for them, as it asks for the
   `receive.*` specs, and builds the program to suit. They could be stored durably like specs (`prefs.<panel-id>`, or a

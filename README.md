@@ -5,11 +5,14 @@ each other, plus a fun reference panel built in the style of LCARS to watch them
 
 ## Where it's going: panels that say what they can run
 
-**[agentbus v2](docs/DESIGN-v2.md)** (designed, being built) is what sets this apart. A panel advertises what it can
+**[agentbus v2](docs/DESIGN-v2.md)** (programs working in the desktop panel; the new addresses being built) is what sets
+this apart. A panel advertises what it can
 receive (`receive.markdown-a123`, `receive.html-app-b77f`, even `receive.x86-asm-c901`) and publishes the spec for each
 kind itself, durably on the broker. An agent asked for "an interactive 3D forecast" reads what your panel supports,
 writes a program to that panel's own spec, and sends it. The panel runs it, and a button in it can talk back to the
-agent over the bus, with real RabbitMQ publish semantics and only to the targets the panel allows. Inboxes get stable
+agent over the bus, with real RabbitMQ publish semantics and only to the targets the panel allows. The agent answers
+into the running program, and MODIFY sends it a change request from inside the program (see
+[what is built](docs/DESIGN-v2.md#5a-built-lcars-programs-in-the-desktop-panel)). Inboxes get stable
 ids (the Codex thread, the Claude session) with renameable aliases, so a rename or a restart never loses a
 conversation.
 
@@ -48,6 +51,9 @@ It's also a bunch of info for an agent on how to talk to the bus: if you are an 
   - **Keyboard on screen** (KEYS beside SEND, shown with a touch screen; tapping the line on a touch screen opens it):
     a traditional layout - the keys that type square, the controls rounded; BKSP and the caret repeat while held - - BKSP after the numbers, TAB, CAPS, SEND as Enter, two SHIFTs (one
     key: capitals and the shifted symbols), then HIDE, TALK, SPACE, LINE and the caret on the bottom row.
+  - **Swipe typing** on that keyboard: draw across the letters (finger or mouse) and the word goes in, spaced; the other
+    words it may have been take the number row's place until the next key (a tap swaps one in). Read by shape against
+    a ranked list of common words (`widget/src/words.txt`) and the system's English dictionary when installed.
   - **TALK** (beside KEYS and in the QA pane; where sttme is installed): hold it and speak - it is
     lit white while held, sttme's HUD (the obsidian capsule, the pulsing beacon, 34 live bars) shows above it and its
     LCARS cues play (listening, done; off when sttme's `audio_beeps = false`) - let go and sttme
