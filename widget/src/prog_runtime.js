@@ -7,6 +7,8 @@ const __rt = (() => {
   let opts = { title: "PROGRAM", animate: false };
   let info = { allow: [], limits: {} };
   const clicks = new Set();
+  // agent / long buttons pressed, and until when they ignore presses
+  const busy = new Map();
   const slides = new Map();
   const ptr = new Map();
   let sizes = {};
@@ -113,10 +115,23 @@ const __rt = (() => {
     bar(o) { node("bar", typeof o === "string" ? { text: o } : o || {}); },
     space(n) { node("space", { size: n == null ? 8 : +n }); },
     grow() { node("space", { grow: true }); },
+    // o.agent: its press asks the agent (drawn (| X |), 1.5 s debounce); o.long: a long operation (drawn (|| X ||),
+    // held until the agent answers, or 60 s)
     button(text, o) {
-      const n = node("button", Object.assign({}, o, { text: String(text) }));
-      const hit = clicks.delete(n.id);
-      if (hit && o && typeof o.onClick === "function") o.onClick();
+      o = o || {};
+      const kind = o.long ? "long" : o.agent ? "agent" : "";
+      const n = node("button", Object.assign({}, o, { text: String(text), kind }));
+      let hit = clicks.delete(n.id);
+      const t = Date.now();
+      const b = busy.get(n.id);
+      if (b && t >= b.until) busy.delete(n.id);
+      if (hit && busy.has(n.id)) hit = false;
+      if (hit && kind) busy.set(n.id, { until: t + (kind === "long" ? 60000 : 1500), long: kind === "long" });
+      if (busy.has(n.id)) {
+        n.busy = true;
+        wantFrame = true;
+      }
+      if (hit && typeof o.onClick === "function") o.onClick();
       return hit;
     },
     toggle(text, on, o) {
@@ -199,6 +214,8 @@ const __rt = (() => {
         break;
       }
       case "message":
+        // the agent answered: long operations are free again
+        for (const [k, v] of busy) if (v.long) busy.delete(k);
         if (typeof bus.onmessage === "function") bus.onmessage(e.msg);
         break;
     }

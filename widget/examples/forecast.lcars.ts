@@ -124,7 +124,7 @@ lcars.app({ title: "FORECAST", animate: true }, (ui) => {
     day = Math.round(ui.slider("DAY", day, 0, 6, { step: 1, id: "day" }));
     ui.joined((ui) => {
       spin = ui.toggle("SPIN", spin, { color: "green" });
-      if (ui.button("SEND " + DAYS[day] + " TO AGENT", { color: "orange" })) {
+      if (ui.button("SEND " + DAYS[day] + " TO AGENT", { color: "orange", agent: true })) {
         sent = "SENDING…";
         bus
           .publish(bus.info.from, { action: "detail", layer: L, day: DAYS[day], high: Math.max(...today).toFixed(1), low: Math.min(...today).toFixed(1) })

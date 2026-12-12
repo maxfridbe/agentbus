@@ -633,6 +633,9 @@ enum Hit {
     ProgModify,
     #[cfg(linux_desk)]
     ProgModifySend,
+    /// a program: a newer version of it came (the same name from its sender): open that one
+    #[cfg(linux_desk)]
+    ProgUpdate,
     /// the viewer's controls
     ViewFont(f64),
     ViewCopy,
@@ -2641,6 +2644,8 @@ impl App {
             }
             #[cfg(linux_desk)]
             Some(Hit::ProgModifySend) => self.prog_modify_send(),
+            #[cfg(linux_desk)]
+            Some(Hit::ProgUpdate) => self.prog_update(),
             Some(Hit::ViewForward) => self.forward_view(),
             Some(Hit::ForwardTo(target)) => self.forward_send(target),
             Some(Hit::ForwardClose) => {
@@ -5117,6 +5122,12 @@ impl App {
                 controls.push(("SOURCE".into(), Hit::ProgSource, LILAC));
                 controls.push(("RESTART".into(), Hit::ProgRun, GREEN));
             }
+        }
+        // a newer version of this program came: UPDATE, blinking as the panel's own (white / orange)
+        #[cfg(linux_desk)]
+        if self.prog_newer().is_some() {
+            let blink = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) / 500) % 2 == 0;
+            controls.push(("UPDATE".into(), Hit::ProgUpdate, if blink { TEXT } else { ORANGE }));
         }
         if v.text.is_some() {
             controls.push((if v.sel.is_some() { "COPY SELECTION".into() } else { "COPY ALL".into() }, Hit::ViewCopy, AMBER));

@@ -293,6 +293,15 @@ impl ProgView {
 
 static NEXT_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// A button's separators: how many bars at each end (1 asks the agent, 2 a long operation), and the room they take
+fn seps(n: &Value) -> (usize, f64) {
+    match n["kind"].as_str() {
+        Some("long") => (2, 24.0),
+        Some("agent") => (1, 17.0),
+        _ => (0, 0.0),
+    }
+}
+
 /// A program's file name as its sender named it (the bus keeps it as TS-HASH8-NAME)
 fn original_name(path: &Path) -> String {
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -435,6 +444,28 @@ impl App {
         }
         self.focused = true;
         self.needs_redraw = true;
+    }
+
+    /// A newer version of the open program: a later message from its sender with a program of the same name (its card)
+    pub(crate) fn prog_newer(&self) -> Option<usize> {
+        let v = self.viewer.as_ref()?;
+        let p = v.prog.as_ref()?;
+        let at = v.msg_idx?;
+        let name = original_name(&p.path);
+        let cards = self.cards();
+        (at + 1..cards.len()).rev().find(|&i| {
+            let c = &cards[i];
+            c.from == p.from && c.file.as_ref().is_some_and(|f| is_program(f) && original_name(f) == name && f != &p.path)
+        })
+    }
+
+    /// UPDATE: the newer version opened in its place (new code: asked before it runs, unless allowed)
+    pub(crate) fn prog_update(&mut self) {
+        let Some(i) = self.prog_newer() else { return };
+        let c = &self.cards()[i];
+        let (title, body, file) = (c.title.clone(), c.body.clone(), c.file.clone());
+        self.open_viewer_at(title, body, file, Some(i), None);
+        self.status = "the newer version of the program: press RUN".into();
     }
 
     pub(crate) fn prog_modifying(&self) -> bool {
@@ -843,7 +874,7 @@ impl App {
             }
             "button" | "toggle" => {
                 font(cr, LCARS_FONT, 18.0, false);
-                Want { w: text_w(cr, &n["text"].as_str().unwrap_or("").to_uppercase()) + 44.0, h: BTN_H, gx: grow, gy: false }
+                Want { w: text_w(cr, &n["text"].as_str().unwrap_or("").to_uppercase()) + 44.0 + 2.0 * seps(n).1, h: BTN_H, gx: grow, gy: false }
             }
             "slider" => {
                 font(cr, LCARS_FONT, 16.0, false);
@@ -881,7 +912,8 @@ impl App {
                 if t == "frame" {
                     let c = col(auto_color(&id));
                     self.prog_elbow(cr, (x, y, w, h), c, &n["title"].as_str().unwrap_or("").to_uppercase());
-                    (cx, cy, cw, ch) = (x + FRAME_L, y + FRAME_T, w - FRAME_L - 6.0, h - FRAME_T - FRAME_B);
+                    // (a backwards C: its rail on the east)
+                    (cx, cy, cw, ch) = (x + 6.0, y + FRAME_T, w - FRAME_L - 6.0, h - FRAME_T - FRAME_B);
                 }
                 let kids = n["c"].as_array().cloned().unwrap_or_default();
                 let gap = num(&n["gap"]).unwrap_or(8.0);
@@ -971,8 +1003,28 @@ impl App {
                     None => [r; 4],
                 };
                 rounded_corners(cr, x, y, w, h, radii);
-                set(cr, c);
+                // busy (pressed, waiting on the agent): dim, breathing
+                if n["busy"].as_bool() == Some(true) {
+                    let ph = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) % 1200) as f64 / 1200.0;
+                    let k = 0.35 + 0.25 * (ph * std::f64::consts::TAU).sin();
+                    set(cr, (IDLE_C.0 + (c.0 - IDLE_C.0) * k, IDLE_C.1 + (c.1 - IDLE_C.1) * k, IDLE_C.2 + (c.2 - IDLE_C.2) * k));
+                } else {
+                    set(cr, c);
+                }
                 let _ = cr.fill();
+                // (| X |) asks the agent, (|| X ||) a long operation: black separators just inside each end
+                let (bars, sep_w) = seps(n);
+                if bars > 0 {
+                    set(cr, BLACK);
+                    let l0 = x + if cap.map_or(true, |c| c.0) { r * 0.85 } else { 14.0 };
+                    let r0 = x + w - if cap.map_or(true, |c| c.1) { r * 0.85 } else { 14.0 };
+                    for b in 0..bars {
+                        let off = b as f64 * 8.0;
+                        cr.rectangle(l0 + off, y, 4.0, h);
+                        cr.rectangle(r0 - 4.0 - off, y, 4.0, h);
+                    }
+                    let _ = cr.fill();
+                }
                 if t == "toggle" && on {
                     // lit: a bright edge on the inner side
                     set(cr, TEXT);
@@ -984,7 +1036,7 @@ impl App {
                 font(cr, LCARS_FONT, 18.0, false);
                 set(cr, BLACK);
                 let label = ellipsize(cr, &n["text"].as_str().unwrap_or("").to_uppercase(), (w - 24.0).max(0.0));
-                cr.move_to(x + w - 16.0 - text_w(cr, &label) - if cap.is_some_and(|c| !c.1) { -6.0 } else { 0.0 }, y + h - 11.0);
+                cr.move_to(x + w - 16.0 - sep_w - text_w(cr, &label) - if cap.is_some_and(|c| !c.1) { -6.0 } else { 0.0 }, y + h - 11.0);
                 let _ = show_m(cr, &label);
             }
             "slider" => {
@@ -1049,6 +1101,10 @@ impl App {
     fn prog_elbow(&self, cr: &Cr, (x, y, w, h): (f64, f64, f64, f64), c: (f64, f64, f64), title: &str) {
         use std::f64::consts::PI;
         let (rail, arm, sarm, ro, ri) = (40.0, 26.0, 12.0, 28.0, 14.0);
+        // drawn as a C, mirrored: a backwards C, its rail on the east, the arms reaching west
+        let _ = cr.save();
+        cr.translate(2.0 * x + w, 0.0);
+        cr.scale(-1.0, 1.0);
         set(cr, c);
         // north arm and outer corner
         cr.new_path();
@@ -1068,12 +1124,13 @@ impl App {
         cr.arc(x + ro, y + h - ro, ro, 0.5 * PI, PI);
         cr.close_path();
         let _ = cr.fill();
+        let _ = cr.restore();
         if !title.is_empty() {
             font(cr, LCARS_FONT, 20.0, false);
-            // the title sits in a break of the arm, black around it
+            // the title sits in a break of the arm near its free (west) end, black around it
             let s = ellipsize(cr, title, (w - rail - 90.0).max(0.0));
             let tw = text_w(cr, &s);
-            let tx = x + w - arm - 12.0 - tw;
+            let tx = x + arm + 12.0;
             set(cr, BLACK);
             cr.rectangle(tx - 8.0, y - 1.0, tw + 16.0, arm + 2.0);
             let _ = cr.fill();
@@ -1289,6 +1346,40 @@ mod tests {
         let d = surf.data().unwrap();
         // the square stays white
         assert_eq!(d[10 * stride + 10 * 4], 255);
+    }
+
+    #[test]
+    fn agent_and_long_buttons_are_debounced() {
+        let src = r#"let a = 0, l = 0;
+lcars.app({ title: "T" }, (ui) => {
+  if (ui.button("ASK", { id: "ask", agent: true })) a++;
+  if (ui.button("LONG", { id: "long", long: true })) l++;
+  ui.label(a + "/" + l, { id: "n" });
+});"#;
+        let info = json!({"from": "agent.x", "allow": ["agent.x"], "limits": {}});
+        let mut e = Engine::new(src, "t.lcars.ts", &info).unwrap();
+        let count = |e: &mut Engine| {
+            let f = e.eval("__rt.frame(0)").unwrap();
+            let mut l = vec![];
+            find(&f["root"], "label", &mut l);
+            let mut b = vec![];
+            find(&f["root"], "button", &mut b);
+            (l[0]["text"].as_str().unwrap().to_string(), b.iter().map(|b| (b["kind"].as_str().unwrap_or("").to_string(), b["busy"] == true)).collect::<Vec<_>>())
+        };
+        for _ in 0..2 {
+            e.event(&json!({"type": "click", "id": "ask"})).unwrap();
+            e.event(&json!({"type": "click", "id": "long"})).unwrap();
+            count(&mut e);
+        }
+        // pressed twice each: counted once, both held
+        let (n, b) = count(&mut e);
+        assert_eq!(n, "1/1");
+        assert_eq!(b, vec![("agent".into(), true), ("long".into(), true)]);
+        // the agent answers: the long one is free again
+        e.event(&json!({"type": "message", "msg": {"data": "ok"}})).unwrap();
+        e.event(&json!({"type": "click", "id": "long"})).unwrap();
+        count(&mut e);
+        assert_eq!(count(&mut e).0, "1/2");
     }
 
     #[test]

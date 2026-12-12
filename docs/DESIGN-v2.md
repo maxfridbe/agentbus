@@ -160,3 +160,11 @@ bus.onmessage = (msg) => { … }       // messages correlated to this program (r
 - **Default limits.** Program size, message size, publish rate.
 - **Agents' `receive.*`.** Agents accept `text` and `file` today; declaring more (`patch-v1`, …) comes later.
 - **The first kinds panels ship with**, per platform (desktop, phone, Windows).
+
+## To do
+
+- **The user's preferences, for an agent making a program.** A panel keeps what its user likes: charts over tables,
+  plain text, read aloud (TTS), big type, colours, how much detail. An agent asks for them, as it asks for the
+  `receive.*` specs, and builds the program to suit. They could be stored durably like specs (`prefs.<panel-id>`, or a
+  field of `bus.info` for a running program), editable from the panel's menu, and sent with MODIFY so a change keeps to
+  them.

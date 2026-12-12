@@ -39,7 +39,7 @@ what they need, and the ones that grow share what is left.
 | call | what |
 |---|---|
 | `ui.column(fn, o?)` / `ui.row(fn, o?)` | stack down / across; `o.gap` (8), `o.align` `"left" \| "center" \| "right"` |
-| `ui.frame(title, fn, o?)` | an LCARS elbow (north arm with the title, west rail, short south arm) around its content |
+| `ui.frame(title, fn, o?)` | an LCARS elbow, a backwards C (north arm with the title, east rail, short south arm) around its content |
 | `ui.joined(fn, o?)` | a strip of buttons joined edge to edge (rounded only at its ends); a bar fills the rest |
 | `ui.space(n?)` / `ui.grow()` | a gap of n px / a gap that takes what is left |
 
@@ -50,7 +50,7 @@ takes the extra space), `o.color`.
 
 | call | returns |
 |---|---|
-| `ui.button(text, o?)` | `true` the frame after it was pressed (`o.onClick` also called) |
+| `ui.button(text, o?)` | `true` the frame after it was pressed (`o.onClick` also called); `o.agent` / `o.long`: see the rule below |
 | `ui.toggle(text, on, o?)` | the new value (pressing flips it) |
 | `ui.select(options[], index, o?)` | the chosen index (a joined strip of toggles) |
 | `ui.slider(text, value, min, max, o?)` | the new value (drag); `o.step` rounds it |
@@ -58,6 +58,13 @@ takes the extra space), `o.color`.
 | `ui.title(text, o?)` | a heading in the LCARS face (uppercase) |
 | `ui.readout(label, value, o?)` | a large figure with a small caption |
 | `ui.bar(o?)` | a decorative LCARS bar; `o.text` written in it |
+
+**The LCARS rule for buttons that reach the agent.** A button whose press goes to the agent (it calls `bus.publish`)
+says so: `o.agent: true` draws it `(| TELL ME MORE |)`, a black separator inside each end. One that starts something
+that may take long (a search, a build, a long fetch) is `o.long: true`, drawn `(|| HOURLY DETAIL ||)`. Both are
+debounced by the panel: after a press an agent button ignores presses for 1.5 s; a long one stays held (dim, breathing)
+until the agent answers (a message arrives, `bus.onmessage`) or 60 s pass. A held button returns `false`. Buttons that
+only change the program's own state have no separators.
 
 Colours: `amber orange lilac rose blue green red peach text dim idle black surface`, or `#rrggbb`
 (`#rrggbbaa` in a canvas). Parts without one take an LCARS colour from their id.

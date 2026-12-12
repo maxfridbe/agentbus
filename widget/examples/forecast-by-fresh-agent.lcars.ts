@@ -284,9 +284,9 @@ lcars.app({ title: "3D FORECAST" }, (ui) => {
     });
 
     ui.joined((ui) => {
-      if (ui.button("TELL ME MORE", { id: "more", color: "amber" })) sendSelection("more");
-      if (ui.button("SET ALERT", { id: "alert", color: "rose" })) sendSelection("alert");
-      if (ui.button("HOURLY DETAIL", { id: "hourly", color: "lilac" })) sendSelection("hourly");
+      if (ui.button("TELL ME MORE", { id: "more", color: "amber", agent: true })) sendSelection("more");
+      if (ui.button("SET ALERT", { id: "alert", color: "rose", agent: true })) sendSelection("alert");
+      if (ui.button("HOURLY DETAIL", { id: "hourly", color: "lilac", long: true })) sendSelection("hourly");
     });
     ui.label(status, { mono: true, size: 13 });
   });
