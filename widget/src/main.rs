@@ -5497,7 +5497,8 @@ impl App {
                 let n = v.text.as_deref().map(|t| t.lines().count()).unwrap_or(0);
                 format!("FULL TEXT  ·  {n} LINE{}", if n == 1 { "" } else { "S" })
             };
-            let right_c = mirrored();
+            // the viewer's C faces the panel's rail: its bar on the far side (the east; mirrored, the west)
+            let right_c = !mirrored();
             let g = 7.0;
             // Morph smoothly from the exact clicked card geometry (L-elbow: 6px bar, 24px head, SURFACE2 body, card color)
             // into the full LCARS C-viewer (44px rail, 30px arms, chrome color, growing bottom arm) — and ease gently back on close
