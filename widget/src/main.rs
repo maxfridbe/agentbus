@@ -2042,6 +2042,135 @@ impl App {
     }
 
     /// The on-screen keyboard's height (0 when hidden): five rows of keys
+    /// The line to type in, as the chat has it (TALK, KEYS and the on-screen keyboard, SEND), its foot at `bottom`;
+    /// its top. The chat's line, and MODIFY's under a program.
+    pub(crate) fn paint_input_line(&self, cr: &Cr, mx: f64, mw: f64, bottom: f64, ipad: f64) -> f64 {
+        let face = LCARS_FONT;
+        let chrome = self.chrome_now();
+        let [talk_w, keys_w, send_w] = line_buttons(mw, !self.sttme.is_empty(), self.has_touch() || self.osk);
+        let iw = [talk_w, keys_w, send_w].iter().filter(|w| **w > 0.0).fold(mw, |left, w| left - w - GUT);
+        let osk_h = self.osk_h();
+        let (ilines, ih) = self.input_layout(cr, iw - 2.0 * ipad);
+        let iy = bottom - 16.0 - ih - osk_h;
+        if self.osk {
+            self.paint_osk(cr, mx, bottom - 10.0 - osk_h, mw);
+        }
+        // rounded where it is free (west), square where it meets SEND
+        rounded_corners(cr, mx, iy, iw, ih, [20.0, 0.0, 0.0, 20.0]);
+        set(cr, SURFACE2);
+        let _ = cr.fill_preserve();
+        set(cr, if self.focused { chrome } else { DIM });
+        cr.set_line_width(2.0);
+        let _ = cr.stroke();
+        self.hit(mx, iy, iw, ih, Hit::Input);
+        let typed = !self.input.is_empty();
+        if typed {
+            font(cr, body(), 16.0, false);
+            let mut ly = iy + 26.0;
+            let mut geo = Vec::new();
+            let c = self.caret.min(self.input.len());
+            let sel = self.input_selection();
+            for (a, b) in &ilines {
+                let row = &self.input[*a..*b];
+                if let Some((slo, shi)) = sel {
+                    let rlo = slo.max(*a);
+                    let rhi = shi.min(*b);
+                    if rhi > rlo {
+                        let sx0 = mx + ipad + text_w(cr, &row[..rlo - a]);
+                        let sx1 = mx + ipad + text_w(cr, &row[..rhi - a]);
+                        cr.set_source_rgba(chrome.0, chrome.1, chrome.2, 0.34);
+                        cr.rectangle(sx0, ly - 16.0, (sx1 - sx0).max(4.0), 20.0);
+                        let _ = cr.fill();
+                    }
+                }
+                set(cr, TEXT);
+                cr.move_to(mx + ipad, ly);
+                let _ = show_m(cr, row);
+                // each character boundary's x (for clicks and Up/Down)
+                let mut bounds = vec![(*a, mx + ipad)];
+                for (k, ch) in row.char_indices() {
+                    let end = k + ch.len_utf8();
+                    bounds.push((a + end, mx + ipad + text_w(cr, &row[..end])));
+                }
+                if *a <= c && c <= *b {
+                    let cx = mx + ipad + text_w(cr, &row[..c - a]);
+                    set(cr, chrome);
+                    cr.rectangle(cx, ly - 16.0, 2.0, 20.0);
+                    let _ = cr.fill();
+                }
+                geo.push((ly - 18.0, ly + 4.0, bounds));
+                ly += 22.0;
+            }
+            *self.input_rows.borrow_mut() = geo;
+        } else if self.focused && self.kb_focus {
+            // focused and empty: no placeholder, the caret waits
+            set(cr, chrome);
+            cr.rectangle(mx + ipad, iy + 10.0, 2.0, 20.0);
+            let _ = cr.fill();
+            *self.input_rows.borrow_mut() = vec![(iy, iy + ih, vec![(0, mx + ipad)])];
+        } else {
+            self.input_rows.borrow_mut().clear();
+            font(cr, face, 16.0, false);
+            set(cr, DIM);
+            // (a phone has none of the desktop's keys)
+            let hint = if cfg!(droid) { "MESSAGE" } else if self.focused { "TYPE  ·  ENTER SENDS  ·  SHIFT+ENTER NEW LINE  ·  CTRL+V PASTES" } else { "SUPER+Z OR CLICK TO ANSWER" };
+            cr.move_to(mx + ipad, iy + 26.0);
+            let _ = show_m(cr, &ellipsize(cr, hint, iw - 2.0 * ipad));
+        }
+        let mut sx = mx + iw + GUT;
+        // (small buttons take smaller names)
+        let size = if send_w < 46.0 { 12.0 } else if send_w < 70.0 { 14.0 } else { 18.0 };
+        if talk_w > 0.0 {
+            // TALK: held, it listens (lit white); let go, sttme writes what was said into the line
+            cr.rectangle(sx, iy, talk_w, ih);
+            set(cr, if self.transcribing { AMBER } else { GREEN });
+            let _ = cr.fill();
+            self.flash(cr, sx, iy, talk_w, ih);
+            self.hit(sx, iy, talk_w, ih, Hit::Talk);
+            let tl = if self.talk.is_some() || self.listening.is_some() { "LISTENING" } else if self.transcribing { "HEARING" } else { "TALK" };
+            font(cr, face, size, false);
+            set(cr, BLACK);
+            // (a small button has no room for the long words: lit white, with dots, while it listens)
+            let tl = if text_w(cr, tl) + 6.0 > talk_w { "• • •" } else { tl };
+            cr.move_to(sx + (talk_w - text_w(cr, tl)) / 2.0, iy + ih / 2.0 + 7.0);
+            let _ = show_m(cr, tl);
+            // sttme's trace, over the messages just above TALK
+            // (a pane narrower than the capsule: shrunk to fit it)
+            let k = (mw / 320.0).min(1.0);
+            let cx = if k < 1.0 { mx + mw / 2.0 } else { (sx + talk_w / 2.0).clamp(mx + 170.0, (mx + mw - 170.0).max(mx + 170.0)) };
+            let _ = cr.save();
+            cr.translate(cx, iy);
+            cr.scale(k, k);
+            self.paint_trace(cr, 0.0, 0.0);
+            let _ = cr.restore();
+            sx += talk_w + GUT;
+        }
+        if keys_w > 0.0 {
+            // KEYS: the on-screen keyboard (lit while it shows)
+            cr.rectangle(sx, iy, keys_w, ih);
+            set(cr, if self.osk { AMBER } else { LILAC });
+            let _ = cr.fill();
+            self.flash(cr, sx, iy, keys_w, ih);
+            self.hit(sx, iy, keys_w, ih, Hit::Keys);
+            font(cr, face, size, false);
+            set(cr, BLACK);
+            cr.move_to(sx + (keys_w - text_w(cr, "KEYS")) / 2.0, iy + ih / 2.0 + 7.0);
+            let _ = show_m(cr, "KEYS");
+            sx += keys_w + GUT;
+        }
+        // SEND: square where it faces the box, rounded at its free east end
+        rounded_corners(cr, sx, iy, send_w, ih, [0.0, 20.0, 20.0, 0.0]);
+        set(cr, if typed || self.attach.is_some() { ORANGE } else { (0.45, 0.32, 0.24) });
+        let _ = cr.fill();
+        self.flash_r(cr, sx, iy, send_w, ih, [0.0, 20.0, 20.0, 0.0]);
+        self.hit(sx, iy, send_w, ih, Hit::Send);
+        font(cr, face, size, false);
+        set(cr, BLACK);
+        cr.move_to(sx + (send_w - text_w(cr, "SEND")) / 2.0, iy + ih / 2.0 + 7.0);
+        let _ = show_m(cr, "SEND");
+        iy
+    }
+
     fn osk_h(&self) -> f64 {
         if self.osk { 5.0 * (OSK_KEY + OSK_GAP) + 10.0 } else { 0.0 }
     }
@@ -4628,126 +4757,7 @@ impl App {
         prof("cards");
         // the box to type in: a Fill control (rounded), growing with what is typed (up to 8 lines), KEYS and SEND beside
         // it; the on-screen keyboard under it when shown
-        let (send_w, keys_w, talk_w) = (send_bw, keys_bw, talk_bw);
-        let iw = line_w;
-        let (ilines, ih) = self.input_layout(cr, iw - 2.0 * ipad);
-        let iy = fy + fh - 16.0 - ih - osk_h;
-        if self.osk {
-            self.paint_osk(cr, mx, fy + fh - 10.0 - osk_h, mw);
-        }
-        // rounded where it is free (west), square where it meets SEND
-        rounded_corners(cr, mx, iy, iw, ih, [20.0, 0.0, 0.0, 20.0]);
-        set(cr, SURFACE2);
-        let _ = cr.fill_preserve();
-        set(cr, if self.focused { chrome } else { DIM });
-        cr.set_line_width(2.0);
-        let _ = cr.stroke();
-        self.hit(mx, iy, iw, ih, Hit::Input);
-        let typed = !self.input.is_empty();
-        if typed {
-            font(cr, body(), 16.0, false);
-            let mut ly = iy + 26.0;
-            let mut geo = Vec::new();
-            let c = self.caret.min(self.input.len());
-            let sel = self.input_selection();
-            for (a, b) in &ilines {
-                let row = &self.input[*a..*b];
-                if let Some((slo, shi)) = sel {
-                    let rlo = slo.max(*a);
-                    let rhi = shi.min(*b);
-                    if rhi > rlo {
-                        let sx0 = mx + ipad + text_w(cr, &row[..rlo - a]);
-                        let sx1 = mx + ipad + text_w(cr, &row[..rhi - a]);
-                        cr.set_source_rgba(chrome.0, chrome.1, chrome.2, 0.34);
-                        cr.rectangle(sx0, ly - 16.0, (sx1 - sx0).max(4.0), 20.0);
-                        let _ = cr.fill();
-                    }
-                }
-                set(cr, TEXT);
-                cr.move_to(mx + ipad, ly);
-                let _ = show_m(cr, row);
-                // each character boundary's x (for clicks and Up/Down)
-                let mut bounds = vec![(*a, mx + ipad)];
-                for (k, ch) in row.char_indices() {
-                    let end = k + ch.len_utf8();
-                    bounds.push((a + end, mx + ipad + text_w(cr, &row[..end])));
-                }
-                if *a <= c && c <= *b {
-                    let cx = mx + ipad + text_w(cr, &row[..c - a]);
-                    set(cr, chrome);
-                    cr.rectangle(cx, ly - 16.0, 2.0, 20.0);
-                    let _ = cr.fill();
-                }
-                geo.push((ly - 18.0, ly + 4.0, bounds));
-                ly += 22.0;
-            }
-            *self.input_rows.borrow_mut() = geo;
-        } else if self.focused && self.kb_focus {
-            // focused and empty: no placeholder, the caret waits
-            set(cr, chrome);
-            cr.rectangle(mx + ipad, iy + 10.0, 2.0, 20.0);
-            let _ = cr.fill();
-            *self.input_rows.borrow_mut() = vec![(iy, iy + ih, vec![(0, mx + ipad)])];
-        } else {
-            self.input_rows.borrow_mut().clear();
-            font(cr, face, 16.0, false);
-            set(cr, DIM);
-            // (a phone has none of the desktop's keys)
-            let hint = if cfg!(droid) { "MESSAGE" } else if self.focused { "TYPE  ·  ENTER SENDS  ·  SHIFT+ENTER NEW LINE  ·  CTRL+V PASTES" } else { "SUPER+Z OR CLICK TO ANSWER" };
-            cr.move_to(mx + ipad, iy + 26.0);
-            let _ = show_m(cr, &ellipsize(cr, hint, iw - 2.0 * ipad));
-        }
-        let mut sx = mx + iw + GUT;
-        // (small buttons take smaller names)
-        let size = if send_w < 46.0 { 12.0 } else if send_w < 70.0 { 14.0 } else { 18.0 };
-        if talk_w > 0.0 {
-            // TALK: held, it listens (lit white); let go, sttme writes what was said into the line
-            cr.rectangle(sx, iy, talk_w, ih);
-            set(cr, if self.transcribing { AMBER } else { GREEN });
-            let _ = cr.fill();
-            self.flash(cr, sx, iy, talk_w, ih);
-            self.hit(sx, iy, talk_w, ih, Hit::Talk);
-            let tl = if self.talk.is_some() || self.listening.is_some() { "LISTENING" } else if self.transcribing { "HEARING" } else { "TALK" };
-            font(cr, face, size, false);
-            set(cr, BLACK);
-            // (a small button has no room for the long words: lit white, with dots, while it listens)
-            let tl = if text_w(cr, tl) + 6.0 > talk_w { "• • •" } else { tl };
-            cr.move_to(sx + (talk_w - text_w(cr, tl)) / 2.0, iy + ih / 2.0 + 7.0);
-            let _ = show_m(cr, tl);
-            // sttme's trace, over the messages just above TALK
-            // (a pane narrower than the capsule: shrunk to fit it)
-            let k = (mw / 320.0).min(1.0);
-            let cx = if k < 1.0 { mx + mw / 2.0 } else { (sx + talk_w / 2.0).clamp(mx + 170.0, (mx + mw - 170.0).max(mx + 170.0)) };
-            let _ = cr.save();
-            cr.translate(cx, iy);
-            cr.scale(k, k);
-            self.paint_trace(cr, 0.0, 0.0);
-            let _ = cr.restore();
-            sx += talk_w + GUT;
-        }
-        if keys_w > 0.0 {
-            // KEYS: the on-screen keyboard (lit while it shows)
-            cr.rectangle(sx, iy, keys_w, ih);
-            set(cr, if self.osk { AMBER } else { LILAC });
-            let _ = cr.fill();
-            self.flash(cr, sx, iy, keys_w, ih);
-            self.hit(sx, iy, keys_w, ih, Hit::Keys);
-            font(cr, face, size, false);
-            set(cr, BLACK);
-            cr.move_to(sx + (keys_w - text_w(cr, "KEYS")) / 2.0, iy + ih / 2.0 + 7.0);
-            let _ = show_m(cr, "KEYS");
-            sx += keys_w + GUT;
-        }
-        // SEND: square where it faces the box, rounded at its free east end
-        rounded_corners(cr, sx, iy, send_w, ih, [0.0, 20.0, 20.0, 0.0]);
-        set(cr, if typed || self.attach.is_some() { ORANGE } else { (0.45, 0.32, 0.24) });
-        let _ = cr.fill();
-        self.flash_r(cr, sx, iy, send_w, ih, [0.0, 20.0, 20.0, 0.0]);
-        self.hit(sx, iy, send_w, ih, Hit::Send);
-        font(cr, face, size, false);
-        set(cr, BLACK);
-        cr.move_to(sx + (send_w - text_w(cr, "SEND")) / 2.0, iy + ih / 2.0 + 7.0);
-        let _ = show_m(cr, "SEND");
+        self.paint_input_line(cr, mx, mw, fy + fh, ipad);
         prof("input");
         let _ = cr.restore();
         self.no_hits.set(false);
@@ -6080,6 +6090,11 @@ impl App {
     }
 
     fn send(&mut self) {
+        // MODIFY open under a program: what is typed is the change asked for (Enter, SEND, the keyboard's own Enter)
+        #[cfg(linux_desk)]
+        if self.prog_modifying() {
+            return self.prog_modify_send();
+        }
         let text = self.input.trim().to_string();
         // the panel's own commands (not sent): /name NAME
         if let Some(n) = text.strip_prefix("/name") {
@@ -6825,7 +6840,11 @@ impl App {
                 _ => {}
             }
         }
-        if self.viewer.is_some() {
+        #[cfg(linux_desk)]
+        let modifying = self.prog_modifying();
+        #[cfg(not(linux_desk))]
+        let modifying = false;
+        if self.viewer.is_some() && !modifying {
             match ev.keysym {
                 Keysym::Escape => return self.close_viewer(),
                 Keysym::Page_Up => return self.view_scroll(-300.0),
@@ -8091,6 +8110,9 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
                     p.modify = true;
                 }
                 app.input = "make the rain layer a bar chart per day, and add a units toggle".into();
+                // --keys: with the on-screen keyboard up
+                app.osk = std::env::args().any(|a| a == "--keys");
+                app.focused = true;
                 app.caret = app.input.len();
             }
             // --source: its source, highlighted

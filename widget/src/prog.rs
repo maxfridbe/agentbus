@@ -524,55 +524,36 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// The line to type a change in, at the foot of the program's view; its height
+    /// The line to type a change in, at the foot of the program's view (the chat's own: TALK, KEYS and the on-screen
+    /// keyboard, SEND); its height
     fn paint_prog_modify(&self, cr: &Cr, p: &ProgView, (bx, by, bw, bh): (f64, f64, f64, f64)) -> f64 {
-        let inner = bw - 2.0 * 18.0 - 200.0;
-        let (rows, ih) = self.input_layout(cr, inner.max(80.0));
-        let h = ih + 46.0;
-        let y = by + bh - h;
-        // its own LCARS strip: a rail on the west, the line, SEND CHANGE / CANCEL
+        let ipad = if bw < 300.0 { 10.0 } else { 22.0 };
+        let bottom = by + bh;
         set(cr, BLACK);
-        cr.rectangle(bx, y - 6.0, bw, h + 6.0);
+        let top = {
+            // (measured first: the black behind it, then the line itself)
+            let [t, k, sd] = line_buttons(bw, !self.sttme.is_empty(), self.has_touch() || self.osk);
+            let iw = [t, k, sd].iter().filter(|w| **w > 0.0).fold(bw, |left, w| left - w - GUT);
+            bottom - 16.0 - self.input_layout(cr, iw - 2.0 * ipad).1 - self.osk_h() - 34.0
+        };
+        cr.rectangle(bx, top - 6.0, bw, bottom - top + 6.0);
         let _ = cr.fill();
-        rounded_corners(cr, bx, y, 18.0, h, [9.0, 0.0, 0.0, 9.0]);
-        set(cr, LILAC);
-        let _ = cr.fill();
+        // its heading, with CANCEL
         font(cr, LCARS_FONT, 15.0, false);
         set(cr, LILAC);
-        cr.move_to(bx + 28.0, y + 16.0);
-        let _ = show_m(cr, &ellipsize(cr, &format!("MODIFY  ·  TELL {} WHAT TO CHANGE  ·  THE PROGRAM GOES WITH IT", short_name(&p.from).to_uppercase()), bw - 40.0));
-        let (ix, iy) = (bx + 28.0, y + 26.0);
-        rounded(cr, ix, iy, inner + 36.0, ih, 16.0);
-        set(cr, SURFACE2);
+        cr.move_to(bx, top + 18.0);
+        let _ = show_m(cr, &ellipsize(cr, &format!("MODIFY  ·  TELL {} WHAT TO CHANGE  ·  THE PROGRAM GOES WITH IT", short_name(&p.from).to_uppercase()), bw - 130.0));
+        let cw = 110.0;
+        rounded(cr, bx + bw - cw, top, cw, 26.0, 13.0);
+        set(cr, RED);
         let _ = cr.fill();
-        font(cr, body(), 16.0, false);
-        if self.input.is_empty() {
-            set(cr, DIM);
-            cr.move_to(ix + 18.0, iy + 26.0);
-            let _ = show_m(cr, &ellipsize(cr, "e.g. make the rain layer a bar chart per day", inner));
-        }
-        let c = self.caret.min(self.input.len());
-        let mut ly = iy + 26.0;
-        for (a, b) in &rows {
-            let row = &self.input[*a..*b];
-            set(cr, TEXT);
-            cr.move_to(ix + 18.0, ly);
-            let _ = show_m(cr, row);
-            if *a <= c && c <= *b {
-                set(cr, ORANGE);
-                cr.rectangle(ix + 18.0 + text_w(cr, &row[..c - a]), ly - 16.0, 2.0, 20.0);
-                let _ = cr.fill();
-            }
-            ly += 22.0;
-        }
-        if self.input.is_empty() {
-            set(cr, ORANGE);
-            cr.rectangle(ix + 18.0, iy + 10.0, 2.0, 20.0);
-            let _ = cr.fill();
-        }
-        let x = self.prog_button(cr, bx + bw - 186.0 - 4.0, iy + (ih - BTN_H) / 2.0, "SEND", GREEN, Hit::ProgModifySend);
-        self.prog_button(cr, x + GUT, iy + (ih - BTN_H) / 2.0, "CANCEL", RED, Hit::ProgModify);
-        h + 10.0
+        self.hit(bx + bw - cw, top, cw, 26.0, Hit::ProgModify);
+        font(cr, LCARS_FONT, 15.0, false);
+        set(cr, BLACK);
+        cr.move_to(bx + bw - cw + (cw - text_w(cr, "CANCEL")) / 2.0, top + 19.0);
+        let _ = show_m(cr, "CANCEL");
+        self.paint_input_line(cr, bx, bw, bottom, ipad);
+        bottom - top + 10.0
     }
 
     pub(crate) fn prog_event(&self, e: Value) {
