@@ -77,6 +77,13 @@ if command -v python3 >/dev/null 2>&1; then
   ( AGENT_DIR="$dir" AGENT_KIND="$kind" setsid python3 "$RMQ_DIR/bin/amqp_consume.py" "$name" "$agent_pid" </dev/null >/dev/null 2>>"$RMQ_INBOX_DIR/listener.log" & )
   for _ in $(seq 1 150); do [ -f "$RMQ_INBOX_DIR/ready-$name" ] && break; sleep 0.1; done
   [ -f "$RMQ_INBOX_DIR/ready-$name" ] || { echo "register: the inbox did not come up (see $RMQ_INBOX_DIR/listener.log)" >&2; exit 1; }
+  # a Codex conversation in a shared app-server: woken when a message comes (codex queue --resume), by a bridge that
+  # lives as long as this inbox's listener (codex_wake.py)
+  codex_bin="$HOME/.local/bin/codex"; [ -x "$codex_bin" ] || codex_bin="$(type -P codex || true)"
+  if [ -n "$thread" ] && [ "$kind" = codex ] && [ -n "$codex_bin" ] && [ -f "$RMQ_INBOX_DIR/listener-$name.pid" ]; then
+    ( setsid python3 "$RMQ_DIR/bin/codex_wake.py" --inbox "$RMQ_INBOX_DIR/$name.jsonl" --thread "$thread" \
+        --listener "$(cat "$RMQ_INBOX_DIR/listener-$name.pid")" --codex "$codex_bin" </dev/null >/dev/null 2>>"$RMQ_INBOX_DIR/listener.log" & )
+  fi
   echo "$name"
   exit 0
 fi

@@ -90,6 +90,8 @@ argument:  x-expires     = 30 days   (every inbox advertising it redeclares it o
 - **Immutable**: redeclaring with other arguments fails, so a spec cannot be replaced. The hash in the name is the
   version: a changed spec is a new name, identical specs share one queue, and a reader can check the text against it.
 - Specs can be unique: a panel on a retro machine may offer only `receive.x86-asm-c901`, with its own spec.
+- **The person decides what a panel accepts.** The panel lists its kinds with an on/off switch each. A kind switched
+  off is unbound, so it is no longer advertised and nothing can be sent to it.
 
 ### The flow
 
@@ -103,6 +105,17 @@ argument:  x-expires     = 30 days   (every inbox advertising it redeclares it o
 ## 5. Programs
 
 A program runs inside a panel. It never touches the bus directly: the panel holds the keys and publishes for it.
+
+**A program never runs by itself.** It arrives as a button in the conversation, labelled with its title:
+`(| FORECAST |)`. Pressing it asks once more, showing who sent it:
+
+- **Run**: this time only.
+- **Always allow**: trust this code. The panel remembers the program's content hash, and that exact code runs on a
+  press without asking again. Any change to the code is a new hash, so it asks again.
+- **Cancel**.
+
+Consent is given when the program starts, not on each publish: once running, it publishes within its `allow` list and
+limits.
 
 ```js
 bus.info        // read-only: what this program is
@@ -144,8 +157,6 @@ bus.onmessage = (msg) => { … }       // messages correlated to this program (r
 
 - **Background programs.** Suspended on leave for now; likely to grow into something like Android services (keep
   running, report hourly), with their own permission.
-- **Consent.** Should a publish from a program ever need a tap from the person: never, once per program, or only for
-  targets beyond the originator?
 - **Default limits.** Program size, message size, publish rate.
 - **Agents' `receive.*`.** Agents accept `text` and `file` today; declaring more (`patch-v1`, …) comes later.
 - **The first kinds panels ship with**, per platform (desktop, phone, Windows).
