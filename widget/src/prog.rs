@@ -1159,19 +1159,37 @@ fn replay(cr: &Cr, ops: &[Value]) {
                 cr.clip();
             }
             "fr" => {
+                // (as a browser's: the open path is left alone)
+                let path = cr.copy_path().ok();
+                cr.new_path();
                 src(cr, fill, alpha * fill_a.unwrap_or(1.0));
                 cr.rectangle(n(1), n(2), n(3), n(4));
                 let _ = cr.fill();
+                if let Some(p) = path {
+                    cr.append_path(&p);
+                }
             }
             "sr" => {
+                // (as a browser's: the open path is left alone)
+                let path = cr.copy_path().ok();
+                cr.new_path();
                 src(cr, stroke, alpha * stroke_a.unwrap_or(1.0));
                 cr.rectangle(n(1), n(2), n(3), n(4));
                 let _ = cr.stroke();
+                if let Some(p) = path {
+                    cr.append_path(&p);
+                }
             }
             "cr" => {
+                // (as a browser's: the open path is left alone)
+                let path = cr.copy_path().ok();
+                cr.new_path();
                 cr.set_source_rgb(0.0, 0.0, 0.0);
                 cr.rectangle(n(1), n(2), n(3), n(4));
                 let _ = cr.fill();
+                if let Some(p) = path {
+                    cr.append_path(&p);
+                }
             }
             "pl" => {
                 src(cr, fill, alpha * fill_a.unwrap_or(1.0));
@@ -1257,6 +1275,20 @@ mod tests {
         let r = eval(&mut cx, "let r='';bus.publish('agent.other.x.y','hi').catch(e=>r=e.message); undefined");
         let _ = r;
         assert_eq!(eval(&mut cx, "JSON.stringify(r)"), json!("not-allowed: agent.other.x.y"));
+    }
+
+    #[test]
+    fn fill_rect_leaves_the_open_path_alone() {
+        let surf = cairo::ImageSurface::create(cairo::Format::Rgb24, 40, 20).unwrap();
+        let cr = Cr::new(&surf).unwrap();
+        let ops = json!([["fs", "#ffffff"], ["bp"], ["r", 0, 0, 20, 20], ["f"], ["fs", "#000000"], ["fr", 30, 0, 5, 5]]);
+        replay(&cr, ops.as_array().unwrap());
+        drop(cr);
+        let mut surf = surf;
+        let stride = surf.stride() as usize;
+        let d = surf.data().unwrap();
+        // the square stays white
+        assert_eq!(d[10 * stride + 10 * 4], 255);
     }
 
     #[test]
