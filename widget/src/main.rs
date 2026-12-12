@@ -6821,16 +6821,14 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// A PDF's page shown: drawn off the panel's thread (sharper when zoomed in), the picture swapped in when ready
+    /// A PDF's page shown: drawn off the panel's thread (sharper when zoomed in), the picture swapped in when ready;
+    /// the zoom and pan kept from the page before
     fn pdf_show(&mut self, page: usize) {
         let Some(v) = &mut self.viewer else { return };
         let Some((src, n, p)) = &mut v.pdf else { return };
+        // another page keeps the zoom and where it is panned to (reading down a column, page after page); the page
+        // shown stays until the new one is drawn
         let page = page.min(n.saturating_sub(1));
-        if *p != page {
-            v.image = None;
-            v.zoom = 1.0;
-            v.pan = (0.0, 0.0);
-        }
         *p = page;
         let (src, zoom) = (src.clone(), v.zoom);
         let tx = self.tx.clone();
@@ -9416,6 +9414,12 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
             app.view_zoom_to(3.0, None);
             app.view_pan_by((5000.0, 5000.0));
             state(app, "zoom 3, panned far (clamped)");
+            if app.viewer.as_ref().is_some_and(|v| v.pdf.is_some()) {
+                app.view_pan_by((-150.0, -200.0));
+                state(app, "then panned (-150, -200)");
+                app.pdf_step(-1);
+                state(app, "previous page (zoom, pan kept)");
+            }
             // the PDF's page (drawn on a thread in the panel): drawn here, the frame being one
             if let Some(v) = app.viewer.as_mut() {
                 if let Some((src, _, p)) = &v.pdf {
