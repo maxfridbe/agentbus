@@ -300,6 +300,35 @@ def list_queues(space):
     return out
 
 
+def list_bindings(space):
+    """v2: every inbox's bindings, (routing key, queue): by its id, and by its alias (<id>.alias.<name>)"""
+    vh = vhost_for(space)
+    _, bs = rmq_api("GET", f"/exchanges/{vh}/agents/bindings/source", space=space)
+    return [(b.get("routing_key", ""), b.get("destination", "")) for b in bs or []
+            if b.get("destination_type") == "queue" and b.get("destination", "").startswith(("agent.", "panel."))]
+
+
+def targets(space, pattern):
+    """The queues a pattern reaches, matched against the bindings; a plain v1 name is read as an alias (its last word)
+    or a prefix (panel.<host>: that host's panels)"""
+    bs = list_bindings(space)
+    got = sorted({q for k, q in bs if pattern_match(pattern, k)})
+    if not got and "*" not in pattern and "#" not in pattern:
+        head, _, last = pattern.rpartition(".")
+        got = sorted({q for k, q in bs if pattern_match(f"{head}.*.alias.{last}", k)})
+        if not got:
+            got = sorted({q for k, q in bs if pattern_match(f"{pattern}.*", k)})
+    return got
+
+
+def alias_of(space, queue):
+    try:
+        return open(os.path.join(inbox_dir_for(space), f"alias-{queue}")).read().strip()
+    except OSError:
+        pre = queue + ".alias."
+        return next((k[len(pre):] for k, q in list_bindings(space) if q == queue and k.startswith(pre)), "")
+
+
 def publish_to(space, pattern, text_or_file):
     vh = vhost_for(space)
     key = load_signing_key(space)
@@ -320,7 +349,8 @@ def publish_to(space, pattern, text_or_file):
         kind = "text"
         fname = ""
 
-    matches = [q["name"] for q in list_queues(space) if pattern_match(pattern, q["name"]) and q["name"] != sender]
+    matches = [q for q in targets(space, pattern) if q != sender]
+    sender_alias = alias_of(space, sender) if sender.startswith(("agent.", "panel.")) else ""
     if not matches:
         all_names = " ".join(q["name"] for q in list_queues(space))
         sys.exit(f"no registered inbox matches {pattern} (agents now: {all_names})")
@@ -332,7 +362,10 @@ def publish_to(space, pattern, text_or_file):
             "x-from": sender,
             "x-kind": kind,
             "x-to": pattern,
+            "x-pattern": pattern,
         }
+        if sender_alias:
+            headers["x-from-alias"] = sender_alias
         if fname:
             headers["x-filename"] = fname
         rmq_api(
@@ -351,7 +384,7 @@ def publish_to(space, pattern, text_or_file):
 
 def format_record(rec):
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(rec.get("ts", 0)))
-    frm = rec.get("from", "?")
+    frm = rec.get("from", "?") + (f" ({rec['alias']})" if rec.get("alias") else "")
     kind = rec.get("kind", "text")
     body = rec.get("body", "")
     if kind == "file" and rec.get("file"):
@@ -779,11 +812,13 @@ def main():
                 ts = time.strftime("%Y-%m-%d %H:%M", time.localtime(int(hd.get("x-ts", 0) or 0)))
                 print(f"{ts}  {hd.get('x-from', '?')} -> {hd.get('x-to', m.get('routing_key', '?'))}: {str(m.get('payload', ''))[:120]}")
         else:
-            qs = [q for q in list_queues(space) if pattern_match(ns.pattern, q["name"])]
+            hit = set(targets(space, ns.pattern))
+            names = {q: k.split(".alias.", 1)[1] for k, q in list_bindings(space) if ".alias." in k}
+            qs = [q for q in list_queues(space) if q["name"] in hit]
             for q in qs:
                 msgs_ready = q.get("messages", 0)
                 node = q.get("node", "?")
-                print(f"{q['name']}  {msgs_ready} waiting  (node {node})")
+                print(f"{names.get(q['name'], '-')}  {q['name']}  {msgs_ready} waiting  (node {node})")
     elif ns.cmd in ("send", "pub"):
         publish_to(space, ns.pattern, ns.message)
     elif ns.cmd == "notify":

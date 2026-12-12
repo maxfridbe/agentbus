@@ -475,6 +475,15 @@ fn snapshot(space: &str) -> Snapshot {
             }
         };
         let queues = get_json(&ip, &format!("/queues/{}?columns=name,messages,arguments,node", space_vhost(space)), &auth).unwrap_or(serde_json::json!([]));
+        // v2: who is called what, from the alias bindings (<queue>.alias.<name>)
+        if let Ok(bs) = get_json(&ip, &format!("/exchanges/{}/agents/bindings/source", space_vhost(space)), &auth) {
+            for b in bs.as_array().into_iter().flatten() {
+                let (k, q) = (b["routing_key"].as_str().unwrap_or(""), b["destination"].as_str().unwrap_or(""));
+                if let Some(a) = k.strip_prefix(&format!("{q}.alias.")) {
+                    set_alias(q, a);
+                }
+            }
+        }
         let s = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
         let mut snap = Snapshot::default();
         for n in nodes.as_array().into_iter().flatten() {
@@ -1645,6 +1654,10 @@ struct Entry {
 
 impl Entry {
     fn from_json(v: &serde_json::Value) -> Entry {
+        // v2: the sender's alias as it sent (its from is its stable id)
+        if let (Some(f), Some(a)) = (v["from"].as_str(), v["alias"].as_str()) {
+            set_alias(f, a);
+        }
         Entry {
             ts: v["ts"].as_i64().unwrap_or(0),
             from: v["from"].as_str().unwrap_or("?").to_string(),
@@ -7192,7 +7205,61 @@ fn tail_fit(cr: &Cr, s: &str, max: f64) -> String {
 
 /// A panel's inbox: panel.<host>, two words
 fn is_panel(n: &str) -> bool {
-    n.strip_prefix("panel.").is_some_and(|h| !h.is_empty() && !h.contains('.'))
+    // v1: panel.<host>; v2: panel.<host>.<id>
+    n.strip_prefix("panel.").is_some_and(|h| !h.is_empty() && h.split('.').count() <= 2 && h.split('.').all(|w| !w.is_empty()))
+}
+
+/// v2: inboxes' aliases (the names people use), by queue: from the broker's bindings and from what senders said
+fn aliases() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    static A: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new();
+    A.get_or_init(Default::default)
+}
+
+fn set_alias(queue: &str, alias: &str) {
+    if !alias.is_empty() {
+        if let Ok(mut m) = aliases().lock() {
+            m.insert(queue.to_string(), alias.to_string());
+        }
+    }
+}
+
+fn alias_of(queue: &str) -> Option<String> {
+    aliases().lock().ok().and_then(|m| m.get(queue).cloned())
+}
+
+/// An id as people can glance at it: a UUID's first part
+fn short_id(id: &str) -> String {
+    if id.len() >= 32 && id.contains('-') { id.split('-').next().unwrap_or(id).to_string() } else { id.to_string() }
+}
+
+/// This panel's own id (v2: its queue is panel.<host>.<id>): made on first start, kept in the settings
+fn panel_id() -> String {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let path = settings_file();
+        let mut v: serde_json::Value = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
+        if let Some(id) = v["panel_id"].as_str().filter(|i| !i.is_empty()) {
+            return id.to_string();
+        }
+        use sha2::Digest;
+        let seed = format!("{:?}{}{}{:?}", std::time::SystemTime::now(), std::process::id(), host_label(), std::thread::current().id());
+        let h = sha2::Sha256::digest(seed.as_bytes());
+        let x: String = h.iter().take(16).map(|b| format!("{b:02x}")).collect();
+        let id = format!("{}-{}-4{}-a{}-{}", &x[0..8], &x[8..12], &x[13..16], &x[17..20], &x[20..32]);
+        if !v.is_object() {
+            v = serde_json::json!({});
+        }
+        v["panel_id"] = serde_json::Value::from(id.clone());
+        let _ = fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new(".")));
+        let _ = fs::write(&path, serde_json::to_string_pretty(&v).unwrap_or_default());
+        id
+    })
+    .clone()
+}
+
+/// This panel's queue: panel.<host>.<id>
+fn panel_queue() -> String {
+    format!("panel.{}.{}", host_label(), panel_id())
 }
 
 /// This machine's label, read once
@@ -7204,11 +7271,22 @@ fn my_host() -> &'static str {
 /// An inbox as people read it: agent.claude.node1.qwen4-port -> "qwen4-port · claude on node1"; panel.laptop ->
 /// "you (panel on laptop)".
 fn short_name(n: &str) -> String {
+    // (a full v2 path, <queue>.alias.<name>: the queue, named so)
+    let (n, said) = match n.split_once(".alias.") {
+        Some((q, a)) => (q, Some(a.to_string())),
+        None => (n, None),
+    };
     let p: Vec<&str> = n.split('.').collect();
     match p.as_slice() {
+        // v2: agent.<kind>.<host>.<id>, shown by its alias
+        ["agent", kind, host, id] if id.len() >= 32 && id.contains('-') => {
+            format!("{} · {kind} on {host}", said.or_else(|| alias_of(n)).unwrap_or_else(|| short_id(id)))
+        }
         ["agent", kind, host, rest @ ..] if !rest.is_empty() => format!("{} · {kind} on {host}", rest.join(".")),
         ["panel", host] if *host == my_host() => format!("you (panel on {host})"),
         ["panel", host] => format!("panel on {host}"),
+        ["panel", host, _] if n == panel_queue() => format!("you (panel on {host})"),
+        ["panel", host, id] => format!("{} (panel on {host})", said.or_else(|| alias_of(n)).unwrap_or_else(|| short_id(id))),
         ["host", host, user] => format!("{user} on {host}"),
         _ => n.to_string(),
     }
@@ -7753,8 +7831,14 @@ static TOGGLE: AtomicBool = AtomicBool::new(false);
 /// The panel's inbox in a space (panel.<host>), held while it runs: register.sh (Linux); "" when it failed
 #[cfg(linux_desk)]
 fn register_panel(space: &str) -> String {
+    // v2: its queue panel.<host>.<id>, called by its host's name; what it can receive (each kind's spec on the broker)
+    let mut args: Vec<String> = vec!["--name".into(), panel_queue(), "--alias".into(), host_label(), "--kind".into(), "user".into(), "--pid".into(), std::process::id().to_string()];
+    for (kind, file) in receive_specs() {
+        args.push("--receive".into());
+        args.push(format!("{kind}={}", file.display()));
+    }
     bus_script("register.sh", space)
-        .args(["--name", &format!("panel.{}", host_label()), "--kind", "user", "--pid", &std::process::id().to_string()])
+        .args(&args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -7763,6 +7847,43 @@ fn register_panel(space: &str) -> String {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_default()
+}
+
+/// v2: what this panel can receive, each kind named with its spec's hash (<kind>-<sha256, 4 hex>), and its spec (kept
+/// on the broker as spec.<kind>-<hash>). Programs only where they run (the desktop panel on Linux).
+fn receive_kinds() -> Vec<(String, &'static str)> {
+    use sha2::Digest;
+    let mut specs: Vec<(&str, &'static str)> = vec![
+        ("text", include_str!("../specs/text.md")),
+        ("markdown", include_str!("../specs/markdown.md")),
+        ("image-common", include_str!("../specs/image-common.md")),
+    ];
+    #[cfg(linux_desk)]
+    specs.push(("lcars-ts", prog::SPEC));
+    specs
+        .into_iter()
+        .map(|(kind, text)| {
+            let h = sha2::Sha256::digest(text.as_bytes());
+            (format!("{kind}-{:02x}{:02x}", h[0], h[1]), text)
+        })
+        .collect()
+}
+
+/// The same, each spec written where register.sh reads it
+#[cfg(linux_desk)]
+fn receive_specs() -> Vec<(String, PathBuf)> {
+    let dir = home().join(".cache/agents-widget/specs");
+    let _ = fs::create_dir_all(&dir);
+    receive_kinds()
+        .into_iter()
+        .filter_map(|(name, text)| {
+            let f = dir.join(format!("{name}.md"));
+            if !f.exists() {
+                fs::write(&f, text).ok()?;
+            }
+            Some((name, f))
+        })
+        .collect()
 }
 
 /// A message (the text, or a file's path) sent to every inbox the pattern matches: pubsub_pub.sh (Linux)
@@ -8115,7 +8236,7 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
     // the widget's own inbox, for as long as it runs, in every configured space
     let register = |space: &str| -> String {
         if snapshot_only {
-            return format!("panel.{}", host_label());
+            return panel_queue();
         }
         register_panel(space)
     };
@@ -8741,5 +8862,37 @@ mod talk_tests {
         assert_eq!(&b[..4], b"RIFF");
         assert_eq!(u32::from_le_bytes([b[24], b[25], b[26], b[27]]), 16000);
         assert_eq!(b.len(), 44 + 6);
+    }
+}
+
+#[cfg(test)]
+mod v2_tests {
+    use super::*;
+
+    #[test]
+    fn v2_names_read_by_alias() {
+        let id = "agent.claude.node1.0f2d757b-eb80-46f2-a8dd-c8df46ba9174";
+        // unknown yet: the id's first part
+        assert_eq!(short_name(id), "0f2d757b · claude on node1");
+        set_alias(id, "boatcad");
+        assert_eq!(short_name(id), "boatcad · claude on node1");
+        // a full path names itself
+        assert_eq!(short_name(&format!("{id}.alias.frank")), "frank · claude on node1");
+        // v1 names as they were
+        assert_eq!(short_name("agent.codex.node2.render-farm"), "render-farm · codex on node2");
+        // panels, v1 and v2
+        assert!(is_panel("panel.phone"));
+        assert!(is_panel("panel.phone.7c2f9e4a-5b1d-4e8a-9f3c-2d6b8a1e0f57"));
+        assert!(!is_panel("panel.phone.x.alias.max"));
+        set_alias("panel.phone.7c2f9e4a-5b1d-4e8a-9f3c-2d6b8a1e0f57", "max");
+        assert_eq!(short_name("panel.phone.7c2f9e4a-5b1d-4e8a-9f3c-2d6b8a1e0f57"), "max (panel on phone)");
+    }
+
+    #[test]
+    fn receive_kinds_are_named_by_their_spec() {
+        let k = receive_kinds();
+        assert!(k.iter().any(|(n, _)| n.starts_with("markdown-") && n.len() == "markdown-".len() + 4));
+        #[cfg(linux_desk)]
+        assert!(k.iter().any(|(n, _)| *n == prog::spec_name()));
     }
 }

@@ -78,7 +78,7 @@ fn sign(key: &str, ts: &str, routing_key: &str, body: &[u8]) -> String {
     hex(&mac.finalize().into_bytes())
 }
 
-/// A queue of ours, bound to the exchange by `binding`
+/// A queue of ours, bound to the exchange by `binding` (and, for the panel's inbox, by its alias and what it receives)
 fn declare(space: &str, name: &str, binding: &str) -> Result<(), String> {
     let vh = space_vhost(space);
     // (a phone sleeps: its inbox is kept an hour unread, not two minutes)
@@ -86,6 +86,19 @@ fn declare(space: &str, name: &str, binding: &str) -> Result<(), String> {
     let args = serde_json::json!({"x-expires": expires, "x-queue-type": "classic", "agent-host": host_label(), "agent-dir": home().display().to_string(), "agent-kind": "user"});
     api(space, "PUT", &format!("/queues/{vh}/{name}"), Some(&serde_json::json!({"durable": true, "auto_delete": false, "arguments": args})))?;
     api(space, "POST", &format!("/bindings/{vh}/e/agents/q/{name}"), Some(&serde_json::json!({"routing_key": binding})))?;
+    // v2: the panel's own inbox is called by its host's name and says what it can receive (each spec kept on the broker)
+    if name == binding && name.starts_with("panel.") {
+        let mut keys = vec![format!("{name}.alias.{}", host_label())];
+        for (kind, spec) in crate::receive_kinds() {
+            let sha = hex(&Sha256::digest(spec.as_bytes()));
+            let _ = api(space, "PUT", &format!("/queues/{vh}/spec.{kind}"), Some(&serde_json::json!({"durable": true, "auto_delete": false,
+                "arguments": {"x-expires": 2_592_000_000u64, "x-max-length": 0, "spec": spec, "spec-sha256": sha}})));
+            keys.push(format!("{name}.receive.{kind}"));
+        }
+        for k in keys {
+            let _ = api(space, "POST", &format!("/bindings/{vh}/e/agents/q/{name}"), Some(&serde_json::json!({"routing_key": k})));
+        }
+    }
     let mut mine = MINE.lock().unwrap();
     if !mine.iter().any(|(_, v, n)| v == &vh && n == name) {
         mine.push((space.to_string(), vh, name.to_string()));
@@ -156,9 +169,9 @@ fn take(space: &str, m: &serde_json::Value, log: &std::path::Path) {
     }
 }
 
-/// The panel's inbox in a space: panel.<host>; "" when the bus is not reachable
+/// The panel's inbox in a space: panel.<host>.<id> (v2), called <host>; "" when the bus is not reachable
 pub(crate) fn register(space: &str) -> String {
-    let name = format!("panel.{}", host_label());
+    let name = crate::panel_queue();
     if declare(space, &name, &name).is_err() {
         return String::new();
     }
@@ -225,33 +238,51 @@ pub(crate) fn publish(space: &str, pattern: &str, what: &OsStr, from: &str) -> O
         _ => (B64.encode(&body), "base64"),
     };
     let vh = space_vhost(space);
-    let queues = match api(space, "GET", &format!("/queues/{vh}?columns=name,arguments"), None) {
+    // v2: the pattern against the inboxes' bindings (their ids and aliases); each queue it reaches gets it once, by its id
+    let bindings = match api(space, "GET", &format!("/exchanges/{vh}/agents/bindings/source"), None) {
         Ok(v) => v,
         Err(e) => return fail(e),
     };
+    let keys: Vec<(String, String)> = bindings
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|b| b["destination_type"] == "queue")
+        .map(|b| (b["routing_key"].as_str().unwrap_or("").to_string(), b["destination"].as_str().unwrap_or("").to_string()))
+        .filter(|(_, q)| q.starts_with("agent.") || q.starts_with("panel."))
+        .collect();
+    let reach = |p: &str| -> Vec<String> {
+        let words: Vec<&str> = p.split('.').collect();
+        let mut got: Vec<String> = keys.iter().filter(|(k, _)| matches(&words, &k.split('.').collect::<Vec<_>>())).map(|(_, q)| q.clone()).collect();
+        got.sort();
+        got.dedup();
+        got
+    };
+    let mut targets = reach(pattern);
+    // a plain v1 name: its last word an alias there, else a prefix (panel.<host>: that host's panels)
+    if targets.is_empty() && !pattern.contains(['*', '#']) {
+        if let Some((head, last)) = pattern.rsplit_once('.') {
+            targets = reach(&format!("{head}.*.alias.{last}"));
+        }
+        if targets.is_empty() {
+            targets = reach(&format!("{pattern}.*"));
+        }
+    }
+    let from_alias = if from == crate::panel_queue() { host_label() } else { crate::alias_of(from).unwrap_or_default() };
     let ts = (now_secs() as i64).to_string();
     let send = |routing_key: &str| {
-        let headers = serde_json::json!({"x-ts": ts, "x-sig": sign(&key, &ts, routing_key, &body), "x-from": from, "x-kind": kind, "x-pattern": pattern});
+        let mut headers = serde_json::json!({"x-ts": ts, "x-sig": sign(&key, &ts, routing_key, &body), "x-from": from, "x-kind": kind, "x-pattern": pattern});
+        if !from_alias.is_empty() {
+            headers["x-from-alias"] = serde_json::Value::from(from_alias.clone());
+        }
         let req = serde_json::json!({"routing_key": routing_key, "payload": payload, "payload_encoding": encoding,
             "properties": {"delivery_mode": 2, "content_type": "text/plain", "timestamp": ts.parse::<i64>().unwrap_or(0), "headers": headers}});
         api(space, "POST", &format!("/exchanges/{vh}/agents/publish"), Some(&req)).is_ok_and(|r| r["routed"] == true)
     };
-    let words: Vec<&str> = pattern.split('.').collect();
     let mut sent = Vec::new();
-    for q in queues.as_array().into_iter().flatten() {
-        let name = q["name"].as_str().unwrap_or("");
-        if (name.starts_with("agent.") || name.starts_with("panel.")) && name != from && matches(&words, &name.split('.').collect::<Vec<_>>()) && send(name) {
+    for name in targets.iter().filter(|q| q.as_str() != from) {
+        if send(name) {
             sent.push(format!("sent to {name}"));
-        }
-    }
-    // one name, gone: the agent it was renamed to (its inbox lists the names it had: agent-previous)
-    if sent.is_empty() && !pattern.contains(['*', '#']) {
-        for q in queues.as_array().into_iter().flatten() {
-            let name = q["name"].as_str().unwrap_or("");
-            let prev = q["arguments"]["agent-previous"].as_str().unwrap_or("");
-            if prev.split(',').any(|p| p == pattern) && name != from && send(name) {
-                sent.push(format!("sent to {name} ({pattern} was renamed)"));
-            }
         }
     }
     send(&format!("history.{pattern}"));

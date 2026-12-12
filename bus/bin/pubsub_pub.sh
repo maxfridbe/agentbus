@@ -1,26 +1,29 @@
 #!/usr/bin/env bash
-# pubsub_pub.sh PATTERN MESSAGE|FILE [--from NAME] [--kind KIND]
+# pubsub_pub.sh PATTERN MESSAGE|FILE [--from NAME] [--alias NAME] [--kind KIND]
 #
-# Send a signed message to every registered agent inbox whose name matches PATTERN (AMQP topic words: * is one word,
-# # is any number), e.g.
+# Send a signed message to every registered inbox PATTERN reaches (AMQP topic words: * is one word, # is any number),
+# matched against the inboxes' bindings: each by its id (agent.<kind>.<host>.<id>) and its alias (<id>.alias.<name>).
+# Each inbox gets it once, by its id. e.g.
 #   pubsub_pub.sh 'agent.claude.node1.*' "what is your status?"
 #   pubsub_pub.sh 'agent.#' ./notes.md
-#   pubsub_pub.sh agent.codex.node1.qwen4-port "rebase on main please"
+#   pubsub_pub.sh 'agent.*.*.*.alias.qwen4-port' "rebase on main please"
+#   pubsub_pub.sh agent.codex.node1.qwen4-port "..."     (a v1 name: read as that host's qwen4-port)
 # MESSAGE is the text, or a file to send (its contents; an image or any binary file too - the receiver keeps it
 # under ~/.cache/agent-inbox/files/ and its message names the path). Every message also goes to the replicated history
-# (agents.history). The sender is your own inbox when you have one (register.sh), else your host. Prints who got it.
-# A name no inbox has any more that an agent was renamed from (its inbox's agent-previous) reaches that agent.
+# (agents.history). The sender is your own inbox when you have one (register.sh), else your host; its alias goes with
+# it (x-from-alias). Prints who got it.
 set -euo pipefail
 . "$(dirname "$(readlink -f "$0")")/rmq_lib.sh"
 
 [ $# -ge 2 ] || { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 pattern="$1"; shift
 msg="$1"; shift
-from="" kindarg=""
+from="" kindarg="" from_alias=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --from) from="$2"; shift 2 ;;
     --kind) kindarg="$2"; shift 2 ;;
+    --alias) from_alias="$2"; shift 2 ;;
     *) echo "pubsub_pub: unknown argument $1" >&2; exit 2 ;;
   esac
 done
@@ -29,6 +32,7 @@ if [ -z "$from" ]; then
   from="$(rmq_self_inbox)" || true
 fi
 [ -n "$from" ] || from="host.$(rmq_host_label).$(whoami)"
+[ -n "$from_alias" ] || from_alias="$(cat "$RMQ_INBOX_DIR/alias-$from" 2>/dev/null || true)"
 
 tmp="$(mktemp)"; pl="$(mktemp)"; req="$(mktemp)"; trap 'rm -f "$tmp" "$pl" "$req"' EXIT
 kind="text"
@@ -41,8 +45,7 @@ else
   enc="string"; cp "$tmp" "$pl"
 fi
 
-re="$(rmq_pattern_regex "$pattern")"
-mapfile -t targets < <(rmq_inboxes | grep -E "$re" || true)
+mapfile -t targets < <(rmq_targets "$pattern" || true)
 # one name, gone: the agent it was renamed to (its inbox lists the names it had: agent-previous)
 if [ "${#targets[@]}" = 0 ] && [[ "$pattern" != *[*#]* ]]; then
   mapfile -t targets < <(rmq_api GET "/queues/$RMQ_VHOST?columns=name,arguments" 2>/dev/null |
@@ -54,8 +57,8 @@ ts="$(date +%s)"
 publish() { # routing key
   local key="$1" sig body
   sig="$(rmq_sign "$ts" "$key" "$tmp")"
-  jq -nc --arg k "$key" --rawfile p "$pl" --arg e "$enc" --arg ts "$ts" --arg sig "$sig" --arg from "$from" --arg kind "$kind" --arg pat "$pattern" \
-    '{routing_key: $k, payload: $p, payload_encoding: $e, properties: {delivery_mode: 2, content_type: "text/plain", timestamp: ($ts|tonumber), headers: {"x-ts": $ts, "x-sig": $sig, "x-from": $from, "x-kind": $kind, "x-pattern": $pat}}}' > "$req"
+  jq -nc --arg k "$key" --rawfile p "$pl" --arg e "$enc" --arg ts "$ts" --arg sig "$sig" --arg from "$from" --arg kind "$kind" --arg pat "$pattern" --arg fa "$from_alias" \
+    '{routing_key: $k, payload: $p, payload_encoding: $e, properties: {delivery_mode: 2, content_type: "text/plain", timestamp: ($ts|tonumber), headers: ({"x-ts": $ts, "x-sig": $sig, "x-from": $from, "x-kind": $kind, "x-pattern": $pat} + (if $fa == "" then {} else {"x-from-alias": $fa} end))}}' > "$req"
   rmq_api POST "/exchanges/$RMQ_VHOST/$RMQ_EXCHANGE/publish" "@$req" | jq -r '.routed'
 }
 

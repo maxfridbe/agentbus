@@ -131,7 +131,9 @@ if [ -n "$agent_pid" ]; then
     fi
     session="$title_slug"
   elif [ -n "$cur_inbox" ]; then
-    session="${cur_inbox##*.}"
+    # (v2: the inbox's alias; a v1 inbox's last word)
+    session="$(cat "$inbox_dir/alias-$cur_inbox" 2>/dev/null || true)"
+    [ -n "$session" ] || session="${cur_inbox##*.}"
   fi
 fi
 

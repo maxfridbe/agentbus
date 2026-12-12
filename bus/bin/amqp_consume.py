@@ -11,6 +11,7 @@ waits for it). See ~/.config/rabbitmq/README.md."""
 
 import hashlib
 import hmac
+import signal
 import json
 import os
 import re
@@ -371,6 +372,15 @@ def alive(pid):
         return True
 
 
+# rename.sh writes the new alias to alias-<name> and sends SIGUSR1: the listener moves the binding (an exclusive queue
+# is bound only by the connection that owns it)
+_realias = [False]
+
+
+def _on_usr1(signum, frame):
+    _realias[0] = True
+
+
 def consume(name, pid, key, log, ready, bind=None):
     user, password = creds()
     last = None
@@ -387,11 +397,27 @@ def consume(name, pid, key, log, ready, bind=None):
     # the inbox this one replaces (a rename): senders to the old name are redirected here, panels show it
     if os.environ.get("AGENT_PREVIOUS"):
         args["agent-previous"] = os.environ["AGENT_PREVIOUS"]
+    # v2: its alias now (rename.sh rewrites the file and moves the binding; read here so a redeclare binds the current one)
+    alias = ""
+    try:
+        alias = open(os.path.join(INBOX, f"alias-{name}")).read().strip()
+    except OSError:
+        alias = os.environ.get("AGENT_ALIAS", "")
+    if alias:
+        args["agent-alias"] = alias
     # queue.declare: not passive, not durable, exclusive, auto-delete; then bind it by its own name, then consume
     c.method(1, 50, 10, struct.pack(">H", 0) + shortstr(name) + bytes([0b00001100]) + table(args))
     c.expect(50, 11)
     c.method(1, 50, 20, struct.pack(">H", 0) + shortstr(name) + shortstr(EXCHANGE) + shortstr(bind or name) + b"\x00" + table({}))
     c.expect(50, 21)
+    # and by its alias: <id>.alias.<name> (not a tap's queue)
+    if alias and not bind:
+        c.method(1, 50, 20, struct.pack(">H", 0) + shortstr(name) + shortstr(EXCHANGE) + shortstr(f"{name}.alias.{alias}") + b"\x00" + table({}))
+        c.expect(50, 21)
+    # and by what it receives (a panel): <id>.receive.<kind-hash>
+    for k in ([] if bind else os.environ.get("AGENT_RECEIVE", "").split()):
+        c.method(1, 50, 20, struct.pack(">H", 0) + shortstr(name) + shortstr(EXCHANGE) + shortstr(f"{name}.receive.{k}") + b"\x00" + table({}))
+        c.expect(50, 21)
     c.method(1, 60, 20, struct.pack(">H", 0) + shortstr(name) + shortstr("inbox") + b"\x00" + table({}))  # basic.consume, acked
     c.expect(60, 21)
     # channel 2 asks every 30 s whether the inbox is still there (passive declare): a node lost with the queue on it
@@ -402,6 +428,19 @@ def consume(name, pid, key, log, ready, bind=None):
     checked = time.time()
     while alive(pid):
         c.heartbeat()
+        if _realias[0] and not bind:
+            _realias[0] = False
+            try:
+                new = open(os.path.join(INBOX, f"alias-{name}")).read().strip()
+            except OSError:
+                new = alias
+            if new and new != alias:
+                # not waited for (a delivery may come first, and expect() would pass it by): a failure closes the
+                # channel, and the inbox is declared again, bound by the alias in the file
+                c.method(1, 50, 20, struct.pack(">H", 0) + shortstr(name) + shortstr(EXCHANGE) + shortstr(f"{name}.alias.{new}") + b"\x00" + table({}))
+                if alias:  # queue.unbind
+                    c.method(1, 50, 50, struct.pack(">H", 0) + shortstr(name) + shortstr(EXCHANGE) + shortstr(f"{name}.alias.{alias}") + table({}))
+                alias = new
         if time.time() - checked > 30:
             checked = time.time()
             c.method(2, 50, 10, struct.pack(">H", 0) + shortstr(name) + bytes([0b00000001]) + table({}))
@@ -448,6 +487,9 @@ def consume(name, pid, key, log, ready, bind=None):
             else:
                 kind = str(hd.get("x-kind", "text"))
                 rec = {"ts": int(ts or 0), "from": hd.get("x-from", ""), "kind": kind, "to": hd.get("x-pattern", "")}
+                # v2: the sender's alias as it sent (from is its stable id)
+                if hd.get("x-from-alias"):
+                    rec["alias"] = str(hd["x-from-alias"])
                 # a file (an image, ...) is kept as it came, under files/, and the record names it
                 if kind.startswith("file:"):
                     base = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(kind[5:]))[-80:] or "file"
@@ -479,6 +521,7 @@ def consume(name, pid, key, log, ready, bind=None):
 
 
 def main():
+    signal.signal(signal.SIGUSR1, _on_usr1)
     if len(sys.argv) >= 2 and sys.argv[1] == "--kdf-env":
         sp = os.environ.get("RMQ_KDF_SPACE", "")
         pw = os.environ.get("RMQ_KDF_PASS", "")
@@ -528,6 +571,9 @@ def main():
                     own = [os.path.join(INBOX, reg), os.path.join(INBOX, f"title-{key}"), os.path.join(base, f"space-{key}")]
             except OSError:
                 pass
+        # (its alias goes with it: the queue is gone)
+        if not tap:
+            own.append(os.path.join(INBOX, f"alias-{name}"))
         for p in [pidfile, ready] + own:
             try:
                 os.remove(p)

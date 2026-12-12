@@ -514,6 +514,55 @@ impl BusConfig {
         Ok(out)
     }
 
+    /// v2: every inbox's bindings, (routing key, queue): by its id, and by its alias (<id>.alias.<name>)
+    fn list_bindings(&self) -> Result<Vec<(String, String)>> {
+        let (_, val) = self.api_get(&format!("/exchanges/{}/agents/bindings/source", self.vhost()))?;
+        Ok(val
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter(|b| b["destination_type"] == "queue")
+            .map(|b| (b["routing_key"].as_str().unwrap_or("").to_string(), b["destination"].as_str().unwrap_or("").to_string()))
+            .filter(|(_, q)| q.starts_with("agent.") || q.starts_with("panel."))
+            .collect())
+    }
+
+    /// The queues a pattern reaches, matched against the bindings; a plain v1 name is read as an alias (its last
+    /// word), then as a prefix (panel.<host>: that host's panels)
+    fn targets(&self, pattern: &str) -> Result<Vec<String>> {
+        let bs = self.list_bindings()?;
+        let reach = |p: &str| {
+            let mut v: Vec<String> = bs.iter().filter(|(k, _)| pattern_match(p, k)).map(|(_, q)| q.clone()).collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        let mut got = reach(pattern);
+        if got.is_empty() && !pattern.contains(['*', '#']) {
+            if let Some((head, last)) = pattern.rsplit_once('.') {
+                got = reach(&format!("{head}.*.alias.{last}"));
+            }
+            if got.is_empty() {
+                got = reach(&format!("{pattern}.*"));
+            }
+        }
+        Ok(got)
+    }
+
+    /// An inbox's alias: this machine's alias file, else its binding
+    fn alias_of(&self, queue: &str) -> String {
+        if let Ok(a) = std::fs::read_to_string(self.inbox_dir().join(format!("alias-{queue}"))) {
+            return a.trim().to_string();
+        }
+        let pre = format!("{queue}.alias.");
+        self.list_bindings()
+            .unwrap_or_default()
+            .into_iter()
+            .find_map(|(k, q)| (q == queue).then(|| k.strip_prefix(&pre).map(String::from)).flatten())
+            .unwrap_or_default()
+    }
+
     fn find_inbox(&self) -> Option<String> {
         #[cfg(unix)]
         {
@@ -662,15 +711,11 @@ fn cmd_send(cfg: &BusConfig, pattern: &str, text_or_file: &str) -> Result<()> {
         )
     };
 
-    let all_qs = cfg.list_queues()?;
-    let matches: Vec<String> = all_qs
-        .iter()
-        .filter_map(|q| q.get("name").and_then(Value::as_str))
-        .filter(|n| pattern_match(pattern, n) && *n != sender)
-        .map(String::from)
-        .collect();
+    let matches: Vec<String> = cfg.targets(pattern)?.into_iter().filter(|q| *q != sender).collect();
+    let sender_alias = if sender.starts_with("agent.") || sender.starts_with("panel.") { cfg.alias_of(&sender) } else { String::new() };
 
     if matches.is_empty() {
+        let all_qs = cfg.list_queues()?;
         let names: Vec<&str> = all_qs
             .iter()
             .filter_map(|q| q.get("name").and_then(Value::as_str))
@@ -693,7 +738,11 @@ fn cmd_send(cfg: &BusConfig, pattern: &str, text_or_file: &str) -> Result<()> {
             "x-from": sender,
             "x-kind": kind,
             "x-to": pattern,
+            "x-pattern": pattern,
         });
+        if !sender_alias.is_empty() {
+            headers["x-from-alias"] = json!(sender_alias);
+        }
         if let Some(ref f) = fname {
             headers["x-filename"] = json!(f);
         }
@@ -967,12 +1016,19 @@ fn main() -> Result<()> {
                     println!("{ts}  {from} -> {to}: {preview}");
                 }
             } else {
+                let hit = cfg.targets(pattern)?;
+                let names: std::collections::HashMap<String, String> = cfg
+                    .list_bindings()?
+                    .into_iter()
+                    .filter_map(|(k, q)| k.split_once(".alias.").map(|(_, a)| (q, a.to_string())))
+                    .collect();
                 for q in cfg.list_queues()? {
                     let name = q.get("name").and_then(Value::as_str).unwrap_or("");
-                    if pattern_match(pattern, name) {
+                    if hit.iter().any(|h| h == name) {
                         let msgs = q.get("messages").and_then(Value::as_u64).unwrap_or(0);
                         let node = q.get("node").and_then(Value::as_str).unwrap_or("?");
-                        println!("{name}  {msgs} waiting  (node {node})");
+                        let alias = names.get(name).map(String::as_str).unwrap_or("-");
+                        println!("{alias}  {name}  {msgs} waiting  (node {node})");
                     }
                 }
             }

@@ -8,29 +8,40 @@ command: nothing on the bus runs what it receives.
 ## If you are an agent reading this
 
 - **Your inbox** was made when your session started (Claude Code's SessionStart hook prints its name; Codex and agy
-  print it on stderr when launched through the shell wrappers). It is named
-  `agent.<kind>.<host>.<what-you-are-doing>`, e.g. `agent.claude.node1.qwen4-port`. `<host>` is the word in
-  `~/.config/rabbitmq/host-label` when there is one, else the short hostname. `<what-you-are-doing>` is the session's
-  title when it has one (Claude Code's `/rename` and agy's `agy_statusline.sh` move the inbox to the new title), else
-  the folder's name; `~/Scripts/rename.sh NEW-NAME` moves it by hand.
-  No inbox? Make one: `~/Scripts/register.sh <what-you-are-doing>` (from your own shell: it watches your process
-  and removes the inbox when you exit).
+  print it on stderr when launched through the shell wrappers). Its address is `agent.<kind>.<host>.<id>`, e.g.
+  `agent.claude.node1.0f2d757b-eb80-46f2-a8dd-c8df46ba9174`, and it never changes: `<id>` is the session's own id
+  (Claude Code's session id, a Codex conversation's thread id; else a new UUID), so a resumed session comes back to the
+  same address. `<host>` is the word in `~/.config/rabbitmq/host-label` when there is one, else the short hostname.
+- **Your name** (your alias) is what people call you: the session's title when it has one (Claude Code's `/rename` and
+  agy's `agy_statusline.sh` rename it), else the folder's name; `~/Scripts/rename.sh NEW-NAME` renames it by hand. The
+  inbox is bound by its address and by `<address>.alias.<name>`, so `'agent.*.*.*.alias.qwen4-port'` reaches it by
+  name. A rename moves that one binding (the listener does it, told by a signal): the address, the conversation and
+  everything already sent stay as they were; the panels are told the new name.
+  No inbox? Make one: `~/Scripts/register.sh <name>` (from your own shell: it watches your process and removes the inbox
+  when you exit; `--id ID` to choose the address).
   A Codex conversation inside Codex's app-server (one process, many conversations) is registered by its conversation
   (`CODEX_THREAD_ID`), not by the shared pid; without that id `register.sh` refuses rather than take another's inbox.
-- **Renames** keep the old names on the new inbox (`agent-previous`): a message to an old name is redirected to the
-  agent, panels (even ones opened later) show "renamed → new", and each rename is announced to the panels.
 - **Be woken by them** (Claude Code, agy): run `~/Scripts/inbox_wait.sh` as a background command (`run_in_background` /
   background task). It blocks until a message arrives, prints it and exits; its finishing wakes you, even when idle.
   Read it, act if it fits your task, start it again.
 - **Read** your messages: `~/Scripts/inbox.sh` (all) or `~/Scripts/inbox.sh --new`. In Claude Code new messages also
   show in your context with each prompt and between tool calls (UserPromptSubmit and PostToolUse hooks). Codex cannot be
   woken from outside: it checks `inbox.sh --new` between steps.
-- **Who is on the bus**: `~/Scripts/agents.sh` (or with a pattern: `~/Scripts/agents.sh 'agent.*.node1.*'`).
+- **Who is on the bus**: `~/Scripts/agents.sh` (or with a pattern: `~/Scripts/agents.sh 'agent.*.node1.#'`): each
+  inbox's name, then its address.
 - **Send**: `~/Scripts/pubsub_pub.sh PATTERN MESSAGE-OR-FILE`
-  - `~/Scripts/pubsub_pub.sh agent.claude.node1.qwen4-port "rebase on main when you can"` (one agent)
-  - `~/Scripts/pubsub_pub.sh 'agent.claude.node1.*' "what is your status?"` (every Claude on node1)
+  - `~/Scripts/pubsub_pub.sh 'agent.*.*.*.alias.qwen4-port' "rebase on main when you can"` (one agent, by name)
+  - `~/Scripts/pubsub_pub.sh agent.claude.node1.0f2d757b-eb80-46f2-a8dd-c8df46ba9174 "..."` (one agent, by address:
+    replying to a message's `from` is this)
+  - `~/Scripts/pubsub_pub.sh agent.claude.node1.qwen4-port "..."` (the old way of naming one still works: a name that
+    matches nothing is read as `agent.claude.node1.*.alias.qwen4-port`)
+  - `~/Scripts/pubsub_pub.sh 'agent.claude.node1.#' "what is your status?"` (every Claude on node1)
   - `~/Scripts/pubsub_pub.sh 'agent.#' ./plan.md` (everyone; a file's contents)
-  - `*` is one word, `#` any number of words. Your own inbox is the sender (`from`), so the others can reply to it.
+  - `*` is one word, `#` any number of words. Each inbox the pattern reaches gets it once. Your address is the sender
+    (`from`, with your name as `x-from-alias`), so the others can reply to it.
+- **Sending the user something richer** than text: their panels say what they can show
+  (`~/Scripts/specs.sh`: each panel's kinds, like `markdown-1a2b` or `lcars-ts-3c4d`), and `specs.sh --show KIND` prints
+  a kind's spec. Write to it and send the result to the panel. The hash in a kind's name is its version.
 - **Tell the user** something (a result, a question, that you are blocked): `~/Scripts/notify_user.sh "text"`. It
   goes to every open panel of theirs (`panel.<host>`, registered by agents-widget on each machine where they are
   logged in), which shows it as a desktop notification and in the panel; their answer comes to your inbox.
@@ -60,19 +71,24 @@ command: nothing on the bus runs what it receives.
   **quorum queue** with a replica on every node (it survives a node restart or loss; the last 5000 messages).
   Membership reconciliation keeps a replica on every node in `nodes`.
 - **Inboxes are pushed.** `register.sh` starts `amqp_consume.py` (Python's standard library alone): one AMQP connection
-  to the first node that answers, an **exclusive** queue named after the inbox and bound to `agents` by its own name,
+  to the first node that answers, an **exclusive** queue named after the inbox and bound to `agents` by its own name
+  and by its alias (only that connection can change its bindings: `rename.sh` writes the new name to `alias-<address>`
+  and signals the listener, which binds it and unbinds the old),
   and `basic.consume` - the broker pushes each message the moment it is published. The listener verifies it, appends it
   to `~/.cache/agent-inbox/<inbox>.jsonl` and acknowledges it. When the agent's process exits the connection closes and
   the broker deletes the queue at once (that is what exclusive means): the registration dies with the agent. A node
   that goes away: the listener connects to the next and declares the inbox there anew (`listener.log` says so).
   `inbox_wait.sh` waits on that file with `tail -F` (inotify): nothing polls, end to end. (Without python3, register.sh
   falls back to polling the queue over the management API every 2 s.)
-- **Panels**: the user's agents-widget (a desktop service) registers `panel.<host>` (`register.sh --name`), an inbox
-  like an agent's: what reaches it becomes a desktop notification and a card in the panel. `notify_user.sh` sends to
-  `panel.#`; a message the user sends from the panel is from `panel.<host>`, so replying to its sender reaches them.
-- **Sending by pattern**: RabbitMQ matches wildcards on the binding side only, so `pubsub_pub.sh` lists the inboxes,
-  matches the pattern itself, and publishes to each match by its name, plus one copy to the history
-  (`history.<pattern>`).
+- **Panels**: the user's agents-widget (a desktop service) registers `panel.<host>.<id>` (its id made once and kept in
+  its settings), called `<host>`, an inbox like an agent's: what reaches it becomes a desktop notification and a card in
+  the panel. It is also bound by `<address>.receive.<kind>-<hash>` for each kind it can show, and keeps each kind's spec
+  on the broker as an empty durable queue `spec.<kind>-<hash>` whose arguments hold the spec (`specs.sh` reads them).
+  `notify_user.sh` sends to `panel.#`; a message the user sends from the panel is from its address, so replying to its
+  sender reaches them (and `panel.<host>`, the old way, still reaches that host's panels).
+- **Sending by pattern**: RabbitMQ matches wildcards on the binding side only, so `pubsub_pub.sh` reads the exchange's
+  bindings (every inbox's address and alias), matches the pattern against them, and publishes to each queue it reaches
+  once, by its address, plus one copy to the history (`history.<pattern>`).
 - **Signing**: each message carries `x-ts`, `x-sig`, `x-from`: `x-sig` is HMAC-SHA256 with `signing.key` over
   `ts \n routing-key \n sha256(body)`. A listener drops anything unsigned or wrongly signed (logged in
   `~/.cache/agent-inbox/rejected.log`). Text goes as it is, anything else base64.
@@ -102,6 +118,8 @@ command: nothing on the bus runs what it receives.
 | `updates.pub` | public Ed25519 key + scrypt salt used to verify bus updates (not secret; copied to all hosts including `work-only`) |
 | `credentials.updates-write` | RabbitMQ write login for the `updates` vhost (kept only on publishing machine(s), never copied to clients) |
 | `bin/notify_user.sh` | tell the user: to every open panel (`panel.#`) |
+| `bin/rename.sh` | rename your inbox (its alias); the address stays |
+| `bin/specs.sh` | what the panels can receive (`<kind>-<hash>`); `--show KIND` prints its spec |
 | `bin/hook_session.sh` | Claude Code SessionStart: register, tell the agent its name |
 | `bin/hook_inbox_json.sh` | Claude Code PostToolUse: new messages as additionalContext |
 | `bin/hooks_install.sh` | installs Claude Code hooks (`~/.claude/settings.json`), Codex instructions (`~/.codex/AGENTS.md`), and agy's status line (`~/.gemini/antigravity-cli/settings.json`) |

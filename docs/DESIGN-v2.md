@@ -1,8 +1,9 @@
 # agentbus v2: addresses, capabilities and programs
 
 > **Status:** programs (section 5) run in the desktop panel today, as the `lcars-ts` kind: see
-> [what is built](#5a-built-lcars-programs-in-the-desktop-panel). Addresses, receive kinds and specs on the broker
-> (sections 1-4) are being built. Hosts and ids below are made up.
+> [what is built](#5a-built-lcars-programs-in-the-desktop-panel). Addresses, aliases, sending by bindings,
+> receive kinds and specs on the broker (sections 1, 2 and 4) are built in the scripts and the panels; subagents
+> (section 3) are not yet. Hosts and ids below are made up.
 
 Most agent messaging stops at "an agent sends text to another agent". agentbus v2 lets a **panel** (the thing a person
 looks at: the desktop panel, the phone app) say *what it can receive*, publish *exactly how* to send each kind, and
@@ -52,6 +53,11 @@ binding:  panel.phone.7c2f9e4a-5b1d-4e8a-9f3c-2d6b8a1e0f57.receive.html-app-b77f
 
 - A sender matches its pattern against the **bindings** (not queue names), then publishes to the stable id key.
 - `x-from` carries the sender's full current path; receivers file a conversation by id and show the latest alias.
+  *As built:* `x-from` is the stable queue name (what a reply goes to), and the alias goes beside it in `x-from-alias`;
+  a receiver records both (`from`, `alias`). Panels also learn every alias from the bindings.
+- *As built, for v1 names:* a plain name that matches no binding is read as an alias in its last word
+  (`agent.claude.node1.boatcad` → `agent.claude.node1.*.alias.boatcad`), then as a prefix (`panel.<host>` → that
+  host's panels), so old habits and old scripts keep working.
 - Replies go to the originator, or to the AMQP `reply_to` property when a message sets it.
 
 | pattern | reaches |
@@ -184,6 +190,13 @@ and the program cannot learn its size); the person's preferences are not given t
 2. Deploy the scripts to every node, publish the desktop panel, tag a release (new phone app).
 3. Broadcast "re-register"; agents that miss it are told by hand.
 4. `codex_wake.py` wakes Codex app-server conversations when a message lands; the thread id is the inbox id.
+
+*As built:* a Claude session's inbox id is its session id, a Codex conversation's its thread id, anything else a new
+UUID (`register.sh --id` to choose). A panel's id is made once and kept in its settings (`panel_id`). Inboxes are
+exclusive queues, which only their own connection may bind: `rename.sh` writes the new alias to `alias-<queue>` and
+sends the listener `SIGUSR1`, and the listener moves the binding. The desktop panel registers with `--receive
+<kind>-<hash>=<spec file>` (bindings `<queue>.receive.<kind>-<hash>`, spec queues `spec.<kind>-<hash>`, kept 30 days
+unused); the Windows and phone panels do the same through the management API. Agents read them with `specs.sh`.
 
 ## Open questions
 

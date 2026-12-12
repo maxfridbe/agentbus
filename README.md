@@ -76,7 +76,7 @@ It's also a bunch of info for an agent on how to talk to the bus: if you are an 
   - **Idle**: nothing runs while nothing happens - no timer, no polling; the bus is read every 2 s only while the panel
     is on screen, and frames are drawn only on a change or during a 0.7 s animation.
   - **As a service** (`agents-widget --daemon`, the user unit `agents-widget.service`, started with the graphical
-    session): it registers on the bus as an **open panel**, `panel.<host>`, all session. Agents tell you things with
+    session): it registers on the bus as an **open panel**, `panel.<host>.<id>` (called `<host>`), all session. Agents tell you things with
     `~/Scripts/notify_user.sh "text"` (to every open panel) or by answering what you sent; each message raises a
     **desktop notification** (notify-send: mako, swaync, ...) and **pops the panel up** without the keyboard (typing
     elsewhere is not taken), gone again after 8 s, with its sender preselected so Super+Z, Enter answers it. The panel:

@@ -158,6 +158,49 @@ rmq_pattern_regex() {
 }
 
 # The registered inboxes (their routing keys), one a line.
+# ---- v2 addresses: an inbox is a stable id (its queue: agent.<kind>.<host>.<id>, panel.<host>.<id>) with an alias
+# (the binding <queue>.alias.<name>); a pattern is matched against the bindings, and each queue it reaches gets the
+# message once, by its id ----
+
+# A new id: a UUID
+rmq_uuid() {
+  if [ -r /proc/sys/kernel/random/uuid ]; then cat /proc/sys/kernel/random/uuid
+  elif command -v uuidgen >/dev/null 2>&1; then uuidgen | tr 'A-Z' 'a-z'
+  else python3 -c 'import uuid; print(uuid.uuid4())'; fi
+}
+
+# An id as one topic word: lower-case letters, digits and dashes
+rmq_id_word() {
+  printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9-' '-' | sed 's/--*/-/g; s/^-//; s/-$//'
+}
+
+# Every inbox's bindings: "routing-key<TAB>queue", one a line
+rmq_bindings() {
+  rmq_api GET "/exchanges/$RMQ_VHOST/$RMQ_EXCHANGE/bindings/source" |
+    jq -r '.[] | select(.destination_type == "queue") | select(.destination | startswith("agent.") or startswith("panel.")) | "\(.routing_key)\t\(.destination)"'
+}
+
+# The queues a pattern reaches (matched against the bindings), one a line. A plain name nothing is bound by is read the
+# v1 way too: its last word as an alias (agent.claude.node1.boatcad: whoever is called boatcad there), or as a prefix
+# (panel.laptop: that host's panels).
+rmq_targets() {
+  local p="$1" b got
+  b="$(rmq_bindings)"
+  got="$(RE="$(rmq_pattern_regex "$p")" awk -F'\t' '$1 ~ ENVIRON["RE"] {print $2}' <<<"$b" | sort -u)"
+  if [ -z "$got" ] && [[ "$p" != *[*#]* ]]; then
+    got="$(RE="$(rmq_pattern_regex "${p%.*}.*.alias.${p##*.}")" awk -F'\t' '$1 ~ ENVIRON["RE"] {print $2}' <<<"$b" | sort -u)"
+    [ -n "$got" ] || got="$(RE="$(rmq_pattern_regex "$p.*")" awk -F'\t' '$1 ~ ENVIRON["RE"] {print $2}' <<<"$b" | sort -u)"
+  fi
+  [ -z "$got" ] || printf '%s\n' "$got"
+}
+
+# A queue's alias now (its .alias. binding), else nothing
+rmq_alias_of() {
+  local q="$1" f="$RMQ_INBOX_DIR/alias-$1"
+  if [ -f "$f" ]; then cat "$f"; return 0; fi
+  rmq_bindings | awk -F'\t' -v q="$q" '$2 == q && index($1, q ".alias.") == 1 {print substr($1, length(q ".alias.") + 1); exit}'
+}
+
 rmq_inboxes() {
   # agents' inboxes (agent.*) and the user's open panels (panel.<host>: agents-widget)
   rmq_api GET "/queues/$RMQ_VHOST?columns=name" | jq -r '.[].name | select(startswith("agent.") or startswith("panel."))'

@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# register.sh [FRIENDLY-NAME] [--kind claude|codex|agy|...] [--pid AGENT_PID] [--thread ID] [--previous OLD.NAME]
-#             [--foreground] [--name EXACT.NAME]
+# register.sh [FRIENDLY-NAME] [--kind claude|codex|agy|...] [--pid AGENT_PID] [--thread ID] [--id ID]
+#             [--foreground] [--name EXACT.QUEUE --alias NAME] [--receive KIND-HASH=SPECFILE ...]
 #
-# Give the calling agent an inbox on the agent bus: agent.<kind>.<host>.<friendly-name>, e.g.
-# agent.claude.node1.qwen4-port. Others reach it with pubsub_pub.sh 'agent.claude.node1.*' "...".
+# Give the calling agent an inbox on the agent bus (v2): the queue agent.<kind>.<host>.<id>, bound by its id and by its
+# alias, agent.<kind>.<host>.<id>.alias.<friendly-name>. The id is the conversation's own (--id: Claude Code's session,
+# --thread: a Codex thread) or a new UUID; the alias is the name people use and may change (rename.sh) without the
+# queue changing. Others reach it with pubsub_pub.sh 'agent.claude.node1.*' "..." or by its alias.
 #
 # It prints the inbox's name once it is live and returns; a listener stays in the background holding one AMQP
 # connection, and the broker pushes every message to it the moment it is published (amqp_consume.py). Each is checked
@@ -13,12 +15,13 @@
 #
 # FRIENDLY-NAME: what the agent is doing (default: its working folder's name). --kind: default from the agent's
 # process name. --thread: the conversation, when the agent's process runs many (Codex's app-server: default its
-# CODEX_THREAD_ID). --previous: the inbox this one replaces (rename.sh): kept on the queue, so messages to the old name
-# reach it and panels show the rename. Messages are data: the listener never runs them.
+# CODEX_THREAD_ID). An id that already has a live listener is refused. Messages are data: the listener never runs them.
+# --receive (a panel): a kind it accepts, bound as <queue>.receive.<kind-hash>; its spec is kept on the broker as the
+# empty durable queue spec.<kind-hash> (its arguments: the spec), readable by anyone (specs.sh).
 set -euo pipefail
 . "$(dirname "$(readlink -f "$0")")/rmq_lib.sh"
 
-friendly="" kind="" agent_pid="" fg=0 exact="" thread="" previous=""
+friendly="" kind="" agent_pid="" fg=0 exact="" thread="" previous="" id="" alias="" receive=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --name) exact="$2"; shift 2 ;;
@@ -26,8 +29,11 @@ while [ $# -gt 0 ]; do
     --pid) agent_pid="$2"; shift 2 ;;
     --thread) thread="$2"; shift 2 ;;
     --previous) previous="$2"; shift 2 ;;
+    --id) id="$2"; shift 2 ;;
+    --alias) alias="$2"; shift 2 ;;
+    --receive) receive+=("$2"); shift 2 ;;
     --foreground) fg=1; shift ;;
-    -h | --help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h | --help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) friendly="$1"; shift ;;
   esac
 done
@@ -48,22 +54,38 @@ dir="${CLAUDE_PROJECT_DIR:-${PWD}}"
 friendly="$(rmq_word "${friendly:-${AGENT_NAME:-$(basename "$dir")}}")"
 [ -n "$friendly" ] || friendly="agent"
 host="$(rmq_host_label)"
-name="agent.$(rmq_word "$kind").$host.$friendly"
-# an exact name (the user's panel: panel.<host>), words of letters, digits and dashes
+# the id: the conversation's own (a Claude session, a Codex thread), else a new one
+[ -n "$id" ] || id="$thread"
+id="$(rmq_id_word "${id:-$(rmq_uuid)}")"
+name="agent.$(rmq_word "$kind").$host.$id"
+alias="$(rmq_word "${alias:-$friendly}")"
+# an exact queue (the user's panel: panel.<host>.<id>), words of letters, digits and dashes
 if [ -n "$exact" ]; then
   printf '%s' "$exact" | grep -qE '^[a-z0-9-]+(\.[a-z0-9-]+)+$' || { echo "register: $exact is not a name of dotted words" >&2; exit 2; }
   name="$exact"
 fi
-# taken by a live agent: a short suffix
-if rmq_inboxes 2>/dev/null | grep -qx "$name"; then name="$name-$(openssl rand -hex 2)"; fi
+# an id is one inbox: one with a live listener is not taken over (a subagent of the same session, a second panel)
+if rmq_inboxes 2>/dev/null | grep -qx "$name"; then echo "register: $name already has a live inbox" >&2; exit 3; fi
 
 mkdir -p "$RMQ_INBOX_DIR"
 echo "$name" > "$RMQ_INBOX_DIR/$reg"
+# its alias now (rename.sh changes it; the listener binds it again from here if it has to declare the queue again)
+echo "$alias" > "$RMQ_INBOX_DIR/alias-$name"
 # an agent's space, for the scripts it runs later (a panel registers in both spaces by name, so it records none)
 if [ -z "$exact" ]; then
   if [ "$RMQ_SPACE" = work ]; then echo work > "$RMQ_BASE_INBOX/space-$key"; else rm -f "$RMQ_BASE_INBOX/space-$key"; fi
 fi
-export AGENT_REG="$reg" AGENT_KEY="$key" AGENT_PREVIOUS="$previous"
+# the kinds it receives: each spec kept on the broker (declared again on every start: it lives 30 days unused; the same
+# spec declared twice is one queue, and a name cannot change its spec), the kinds bound by the listener
+kinds=""
+for r in "${receive[@]}"; do
+  k="$(printf '%s' "${r%%=*}" | tr -dc 'a-z0-9-')"; f="${r#*=}"
+  [ -n "$k" ] && [ -f "$f" ] || continue
+  rmq_api PUT "/queues/$RMQ_VHOST/spec.$k" "$(jq -nc --rawfile spec "$f" --arg sha "$(sha256sum "$f" | cut -d' ' -f1)" \
+    '{durable: true, auto_delete: false, arguments: {"x-expires": 2592000000, "x-max-length": 0, spec: $spec, "spec-sha256": $sha}}')" >/dev/null 2>&1 || true
+  kinds="$kinds $k"
+done
+export AGENT_REG="$reg" AGENT_KEY="$key" AGENT_PREVIOUS="$previous" AGENT_ALIAS="$alias" AGENT_RECEIVE="${kinds# }"
 : >> "$RMQ_INBOX_DIR/$name.jsonl"
 
 # pushed: one AMQP connection holding an exclusive queue the broker delivers to (amqp_consume.py); the queue goes when
@@ -91,10 +113,11 @@ fi
 # ---- the fallback: polled over the management API (no python3) ----
 qpath="/queues/$RMQ_VHOST/$(jq -rn --arg n "$name" '$n|@uri')"
 args="$(jq -nc --argjson exp "$RMQ_INBOX_EXPIRES_MS" --arg pid "$agent_pid" --arg host "$host" --arg dir "$dir" --arg kind "$kind" \
-  --arg prev "$previous" \
-  '{durable: false, auto_delete: false, arguments: ({"x-expires": $exp, "x-queue-type": "classic", "agent-pid": $pid, "agent-host": $host, "agent-dir": $dir, "agent-kind": $kind} + (if $prev == "" then {} else {"agent-previous": $prev} end))}')"
+  --arg prev "$previous" --arg alias "$alias" \
+  '{durable: false, auto_delete: false, arguments: ({"x-expires": $exp, "x-queue-type": "classic", "agent-pid": $pid, "agent-host": $host, "agent-dir": $dir, "agent-kind": $kind, "agent-alias": $alias} + (if $prev == "" then {} else {"agent-previous": $prev} end))}')"
 rmq_api PUT "$qpath" "$args" >/dev/null
 rmq_api POST "/bindings/$RMQ_VHOST/e/$RMQ_EXCHANGE/q/$(jq -rn --arg n "$name" '$n|@uri')" "$(jq -nc --arg k "$name" '{routing_key: $k}')" >/dev/null
+rmq_api POST "/bindings/$RMQ_VHOST/e/$RMQ_EXCHANGE/q/$(jq -rn --arg n "$name" '$n|@uri')" "$(jq -nc --arg k "$name.alias.$alias" '{routing_key: $k}')" >/dev/null
 listen() {
   local log="$RMQ_INBOX_DIR/$name.jsonl" reply
   cleanup() {

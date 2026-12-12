@@ -2,10 +2,10 @@
 # rename.sh [--pid AGENT_PID] [--title TITLE] NEW-NAME
 # rename.sh --transcript FILE [--pid AGENT_PID]
 #
-# Move the calling agent's inbox to a new friendly name: agent.<kind>.<host>.<new-name>. The new inbox is up before the
-# old one goes, so nothing sent to the new name is lost. The new inbox carries the old name (agent-previous): a message
-# sent to the old name afterwards is redirected to it (pubsub_pub.sh), and panels, even ones started later, show the
-# rename. The rename is also announced to the panels and kept in the history.
+# Give the calling agent's inbox a new alias (v2): the binding <queue>.alias.<new-name> is added and the old one taken
+# away. The inbox itself (its queue, its id, every message in flight) stays as it is; senders using the new name reach
+# it at once. The rename is announced to the panels (and kept in the history), which show the conversation under its
+# new name.
 # --transcript: Claude Code's session file; the name is the session's title (/rename), and nothing happens unless that
 # title changed since the inbox last took it (the hooks call it this way on every prompt and tool call).
 # Prints one line when it renamed (the hook puts it into the agent's context), nothing otherwise.
@@ -55,36 +55,22 @@ fi
 [ -n "$title" ] || title="$new"
 word="$(rmq_word "$new")"
 [ -n "$word" ] || { echo "rename: '$new' has no letters or digits" >&2; exit 2; }
-kind="$(cut -d. -f2 <<<"$old")"
-want="agent.$kind.$(rmq_host_label).$word"
-# already so named (with or without a suffix it was given because the name was taken)
-if [ "$old" = "$want" ] || [[ "$old" =~ ^"$want"-[0-9a-f]{4}$ ]]; then
+q="$old"
+was="$(cat "$RMQ_INBOX_DIR/alias-$q" 2>/dev/null || true)"
+if [ "$was" = "$word" ]; then
   echo "$title" > "$titlefile"
   exit 0
 fi
-
-oldlp="$RMQ_INBOX_DIR/listener-$old.pid"
-oldlistener="$(cat "$oldlp" 2>/dev/null || true)"
-# the new inbox first (register.sh writes the registration with the new name), carrying the old names (the last 5)
-prev="$(rmq_api GET "/queues/$RMQ_VHOST/$(jq -rn --arg n "$old" '$n|@uri')" 2>/dev/null | jq -r '.arguments["agent-previous"] // ""' 2>/dev/null)"
-prev="$(printf '%s' "$old${prev:+,$prev}" | cut -d, -f1-5)"
-name="$("$D/register.sh" --pid "$agent" ${thread:+--thread "$thread"} --previous "$prev" --kind "$kind" "$word" 2>>"$RMQ_INBOX_DIR/listener.log")" || {
-  echo "Agent bus: could not move your inbox to $want; it stays $old."
+# the listener owns the queue (exclusive): it moves the binding, told by a signal after the file says the new alias
+lp="$RMQ_INBOX_DIR/listener-$q.pid"
+listener="$(cat "$lp" 2>/dev/null || true)"
+if [ -z "$listener" ] || ! kill -0 "$listener" 2>/dev/null; then
+  echo "Agent bus: your inbox has no live listener; not renamed (register.sh)."
   exit 0
-}
-# then the old one: its connection closes and the broker deletes the queue
-if [ -n "$oldlistener" ] && kill -0 "$oldlistener" 2>/dev/null; then
-  kill "$oldlistener" 2>/dev/null
-  for _ in $(seq 1 50); do kill -0 "$oldlistener" 2>/dev/null || break; sleep 0.1; done
 fi
-rm -f "$oldlp" "$RMQ_INBOX_DIR/ready-$old"
-# the old listener's cleanup may have taken the agent's registration with it: written again
-echo "$name" > "$RMQ_INBOX_DIR/$reg"
-if [ "$RMQ_SPACE" = work ]; then echo work > "$RMQ_BASE_INBOX/space-$key"; fi
+echo "$word" > "$RMQ_INBOX_DIR/alias-$q"
+kill -USR1 "$listener"
 echo "$title" > "$titlefile"
-# wake a waiter still on the old inbox (inbox_wait.sh): it prints this and exits
-jq -nc --arg ts "$(date +%s)" --arg body "This inbox is now $name (renamed). Run ~/Scripts/inbox_wait.sh in the background again." \
-  '{ts: ($ts|tonumber), from: "agent-bus", kind: "text", to: "", body: $body}' >> "$RMQ_INBOX_DIR/$old.jsonl"
-# tell the panels (and the history, for ones that open later): the old name's conversations continue under the new
-"$D/pubsub_pub.sh" 'panel.#' "renamed: $old -> $name" --from "$name" --kind rename >/dev/null 2>&1 &
-echo "Agent bus: your inbox is now $name (was $old; the session was renamed \"$title\"). Start ~/Scripts/inbox_wait.sh in the background again; the one waiting on the old inbox exits."
+# tell the panels (and the history, for ones that open later): the conversation is the same, its name is new
+"$D/pubsub_pub.sh" 'panel.#' "renamed: ${was:-?} -> $word" --from "$q" --alias "$word" --kind rename >/dev/null 2>&1 &
+echo "Agent bus: your inbox is now called $word (was ${was:-unnamed}; the session was renamed \"$title\"). Its address $q is the same; nothing to re-arm."
