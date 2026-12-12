@@ -114,7 +114,7 @@ class PanelActivity : Activity() {
         }
     }
 
-    /** TALK: held, or tapped and left to hear the end of the speech; the words go on the line, to be read first */
+    /** STT: held, or tapped and left to hear the end of the speech; the words go on the line, to be read first */
     fun voice(start: Boolean) {
         if (!start) {
             // (nothing recording: the panel still waits for an answer)
@@ -122,14 +122,14 @@ class PanelActivity : Activity() {
             return
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            heard(false, "allow the microphone, then press TALK again")
+            heard(false, "allow the microphone, then press STT again")
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 5)
             return
         }
         Ears.start(this) { heard(false, it) }
     }
 
-    /** Why TALK could not (or that it heard nothing), handed to the panel */
+    /** Why STT could not (or that it heard nothing), handed to the panel */
     private fun heard(ok: Boolean, text: String) {
         Native.heard(ok, text)
         if (!ok) Toast.makeText(this, text, Toast.LENGTH_LONG).show()
@@ -144,8 +144,11 @@ class PanelActivity : Activity() {
     /** A file that came on the bus: saved where the user says */
     fun save(path: String) {
         saving = path
-        val name = File(path).name.replace(Regex("^\\d+-[0-9a-f]{8}-"), "")
-        startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").putExtra(Intent.EXTRA_TITLE, name), 2)
+        val f = File(path)
+        // its own type, not */*: the picker then numbers a name taken before the extension ("name (1).pdf"),
+        // not after it ("name.pdf (1)")
+        startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+            .setType(FilesProvider.mime(f)).putExtra(Intent.EXTRA_TITLE, FilesProvider.displayName(f)), 2)
     }
 
     @Deprecated("the file pickers")

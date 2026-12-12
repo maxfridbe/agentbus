@@ -50,11 +50,11 @@ It's also a bunch of info for an agent on how to talk to the bus: if you are an 
     finger too.
   - **Keyboard on screen** (KEYS beside SEND, shown with a touch screen; tapping the line on a touch screen opens it):
     a traditional layout - the keys that type square, the controls rounded; BKSP and the caret repeat while held - - BKSP after the numbers, TAB, CAPS, SEND as Enter, two SHIFTs (one
-    key: capitals and the shifted symbols), then HIDE, TALK, SPACE, LINE and the caret on the bottom row.
+    key: capitals and the shifted symbols), then HIDE, STT, SPACE, LINE and the caret on the bottom row.
   - **Swipe typing** on that keyboard: draw across the letters (finger or mouse) and the word goes in, spaced; the other
     words it may have been take the number row's place until the next key (a tap swaps one in). Read by shape against
     a ranked list of common words (`widget/src/words.txt`) and the system's English dictionary when installed.
-  - **TALK** (beside KEYS and in the QA pane; where sttme is installed): hold it and speak - it is
+  - **STT** (beside KEYS and in the QA pane; where sttme is installed): hold it and speak - it is
     lit white while held, sttme's HUD (the obsidian capsule, the pulsing beacon, 34 live bars) shows above it and its
     LCARS cues play (listening, done; off when sttme's `audio_beeps = false`) - let go and sttme
     (`~/Dev/vibecoding/sttme`) transcribes the words into the line (or the QA report). The recording is
@@ -63,7 +63,7 @@ It's also a bunch of info for an agent on how to talk to the bus: if you are an 
     `GGML_NATIVE=OFF` with AVX2, when one is in `~/.cache/sttme-portable-target`); tablet uses `tiny.en` (~7 s a phrase
     on its m3).
   - **QA by touch**: a finger draws the box round what is wrong; tapping the report's text (or KEYS) brings the
-    keyboard, which types into the report; TALK speaks into it.
+    keyboard, which types into the report; STT speaks into it.
   - **Slow machines**: the Hull and what is under it are painted once into a picture for their size and colour (they
     were 158 of a frame's 186 ms on tablet's m3; a frame is ~31 ms now). `AGENTS_WIDGET_PROFILE=1` says where a
     frame's time goes.

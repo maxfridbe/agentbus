@@ -12,6 +12,7 @@
 
 mod md;
 mod swipe;
+mod pdf;
 /// LCARS TypeScript programs an agent sends (specs/lcars-ts.md)
 #[cfg(linux_desk)]
 mod prog;
@@ -655,6 +656,14 @@ enum Hit {
     /// the viewer's picture (or file) itself onto the clipboard
     ViewCopyFile,
     ViewClose,
+    /// SAVE: the viewer's file kept where the user says (the phone's picker) or in Downloads (the desktop)
+    ViewSave,
+    /// a picture or a PDF's page: zoom out (-1), to fit (0), in (1)
+    ViewZoom(i32),
+    /// a PDF: the page before (-1) or after (1)
+    ViewPage(i32),
+    /// the picture itself (dragged to pan; a double click zooms)
+    ViewImage,
     /// the message opened in full, into the line to type in (its file attached), to send on to someone else
     ViewForward,
     /// pin the panel as a window the window manager places (or back to an overlay)
@@ -996,7 +1005,7 @@ const TARGET_COLORS: [(f64, f64, f64); 6] = [AMBER, LILAC, BLUE, ROSE, GREEN, OR
 const OSK_KEY: f64 = 46.0;
 
 /// What a finger on the panel is doing: a tap (lit where it went down, a click when it lifts), a drag (it scrolls), the
-/// rail's edge (it resizes the rail), TALK held
+/// rail's edge (it resizes the rail), STT held
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Finger {
     Tap,
@@ -1009,9 +1018,11 @@ enum Finger {
     Mark,
     /// drawn across the keyboard's letters: a word (or, not moving off its key, a tap on it)
     Swipe,
+    /// on the viewer's picture: pans it (zoomed in), pages a PDF (swiped across, as it fits); a second finger pinches
+    Pan,
 }
 
-/// TALK held: pw-record writing the microphone to the reader thread, which conditions it, keeps it and drives the trace
+/// STT held: pw-record writing the microphone to the reader thread, which conditions it, keeps it and drives the trace
 struct Talk {
     child: Child,
     /// let go too soon: the reader drops what it heard
@@ -1258,7 +1269,7 @@ fn play_file(path: &std::path::Path, vol: &str) {
 
 /// sttme's binary (speech to text, ~/Dev/vibecoding/sttme): on the PATH or in ~/.local/bin; "" when not installed
 fn find_sttme() -> String {
-    // (a phone has its own speech to text: TALK asks it)
+    // (a phone has its own speech to text: STT asks it)
     if cfg!(droid) {
         return "android".into();
     }
@@ -1280,7 +1291,7 @@ fn dirs_home() -> PathBuf {
     home()
 }
 
-/// Below this loudness (RMS of the recording, as sttme's energy_threshold) TALK heard nothing
+/// Below this loudness (RMS of the recording, as sttme's energy_threshold) STT heard nothing
 const TALK_RMS: f64 = 0.008;
 
 /// A traditional keyboard's key and what shift makes of it
@@ -1296,7 +1307,7 @@ fn nearest_caret(rows: &[(f64, f64, Vec<(usize, f64)>)], dx: f64, dy: f64) -> Op
     row.2.iter().min_by(|a, c| (a.1 - dx).abs().total_cmp(&(c.1 - dx).abs())).map(|v| v.0)
 }
 
-/// The widths of TALK, KEYS and SEND beside the line (0: not shown), narrower where the pane is
+/// The widths of STT, KEYS and SEND beside the line (0: not shown), narrower where the pane is
 fn line_buttons(pane: f64, talk: bool, keys: bool) -> [f64; 3] {
     let narrow = |full: f64| if pane < 560.0 { (pane * 0.16).clamp(40.0, 80.0) } else { full };
     [if talk { narrow(104.0) } else { 0.0 }, if keys { narrow(80.0) } else { 0.0 }, narrow(96.0)]
@@ -1542,7 +1553,7 @@ fn save_settings(theme: Theme, zoom: f64, pinned: bool) {
 // ---- the widget ----------------------------------------------------------------------------------------------------
 
 enum Msg {
-    /// TALK's words, transcribed by sttme (or why not)
+    /// STT's words, transcribed by sttme (or why not)
     Heard(Result<String, String>),
     /// the bug reports filed to a target (bugs.sh list --json): the target, the reports
     Bugs(String, Vec<serde_json::Value>),
@@ -1562,6 +1573,8 @@ enum Msg {
     History(String, Vec<Entry>),
     /// a new build of the panel was installed
     Updated,
+    /// a PDF's page drawn: the PDF, its page, the picture
+    PdfPage(PathBuf, usize, PathBuf),
     /// a program's frame (or why it stopped), by its run's id
     #[cfg(linux_desk)]
     Prog(u64, Result<prog::Frame, String>),
@@ -1706,6 +1719,56 @@ fn program_title(p: &std::path::Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().to_uppercase()).unwrap_or_default()
 }
 
+/// Two fingers on the viewer's picture (Fill coordinates): each finger's id and where it is; when the second came
+/// down: the zoom, the pan, how far apart they were and the point between them
+#[derive(Clone, Copy)]
+struct Pinch {
+    a: (i32, (f64, f64)),
+    b: (i32, (f64, f64)),
+    zoom0: f64,
+    pan0: (f64, f64),
+    spread0: f64,
+    mid0: (f64, f64),
+}
+
+/// A pan kept so the picture covers the box where it is larger than it (and centred where it is smaller)
+fn clamp_pan(pan: (f64, f64), shown: (f64, f64), bx: (f64, f64)) -> (f64, f64) {
+    let lim = |p: f64, s: f64, b: f64| if s <= b { 0.0 } else { p.clamp(-(s - b) / 2.0, (s - b) / 2.0) };
+    (lim(pan.0, shown.0, bx.0), lim(pan.1, shown.1, bx.1))
+}
+
+/// A bus file's name as sent (the cache adds "<ts>-<hash8>-" before it)
+fn shown_file_name(n: &str) -> String {
+    let mut parts = n.splitn(3, '-');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(ts), Some(h), Some(rest)) if ts.chars().all(|c| c.is_ascii_digit()) && h.len() == 8 && h.chars().all(|c| c.is_ascii_hexdigit()) => rest.to_string(),
+        _ => n.to_string(),
+    }
+}
+
+/// The user's Downloads folder (XDG's, else ~/Downloads)
+#[cfg(not(droid))]
+fn downloads_dir() -> PathBuf {
+    let xdg = fs::read_to_string(home().join(".config/user-dirs.dirs")).ok().and_then(|t| {
+        t.lines().find_map(|l| l.strip_prefix("XDG_DOWNLOAD_DIR=").map(|v| v.trim_matches('"').replace("$HOME", &home().to_string_lossy())))
+    });
+    xdg.map(PathBuf::from).unwrap_or_else(|| home().join("Downloads"))
+}
+
+/// A name not yet taken in a folder: "report.pdf", then "report (1).pdf", "report (2).pdf" - the number before the
+/// extension (a name with none: "notes (1)"; a hidden file's dot is not an extension)
+fn free_name(dir: &std::path::Path, name: &str) -> PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    (1..).map(|n| dir.join(format!("{stem} ({n}){ext}"))).find(|p| !p.exists()).unwrap_or(first)
+}
+
 fn is_image(p: &std::path::Path) -> bool {
     matches!(p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(), Some("png" | "jpg" | "jpeg" | "webp" | "gif"))
 }
@@ -1806,6 +1869,15 @@ struct Viewer {
     /// a program (NAME.lcars.ts): asking to run it, or running
     #[cfg(linux_desk)]
     prog: Option<prog::ProgView>,
+    /// a picture or a PDF's page: how far in (1: as fits), and moved by (px, from the centre)
+    zoom: f64,
+    pan: (f64, f64),
+    /// a PDF: the file, its pages, the page shown (from 0)
+    pdf: Option<(PathBuf, usize, usize)>,
+    /// a file the panel cannot show: what it is, with OPEN, SAVE and SHARE
+    other: bool,
+    /// the mouse dragging the picture: where it went down, the pan then
+    panning: Option<((f64, f64), (f64, f64))>,
 }
 
 /// The live tap's reader: amqp_consume.py (Linux); a poller of the management API (Windows)
@@ -1875,14 +1947,14 @@ struct App {
     /// the menu's font list is open (closed: the face in use and CHANGE); with every face, not the Nerd Fonts only
     font_open: bool,
     font_all: bool,
-    /// TALK held: the recorder, its live trace, when it began; transcribing after it is let go
+    /// STT held: the recorder, its live trace, when it began; transcribing after it is let go
     talk: Option<Talk>,
-    /// the trace of the last TALK (shown frozen while it is heard)
+    /// the trace of the last STT (shown frozen while it is heard)
     trace: std::sync::Arc<std::sync::Mutex<Trace>>,
     /// a key held on the on-screen keyboard (BKSP, the caret): it repeats from the time given
     repeat: Option<(Hit, std::time::Instant)>,
     transcribing: bool,
-    /// sttme (speech to text), where it is installed ("" = not: no TALK)
+    /// sttme (speech to text), where it is installed ("" = not: no STT)
     sttme: String,
     /// the Hull and what is under it, painted once for its size and colour (paint_lcars): its key and its picture
     hull_cache: std::cell::RefCell<Option<([i64; 10], ImageSurface)>>,
@@ -1918,6 +1990,12 @@ struct App {
     view_lines: std::cell::RefCell<Vec<(f64, f64, String)>>,
     /// the viewer's text area as last drawn, and how far it can scroll
     view_body: std::cell::Cell<(f64, f64, f64, f64)>,
+    /// the viewer's picture: its box, and its size there as it fits (zoom 1)
+    view_img: std::cell::Cell<Option<(f64, f64, f64, f64, f64, f64)>>,
+    /// two fingers on the picture: theirs ids, where each is, and the zoom, pan and spread when the second came down
+    pinch: Option<Pinch>,
+    /// the last tap or click on the picture (a second soon after, near it, zooms)
+    last_tap: Option<(std::time::Instant, (f64, f64))>,
     view_max: std::cell::Cell<f64>,
     /// the picture being marked as last drawn: its left, top, scale (design px per its pixel), width, height (pixels)
     mark_xf: std::cell::Cell<(f64, f64, f64, f64, f64)>,
@@ -2075,7 +2153,7 @@ impl App {
     }
 
     /// The on-screen keyboard's height (0 when hidden): five rows of keys
-    /// The line to type in, as the chat has it (TALK, KEYS and the on-screen keyboard, SEND), its foot at `bottom`;
+    /// The line to type in, as the chat has it (STT, KEYS and the on-screen keyboard, SEND), its foot at `bottom`;
     /// its top. The chat's line, and MODIFY's under a program.
     pub(crate) fn paint_input_line(&self, cr: &Cr, mx: f64, mw: f64, bottom: f64, ipad: f64) -> f64 {
         let face = LCARS_FONT;
@@ -2154,20 +2232,20 @@ impl App {
         // (small buttons take smaller names)
         let size = if send_w < 46.0 { 12.0 } else if send_w < 70.0 { 14.0 } else { 18.0 };
         if talk_w > 0.0 {
-            // TALK: held, it listens (lit white); let go, sttme writes what was said into the line
+            // STT: held, it listens (lit white); let go, sttme writes what was said into the line
             cr.rectangle(sx, iy, talk_w, ih);
             set(cr, if self.transcribing { AMBER } else { GREEN });
             let _ = cr.fill();
             self.flash(cr, sx, iy, talk_w, ih);
             self.hit(sx, iy, talk_w, ih, Hit::Talk);
-            let tl = if self.talk.is_some() || self.listening.is_some() { "LISTENING" } else if self.transcribing { "HEARING" } else { "TALK" };
+            let tl = if self.talk.is_some() || self.listening.is_some() { "LISTENING" } else if self.transcribing { "HEARING" } else { "STT" };
             font(cr, face, size, false);
             set(cr, BLACK);
             // (a small button has no room for the long words: lit white, with dots, while it listens)
             let tl = if text_w(cr, tl) + 6.0 > talk_w { "• • •" } else { tl };
             cr.move_to(sx + (talk_w - text_w(cr, tl)) / 2.0, iy + ih / 2.0 + 7.0);
             let _ = show_m(cr, tl);
-            // sttme's trace, over the messages just above TALK
+            // sttme's trace, over the messages just above STT
             // (a pane narrower than the capsule: shrunk to fit it)
             let k = (mw / 320.0).min(1.0);
             let cx = if k < 1.0 { mx + mw / 2.0 } else { (sx + talk_w / 2.0).clamp(mx + 170.0, (mx + mw - 170.0).max(mx + 170.0)) };
@@ -2332,7 +2410,7 @@ impl App {
         let row2: Vec<K> = [("CAPS", Some(Hit::KeyCaps), 1.75, if self.osk_caps { TEXT } else { AMBER })].into_iter().chain(["a", "s", "d", "f", "g", "h", "j", "k", "l", ";", "'"].iter().map(|c| ch(c, BLUE))).chain([("ENTER", Some(Hit::KeyEnter), 2.25, ORANGE)]).collect();
         let shift = if self.osk_shift { TEXT } else { AMBER };
         let row3: Vec<K> = [("SHIFT", Some(Hit::KeyShift), 2.25, shift)].into_iter().chain(["z", "x", "c", "v", "b", "n", "m", ",", ".", "/"].iter().map(|c| ch(c, ROSE))).chain([("SHIFT", Some(Hit::KeyShift), 2.75, shift)]).collect();
-        // (TALK is beside the line and in QA's buttons: not repeated here)
+        // (STT is beside the line and in QA's buttons: not repeated here)
         let mut row4: Vec<K> = vec![("HIDE", Some(Hit::Keys), 2.0, DIM), ("PASTE", Some(Hit::PasteLine), 2.0, ROSE)];
         let space_w = 15.0 - row4.iter().map(|k| k.2).sum::<f64>() - 2.0;
         row4.push(("SPACE", Some(Hit::Key(" ".into())), space_w, LILAC));
@@ -2449,7 +2527,7 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// TALK pressed: record the microphone (16 kHz mono) until it is let go, sttme's trace live above TALK, its cue
+    /// STT pressed: record the microphone (16 kHz mono) until it is let go, sttme's trace live above STT, its cue
     // a phone listens with its own speech to text: what it hears comes back as typed text
     #[cfg(droid)]
     fn start_talk(&mut self, r: (f64, f64, f64, f64)) {
@@ -2558,7 +2636,7 @@ impl App {
         self.light(Some(r));
     }
 
-    /// TALK let go: the recording ends and sttme transcribes it into the line (held under half a second: dropped)
+    /// STT let go: the recording ends and sttme transcribes it into the line (held under half a second: dropped)
     #[cfg(droid)]
     fn stop_talk(&mut self) {
         self.light(None);
@@ -2577,7 +2655,7 @@ impl App {
         self.light(None);
         if t.at.elapsed() < Duration::from_millis(500) {
             t.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-            self.status = "hold TALK while you speak".into();
+            self.status = "hold STT while you speak".into();
         } else {
             self.transcribing = true;
             self.status = "hearing it…".into();
@@ -2594,7 +2672,7 @@ impl App {
         });
     }
 
-    /// sttme's HUD (waveform.rs) above TALK while it listens or hears: an obsidian capsule with an amber edge that
+    /// sttme's HUD (waveform.rs) above STT while it listens or hears: an obsidian capsule with an amber edge that
     /// brightens with the voice, the pulsing beacon, the divider tick, 34 scrolling bars
     fn paint_trace(&self, cr: &Cr, cx: f64, bottom: f64) {
         if self.talk.is_none() && self.listening.is_none() && !self.transcribing {
@@ -2924,6 +3002,22 @@ impl App {
                 }
             }
             Some(Hit::ViewCopyFile) => self.copy_view_file(),
+            Some(Hit::ViewSave) => self.save_view_file(),
+            Some(Hit::ViewZoom(d)) => {
+                let z = self.viewer.as_ref().map(|v| v.zoom).unwrap_or(1.0);
+                let to = match d {
+                    0 => 1.0,
+                    d if d > 0 => z * 1.5,
+                    _ => z / 1.5,
+                };
+                self.view_zoom_to(to, None);
+            }
+            Some(Hit::ViewPage(d)) => {
+                if d != 0 {
+                    self.pdf_step(d);
+                }
+            }
+            Some(Hit::ViewImage) => {}
             Some(Hit::ViewClose) => self.close_viewer(),
             #[cfg(linux_desk)]
             Some(h @ (Hit::Prog(_) | Hit::ProgPtr(..))) => {
@@ -3500,17 +3594,18 @@ impl App {
         let is_prog = prog.is_some();
         #[cfg(not(linux_desk))]
         let is_prog = false;
-        let text = if image.is_some() || is_prog {
+        // a PDF: its pages drawn in Rust (hayro), shown as pictures are
+        let pdf = file.as_ref().filter(|f| image.is_none() && !is_prog && pdf::is_pdf(f)).and_then(|f| pdf::pages(f).map(|n| (f.clone(), n, 0)));
+        let mut other = false;
+        let text = if image.is_some() || is_prog || pdf.is_some() {
             None
         } else if let Some(f) = &file {
             match fs::metadata(f).ok().filter(|m| m.len() < 2_000_000).and_then(|_| fs::read(f).ok()).and_then(|b| String::from_utf8(b).ok()) {
                 Some(t) => Some(t),
+                // what the panel cannot show: shown as a file, to open, save or share
                 None if f.is_file() => {
-                    open_external(f);
-                    let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    self.status = format!("opened {} in its default application", name.splitn(3, '-').last().unwrap_or(&name));
-                    self.needs_redraw = true;
-                    return;
+                    other = true;
+                    None
                 }
                 None => Some(body),
             }
@@ -3537,7 +3632,10 @@ impl App {
                 (base.0 + (grey.0 - base.0) * k, base.1 + (grey.1 - base.1) * k, base.2 + (grey.2 - base.2) * k)
             })
         });
-        self.viewer = Some(Viewer { title, text, image, path: file, size: prev_size, scroll: 0.0, sel: None, dragging: false, msg_idx, origin: if is_nav { None } else { origin }, card_color, opened, closing: None, #[cfg(linux_desk)] prog });
+        self.viewer = Some(Viewer { title, text, image, path: file, size: prev_size, scroll: 0.0, sel: None, dragging: false, msg_idx, origin: if is_nav { None } else { origin }, card_color, opened, closing: None, #[cfg(linux_desk)] prog, zoom: 1.0, pan: (0.0, 0.0), pdf, other, panning: None });
+        if self.viewer.as_ref().is_some_and(|v| v.pdf.is_some()) {
+            self.pdf_show(0);
+        }
         #[cfg(linux_desk)]
         self.prog_open();
         self.needs_redraw = true;
@@ -5340,16 +5438,28 @@ impl App {
             controls.push(("FORWARD".into(), Hit::ViewForward, GREEN));
         }
         if v.path.is_some() {
-            // the phone has no default application to hand a file to: save it, or share it to another app
+            // any file: open it in another app, save it, share it (the phone's share sheet; elsewhere FORWARD, on the
+            // south arm, shares it to an inbox)
             if cfg!(droid) {
-                controls.push(("SAVE".into(), Hit::ViewExternal, LILAC));
                 controls.push(("SHARE".into(), Hit::ViewShare, GREEN));
-            } else {
-                controls.push(("OPEN".into(), Hit::ViewExternal, LILAC));
             }
-            if v.image.is_some() {
+            controls.push(("SAVE".into(), Hit::ViewSave, BLUE));
+            controls.push(("OPEN".into(), Hit::ViewExternal, LILAC));
+            if v.image.is_some() && v.pdf.is_none() {
                 controls.push(("COPY".into(), Hit::ViewCopyFile, AMBER));
             }
+        }
+        // the south arm's actions, from its end inward: FORWARD; a picture or a PDF's page: zoom; a PDF: its pages
+        let mut south: Vec<(String, Hit, (f64, f64, f64))> = vec![("FORWARD".into(), Hit::ViewForward, GREEN)];
+        if v.image.is_some() || v.pdf.is_some() {
+            south.push(("ZOOM +".into(), Hit::ViewZoom(1), AMBER));
+            south.push((if v.zoom > 1.001 { format!("{}%", (v.zoom * 100.0).round()) } else { "FIT".into() }, Hit::ViewZoom(0), LILAC));
+            south.push(("ZOOM -".into(), Hit::ViewZoom(-1), AMBER));
+        }
+        if let Some((_, n, page)) = &v.pdf {
+            south.push(("PAGE +".into(), Hit::ViewPage(1), if page + 1 < *n { BLUE } else { IDLE_C }));
+            south.push((format!("{} OF {n}", page + 1), Hit::ViewPage(0), LILAC));
+            south.push(("PAGE -".into(), Hit::ViewPage(-1), if *page > 0 { BLUE } else { IDLE_C }));
         }
         #[cfg(linux_desk)]
         if let Some(p) = &v.prog {
@@ -5382,8 +5492,12 @@ impl App {
             let prog_what: Option<String> = None;
             let what = if let Some(w) = prog_what {
                 w
+            } else if let Some((_, n, page)) = &v.pdf {
+                format!("PDF  ·  PAGE {} OF {n}", page + 1)
             } else if v.image.is_some() {
                 "PICTURE".to_string()
+            } else if v.other {
+                "FILE".to_string()
             } else {
                 let n = v.text.as_deref().map(|t| t.lines().count()).unwrap_or(0);
                 format!("FULL TEXT  ·  {n} LINE{}", if n == 1 { "" } else { "S" })
@@ -5503,16 +5617,21 @@ impl App {
                     cr.rectangle(sx + sww - south_end, sy + shh - sh_arm, south_end, sh_arm);
                     let _ = cr.clip();
                     font(cr, LCARS_FONT, 16.0, false);
-                    let fw_btn = text_w(cr, "FORWARD") + 30.0;
-                    let (fx0, fy0) = (sx + cap + GUT, sy + shh - sh_arm);
-                    set(cr, BLACK);
-                    cr.rectangle(fx0 - GUT, fy0, GUT, sh_arm);
-                    cr.rectangle(fx0 + fw_btn, fy0, GUT, sh_arm);
-                    let _ = cr.fill();
-                    self.section_action(cr, fx0, fy0, fw_btn, sh_arm, GREEN, "FORWARD", Hit::ViewForward);
+                    let fy0 = sy + shh - sh_arm;
+                    let mut fx0 = sx + cap + GUT;
+                    for (label, hit, col) in &south {
+                        font(cr, LCARS_FONT, 16.0, false);
+                        let b = text_w(cr, label) + 30.0;
+                        set(cr, BLACK);
+                        cr.rectangle(fx0 - GUT, fy0, GUT, sh_arm);
+                        cr.rectangle(fx0 + b, fy0, GUT, sh_arm);
+                        let _ = cr.fill();
+                        self.section_action(cr, fx0, fy0, b, sh_arm, *col, label, hit.clone());
+                        fx0 += b + GUT;
+                    }
                     font(cr, LCARS_FONT, 15.0, false);
                     set(cr, BLACK);
-                    let wstr = ellipsize(cr, &what, (sx + sww - rail - ri_bot - 6.0 - (fx0 + fw_btn + GUT) - 12.0).max(0.0));
+                    let wstr = ellipsize(cr, &what, (sx + sww - rail - ri_bot - 6.0 - fx0 - 12.0).max(0.0));
                     cr.move_to(sx + sww - rail - ri_bot - 6.0 - text_w(cr, &wstr), sy + shh - 9.0);
                     let _ = show_m(cr, &wstr);
                     let _ = cr.restore();
@@ -5546,14 +5665,20 @@ impl App {
                     let _ = cr.save();
                     cr.rectangle(sx, sy + shh - sh_arm, south_end, sh_arm);
                     let _ = cr.clip();
-                    font(cr, LCARS_FONT, 16.0, false);
-                    let fw_btn = text_w(cr, "FORWARD") + 30.0;
-                    let (fx0, fy0) = (sx + end - fw_btn, sy + shh - sh_arm);
-                    set(cr, BLACK);
-                    cr.rectangle(fx0 - GUT, fy0, GUT, sh_arm);
-                    cr.rectangle(sx + end, fy0, GUT, sh_arm);
-                    let _ = cr.fill();
-                    self.section_action(cr, fx0, fy0, fw_btn, sh_arm, GREEN, "FORWARD", Hit::ViewForward);
+                    let fy0 = sy + shh - sh_arm;
+                    let mut fx0 = sx + end;
+                    for (label, hit, col) in &south {
+                        font(cr, LCARS_FONT, 16.0, false);
+                        let b = text_w(cr, label) + 30.0;
+                        fx0 -= b;
+                        set(cr, BLACK);
+                        cr.rectangle(fx0 - GUT, fy0, GUT, sh_arm);
+                        cr.rectangle(fx0 + b, fy0, GUT, sh_arm);
+                        let _ = cr.fill();
+                        self.section_action(cr, fx0, fy0, b, sh_arm, *col, label, hit.clone());
+                        fx0 -= GUT;
+                    }
+                    fx0 += GUT;
                     font(cr, LCARS_FONT, 15.0, false);
                     set(cr, BLACK);
                     cr.move_to(sx + rail + ri_bot + 6.0, sy + shh - 9.0);
@@ -5644,17 +5769,63 @@ impl App {
             }
             self.view_lines.borrow_mut().clear();
         } else if let Some(p) = &v.image {
-            if let Some(img) = self.image_max(p, 2048) {
+            // as large as fits (a small one at most twice its size), then zoomed and panned; sharper sources zoomed in
+            if let Some(img) = self.image_max(p, if v.zoom > 1.5 { 6000 } else { 2400 }) {
                 let (iw, ih) = (img.width() as f64, img.height() as f64);
-                let k = (bw / iw).min(bh / ih).min(2.0);
-                let (dw, dh) = (iw * k, ih * k);
+                // the size it fits at, from the picture's own size (not the source's: a sharper one swapped in
+                // does not move it): a small picture at most twice its size; a PDF's page fills the box
+                let (ow, oh) = if v.pdf.is_some() { (iw, ih) } else { image::image_dimensions(p).map(|(w, h)| (w as f64, h as f64)).unwrap_or((iw, ih)) };
+                let fit_o = (bw / ow).min(bh / oh).min(if v.pdf.is_some() { f64::MAX } else { 2.0 });
+                let (fw, fh) = (ow * fit_o, oh * fit_o);
+                let (dw, dh) = (fw * v.zoom, fh * v.zoom);
+                let k = dw / iw;
+                self.view_img.set(Some((bx, by, bw, bh, fw, fh)));
                 let _ = cr.save();
-                cr.translate(bx + (bw - dw) / 2.0, by + (bh - dh) / 2.0);
+                cr.rectangle(bx, by, bw, bh);
+                cr.clip();
+                cr.translate(bx + (bw - dw) / 2.0 + v.pan.0, by + (bh - dh) / 2.0 + v.pan.1);
                 cr.scale(k, k);
                 let _ = cr.set_source_surface(&img, 0.0, 0.0);
                 let _ = cr.paint();
                 let _ = cr.restore();
+                self.hit(bx, by, bw, bh, Hit::ViewImage);
             }
+            self.view_lines.borrow_mut().clear();
+        } else if v.pdf.is_some() {
+            // the page being drawn
+            font(cr, face, 18.0, false);
+            set(cr, DIM);
+            cr.move_to(bx + 20.0, by + 40.0);
+            let _ = show_m(cr, "DRAWING THE PAGE…");
+            self.view_lines.borrow_mut().clear();
+        } else if v.other {
+            // a file the panel does not show itself: what it is, and what can be done with it (on the arm)
+            let p = v.path.clone().unwrap_or_default();
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let name = name.splitn(3, '-').last().unwrap_or(&name).to_string();
+            let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            let kind = p.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_else(|| "NO EXTENSION".into());
+            let human = if size >= 1 << 20 { format!("{:.1} MB", size as f64 / (1u64 << 20) as f64) } else if size >= 1024 { format!("{:.0} KB", size as f64 / 1024.0) } else { format!("{size} BYTES") };
+            let rows = [("NAME", name, AMBER), ("TYPE", kind, LILAC), ("SIZE", human, BLUE)];
+            let mut y = by + 20.0;
+            for (label, value, col) in rows {
+                set(cr, col);
+                rounded_corners(cr, bx + 10.0, y, 14.0, 30.0, [6.0, 0.0, 0.0, 6.0]);
+                let _ = cr.fill();
+                font(cr, face, 16.0, false);
+                set(cr, DIM);
+                cr.move_to(bx + 36.0, y + 21.0);
+                let _ = show_m(cr, label);
+                font(cr, face, 19.0, false);
+                set(cr, TEXT);
+                cr.move_to(bx + 140.0, y + 22.0);
+                let _ = show_m(cr, &ellipsize(cr, &value, (bw - 160.0).max(80.0)));
+                y += 40.0;
+            }
+            font(cr, face, 16.0, false);
+            set(cr, DIM);
+            cr.move_to(bx + 10.0, y + 30.0);
+            let _ = show_m(cr, &ellipsize(cr, "THE PANEL DOES NOT SHOW THIS KIND OF FILE  ·  OPEN, SAVE OR SHARE IT", bw - 20.0));
             self.view_lines.borrow_mut().clear();
         } else if let Some(text) = &v.text {
             let eff_size = if lcars { 14.0 + (v.size - 14.0) * anim_ep } else { v.size };
@@ -5886,12 +6057,12 @@ impl App {
         let ready = !q.text.trim().is_empty() && !q.busy;
         let label_file = if q.busy { "WORKING…" } else { "FILE IT" };
         let mut qbuttons = vec![("CANCEL", Hit::QaCancel, RED), (label_file, Hit::QaSubmit, if ready { ORANGE } else { (0.45, 0.32, 0.24) })];
-        // a touch screen: the keyboard and TALK for the report
+        // a touch screen: the keyboard and STT for the report
         if self.has_touch() || self.osk {
             qbuttons.insert(1, ("KEYS", Hit::Keys, if self.osk { AMBER } else { LILAC }));
         }
         if !self.sttme.is_empty() {
-            qbuttons.insert(1, (if self.talk.is_some() { "LISTENING" } else if self.transcribing { "HEARING" } else { "TALK" }, Hit::Talk, if self.transcribing { AMBER } else { GREEN }));
+            qbuttons.insert(1, (if self.talk.is_some() { "LISTENING" } else if self.transcribing { "HEARING" } else { "STT" }, Hit::Talk, if self.transcribing { AMBER } else { GREEN }));
         }
         // a narrow pane: smaller buttons, and no title beside them (the section's own heading says it)
         let slim = mw < 420.0;
@@ -6483,10 +6654,10 @@ impl App {
     }
 
     /// RENAME: an interrupt - it takes the whole Fill (the messages have gone east, the rail is shut). A title as the
-    /// conversation's (amber over its rule) with CANCEL beside it, the readout, and at the foot the line to type in: the
-    /// chat's own control (TALK, KEYS and the keyboard, swipe, paste), its action SET. Its opening, `t` seconds in:
-    /// the title slides in from the west as its rule draws across; the readout's rows come one after another; the line
-    /// rises into its place; the whole flares a little over-bright and settles.
+    /// conversation's (amber over its rule) with CANCEL beside it, under it the line to type in - the chat's own
+    /// control (STT, KEYS and the keyboard, swipe, paste), its action SET - then the readout. Its opening, `t` seconds
+    /// in: the title slides in from the west as its rule draws across; the line slides down out of the rule; the
+    /// readout's rows come one after another; the whole flares a little over-bright and settles.
     fn paint_naming(&self, cr: &Cr, whole: (f64, f64, f64, f64), t: f64) {
         let Some((q, _)) = &self.naming else { return };
         let face = LCARS_FONT;
@@ -6535,7 +6706,22 @@ impl App {
         set(cr, main);
         cr.rectangle(mx, fy + 56.0, mw * k(0.05, 0.45), 3.0);
         let _ = cr.fill();
-        // the readout: what it will be on the bus, what it is now, its address (each row in its turn)
+        // the line to type in, under the title (the chat's own control: STT, KEYS and the keyboard, SET), sliding
+        // down out of the rule; the keyboard, when up, under it
+        let [talk_w, keys_w, send_w] = line_buttons(mw, !self.sttme.is_empty(), self.has_touch() || self.osk);
+        let iw = [talk_w, keys_w, send_w].iter().filter(|w| **w > 0.0).fold(mw, |left, w| left - w - GUT);
+        let (_, ih) = self.input_layout(cr, iw - 2.0 * ipad);
+        let line_bottom = fy + 78.0 + ih + 16.0 + self.osk_h();
+        let a = k(0.25, 0.40);
+        let _ = cr.save();
+        cr.rectangle(fx, fy + 60.0, fw, fh - 60.0);
+        cr.clip();
+        cr.translate(0.0, -40.0 * (1.0 - a));
+        faded(a, &|| {
+            self.paint_input_line(cr, mx, mw, line_bottom, ipad);
+        });
+        let _ = cr.restore();
+        // the readout under it: what it will be on the bus, what it is now, its address (each row in its turn)
         let word = name_word(&self.input);
         let now = if me { panel_alias() } else { alias_of(q).unwrap_or_else(|| "-".into()) };
         let rows: [(&str, String, (f64, f64, f64)); 3] = [
@@ -6543,9 +6729,9 @@ impl App {
             ("CALLED NOW", now, LILAC),
             ("ADDRESS", q.clone(), BLUE),
         ];
-        let mut y = fy + 84.0;
+        let mut y = line_bottom + 24.0;
         for (i, (label, value, col)) in rows.iter().enumerate() {
-            let a = k(0.30 + i as f64 * 0.12, 0.28);
+            let a = k(0.50 + i as f64 * 0.12, 0.28);
             let yy = y;
             faded(a, &|| {
                 let dx = 30.0 * (1.0 - a);
@@ -6563,16 +6749,6 @@ impl App {
             });
             y += 40.0;
         }
-        // the line, rising into its place at the foot (as the chat's)
-        let a = k(0.55, 0.40);
-        let lift = 70.0 * (1.0 - a);
-        let _ = cr.save();
-        cr.translate(0.0, lift);
-        faded(a, &|| {
-            self.paint_input_line(cr, mx, mw, fy + fh, ipad);
-        });
-        let _ = cr.restore();
-        // (its targets are where it settles: hits are kept in the pane's own coordinates, not the lift's)
         // the flare: dim at first, a little over-bright, then itself
         let r = (t / 0.95).clamp(0.0, 1.0);
         let b = if r < 0.5 { 0.6 + 0.52 * ease_out(r / 0.5) } else { 1.12 - 0.12 * ease_out((r - 0.5) / 0.5) };
@@ -6618,6 +6794,109 @@ impl App {
                 };
                 let _ = tx.send(Msg::Sent(msg));
             });
+        }
+        self.needs_redraw = true;
+    }
+
+    /// A PDF's page shown: drawn off the panel's thread (sharper when zoomed in), the picture swapped in when ready
+    fn pdf_show(&mut self, page: usize) {
+        let Some(v) = &mut self.viewer else { return };
+        let Some((src, n, p)) = &mut v.pdf else { return };
+        let page = page.min(n.saturating_sub(1));
+        if *p != page {
+            v.image = None;
+            v.zoom = 1.0;
+            v.pan = (0.0, 0.0);
+        }
+        *p = page;
+        let (src, zoom) = (src.clone(), v.zoom);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            // 2x first (quick), then sharper when zoomed in
+            for scale in [2.0, if zoom > 1.6 { 5.0 } else { 0.0 }] {
+                if scale > 0.0 {
+                    if let Some(png) = pdf::render(&src, page, scale) {
+                        let _ = tx.send(Msg::PdfPage(src.clone(), page, png));
+                    }
+                }
+            }
+        });
+        self.needs_redraw = true;
+    }
+
+    fn pdf_step(&mut self, d: i32) {
+        let Some((_, n, p)) = self.viewer.as_ref().and_then(|v| v.pdf.clone()) else { return };
+        let to = (p as i64 + d as i64).clamp(0, n as i64 - 1) as usize;
+        if to != p {
+            self.pdf_show(to);
+        }
+    }
+
+    /// The picture zoomed (1: as it fits; up to 12x), about a point of the box (Fill coordinates; None: its centre):
+    /// that point stays where it is; the picture is kept covering the box where it is larger than it
+    fn view_zoom_to(&mut self, to: f64, at: Option<(f64, f64)>) {
+        let Some((bx, by, bw, bh, fw, fh)) = self.view_img.get() else { return };
+        let Some(v) = &mut self.viewer else { return };
+        let to = to.clamp(1.0, 12.0);
+        let (cx, cy) = (bx + bw / 2.0, by + bh / 2.0);
+        let (px, py) = at.unwrap_or((cx, cy));
+        let r = to / v.zoom;
+        v.pan = (px - cx - (px - cx - v.pan.0) * r, py - cy - (py - cy - v.pan.1) * r);
+        v.zoom = to;
+        v.pan = clamp_pan(v.pan, (fw * to, fh * to), (bw, bh));
+        let sharper = v.pdf.as_ref().is_some_and(|_| to > 1.6);
+        let page = v.pdf.as_ref().map(|p| p.2).unwrap_or(0);
+        if sharper {
+            self.pdf_show(page);
+        }
+        self.needs_redraw = true;
+    }
+
+    fn view_pan_by(&mut self, d: (f64, f64)) {
+        let Some((_, _, bw, bh, fw, fh)) = self.view_img.get() else { return };
+        if let Some(v) = &mut self.viewer {
+            v.pan = clamp_pan((v.pan.0 + d.0, v.pan.1 + d.1), (fw * v.zoom, fh * v.zoom), (bw, bh));
+            self.needs_redraw = true;
+        }
+    }
+
+    /// A point (Fill coordinates) on the viewer's picture
+    fn on_view_img(&self, x: f64, y: f64) -> bool {
+        self.viewer.as_ref().is_some_and(|v| v.image.is_some())
+            && self.view_img.get().is_some_and(|(bx, by, bw, bh, _, _)| x >= bx && x <= bx + bw && y >= by && y <= by + bh)
+    }
+
+    /// A tap or click on the picture: a second one soon after, near the first, zooms in there (or back to fit)
+    fn view_tap(&mut self, at: (f64, f64)) {
+        let now = std::time::Instant::now();
+        if let Some((t, p)) = self.last_tap {
+            if now.duration_since(t) < Duration::from_millis(350) && (p.0 - at.0).hypot(p.1 - at.1) < 30.0 {
+                self.last_tap = None;
+                let z = self.viewer.as_ref().map(|v| v.zoom).unwrap_or(1.0);
+                return self.view_zoom_to(if z > 1.05 { 1.0 } else { 2.5 }, Some(at));
+            }
+        }
+        self.last_tap = Some((now, at));
+    }
+
+    /// SAVE: the phone asks where (its picker, named as the file is); elsewhere it goes to Downloads, a number added
+    /// before the extension when the name is taken (report (1).pdf)
+    fn save_view_file(&mut self) {
+        let Some(p) = self.viewer.as_ref().and_then(|v| v.path.clone()) else { return };
+        #[cfg(droid)]
+        {
+            android::save(&p);
+        }
+        #[cfg(not(droid))]
+        {
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+            let name = shown_file_name(&name);
+            let dir = downloads_dir();
+            let to = free_name(&dir, &name);
+            self.status = match fs::create_dir_all(&dir).and_then(|_| fs::copy(&p, &to)) {
+                Ok(_) => format!("saved to {}", to.display()),
+                Err(e) => format!("not saved: {e}"),
+            };
         }
         self.needs_redraw = true;
     }
@@ -7255,6 +7534,25 @@ impl App {
         let modifying = self.prog_modifying();
         #[cfg(not(linux_desk))]
         let modifying = false;
+        // a picture or a PDF's page: + and - zoom, 0 fits, the arrows pan (as it fits: Left / Right page a PDF),
+        // Page Up / Page Down page it
+        if !modifying && !self.ctrl && self.viewer.as_ref().is_some_and(|v| v.image.is_some() || v.pdf.is_some()) {
+            let (z, pdf) = self.viewer.as_ref().map(|v| (v.zoom, v.pdf.is_some())).unwrap_or((1.0, false));
+            match (ev.keysym, ev.utf8.as_deref()) {
+                (_, Some("+") | Some("=")) | (Keysym::KP_Add, _) => return self.view_zoom_to(z * 1.25, None),
+                (_, Some("-")) | (Keysym::KP_Subtract, _) => return self.view_zoom_to(z / 1.25, None),
+                (_, Some("0")) => return self.view_zoom_to(1.0, None),
+                (Keysym::Page_Down, _) if pdf => return self.pdf_step(1),
+                (Keysym::Page_Up, _) if pdf => return self.pdf_step(-1),
+                (Keysym::Right, _) if pdf && z <= 1.01 => return self.pdf_step(1),
+                (Keysym::Left, _) if pdf && z <= 1.01 => return self.pdf_step(-1),
+                (Keysym::Left, _) => return self.view_pan_by((80.0, 0.0)),
+                (Keysym::Right, _) => return self.view_pan_by((-80.0, 0.0)),
+                (Keysym::Up, _) => return self.view_pan_by((0.0, 80.0)),
+                (Keysym::Down, _) => return self.view_pan_by((0.0, -80.0)),
+                _ => {}
+            }
+        }
         if self.viewer.is_some() && !modifying {
             match ev.keysym {
                 Keysym::Escape => return self.close_viewer(),
@@ -7674,6 +7972,7 @@ impl App {
     /// The touch taken away (a system gesture, the app left, a finger lost): whatever it was doing ends, nothing is
     /// clicked. Only dropping the finger left the rail's drag on.
     fn touch_cancel(&mut self) {
+        self.pinch = None;
         let Some((_, _, _, what)) = self.finger.take() else { return };
         match what {
             Finger::Rail => {
@@ -7694,8 +7993,26 @@ impl App {
     }
 
     fn touch_down(&mut self, id: i32, pos: (f64, f64)) {
+        // a second finger on the picture: a pinch (the two zoom it about the point between them, and move it with it)
+        if let Some((fid, _, last, Finger::Pan)) = self.finger {
+            if fid != id && self.pinch.is_none() {
+                let a = (self.fill_lx(last.0 / self.zoom), last.1 / self.zoom);
+                let b = (self.fill_lx(pos.0 / self.zoom), pos.1 / self.zoom);
+                let (zoom0, pan0) = self.viewer.as_ref().map(|v| (v.zoom, v.pan)).unwrap_or((1.0, (0.0, 0.0)));
+                self.pinch = Some(Pinch { a: (fid, a), b: (id, b), zoom0, pan0, spread0: (a.0 - b.0).hypot(a.1 - b.1).max(10.0), mid0: ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0) });
+                self.last_tap = None;
+                return;
+            }
+        }
         if self.finger.is_some() {
             return;
+        }
+        {
+            let (dx, dy) = (pos.0 / self.zoom, pos.1 / self.zoom);
+            if self.on_view_img(self.fill_lx(dx), dy) && self.hit_at(dx, dy).is_some_and(|h| matches!(h.4, Hit::ViewImage)) {
+                self.finger = Some((id, pos, pos, Finger::Pan));
+                return;
+            }
         }
         let (dx, dy) = (pos.0 / self.zoom, pos.1 / self.zoom);
         // the rail's edge (LCARS, nothing interrupting): the finger resizes the rail, a finger's width either side
@@ -7750,6 +8067,30 @@ impl App {
     }
 
     fn touch_up(&mut self, id: i32) {
+        // a pinch ends with either finger: the picture stays as it is
+        if let Some(pc) = self.pinch {
+            if pc.a.0 == id || pc.b.0 == id {
+                self.pinch = None;
+                self.finger = None;
+                self.needs_redraw = true;
+                return;
+            }
+        }
+        if let Some((fid, start, last, Finger::Pan)) = self.finger {
+            if fid == id {
+                self.finger = None;
+                let (mx, my) = ((last.0 - start.0) / self.zoom, (last.1 - start.1) / self.zoom);
+                let fitted = self.viewer.as_ref().is_some_and(|v| v.zoom <= 1.01);
+                if mx.hypot(my) < 12.0 {
+                    self.view_tap((self.fill_lx(start.0 / self.zoom), start.1 / self.zoom));
+                } else if fitted && mx.abs() > 80.0 && mx.abs() > my.abs() * 1.5 {
+                    // swiped across a PDF's page as it fits: the next page (to the left) or the one before
+                    self.pdf_step(if mx < 0.0 { 1 } else { -1 });
+                }
+                self.needs_redraw = true;
+                return;
+            }
+        }
         let Some((fid, start, _, what)) = self.finger else { return };
         if fid != id {
             return;
@@ -7762,6 +8103,7 @@ impl App {
             }
             Finger::Talk => self.stop_talk(),
             Finger::Swipe => self.swipe_end(),
+            Finger::Pan => {}
             Finger::Drag => self.light(None),
             Finger::Held => {
                 self.repeat = None;
@@ -7798,6 +8140,35 @@ impl App {
     }
 
     fn touch_motion(&mut self, id: i32, pos: (f64, f64)) {
+        if let Some(mut pc) = self.pinch {
+            let at = (self.fill_lx(pos.0 / self.zoom), pos.1 / self.zoom);
+            if pc.a.0 == id {
+                pc.a.1 = at;
+            } else if pc.b.0 == id {
+                pc.b.1 = at;
+            } else {
+                return;
+            }
+            self.pinch = Some(pc);
+            let (a, b) = (pc.a.1, pc.b.1);
+            let spread = (a.0 - b.0).hypot(a.1 - b.1);
+            let mid = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+            // from where it was when the pinch began: zoomed about the first midpoint, then moved with the fingers
+            if let Some(v) = &mut self.viewer {
+                v.zoom = pc.zoom0;
+                v.pan = pc.pan0;
+            }
+            self.view_zoom_to(pc.zoom0 * spread / pc.spread0, Some(pc.mid0));
+            self.view_pan_by((mid.0 - pc.mid0.0, mid.1 - pc.mid0.1));
+            return;
+        }
+        if let Some((fid, start, last, Finger::Pan)) = self.finger {
+            if fid == id {
+                self.view_pan_by(((pos.0 - last.0) / self.zoom, (pos.1 - last.1) / self.zoom));
+                self.finger = Some((fid, start, pos, Finger::Pan));
+                return;
+            }
+        }
         let Some((fid, start, last, what)) = self.finger else { return };
         if fid != id {
             return;
@@ -7813,6 +8184,7 @@ impl App {
             }
             Finger::Talk => Finger::Talk,
             Finger::Held => Finger::Held,
+            Finger::Pan => Finger::Pan,
             Finger::Swipe => {
                 if let Some(p) = &mut self.swipe {
                     p.push((pos.0 / self.zoom, pos.1 / self.zoom));
@@ -7997,7 +8369,33 @@ impl App {
             }
             _ => {}
         }
+        // the viewer's picture: dragged to pan, clicked twice to zoom
+        let on_img = self.on_view_img(self.fill_lx(dx), dy) && self.hit_at(dx, dy).is_some_and(|h| matches!(h.4, Hit::ViewImage));
         match kind {
+            Ptr::Press if on_img => {
+                let at = (self.fill_lx(dx), dy);
+                if let Some(v) = &mut self.viewer {
+                    v.panning = Some((at, v.pan));
+                }
+                self.view_tap(at);
+                return cursor;
+            }
+            Ptr::Motion if self.viewer.as_ref().is_some_and(|v| v.panning.is_some()) => {
+                let at = (self.fill_lx(dx), dy);
+                if let Some(((sx, sy), (px, py))) = self.viewer.as_ref().and_then(|v| v.panning) {
+                    if let Some(v) = &mut self.viewer {
+                        v.pan = (px, py);
+                    }
+                    self.view_pan_by((at.0 - sx, at.1 - sy));
+                }
+                return cursor;
+            }
+            Ptr::Release if self.viewer.as_ref().is_some_and(|v| v.panning.is_some()) => {
+                if let Some(v) = &mut self.viewer {
+                    v.panning = None;
+                }
+                return cursor;
+            }
             Ptr::Press if self.in_view_body(self.fill_lx(dx), dy) => {
                 // selecting lines of the viewer's text: from here to where the button is let go
                 let i = self.view_line_at(dy);
@@ -8059,6 +8457,11 @@ impl App {
                 let d = if value120 != 0 { value120 as f64 / 120.0 * 60.0 } else { absolute };
                 self.rail_scroll = (self.rail_scroll + d).clamp(0.0, self.rail_max.get());
                 self.needs_redraw = true;
+            } else if self.viewer.is_some() && self.on_view_img(self.fill_lx(dx), dy) {
+                // over the picture the wheel zooms, about the pointer
+                let notches = if value120 != 0 { value120 as f64 / 120.0 } else { absolute / 12.0 };
+                let z = self.viewer.as_ref().map(|v| v.zoom).unwrap_or(1.0);
+                self.view_zoom_to(z * 1.2f64.powf(-notches), Some((self.fill_lx(dx), dy)));
             } else if self.viewer.is_some() {
                 let d = if value120 != 0 { value120 as f64 / 120.0 * 60.0 } else { absolute * 2.0 };
                 #[cfg(linux_desk)]
@@ -8632,6 +9035,9 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
         qa: None,
         view_lines: std::cell::RefCell::new(Vec::new()),
         view_body: std::cell::Cell::new((0.0, 0.0, 0.0, 0.0)),
+        view_img: std::cell::Cell::new(None),
+        pinch: None,
+        last_tap: None,
         view_max: std::cell::Cell::new(0.0),
         ptr: (0.0, 0.0),
         last_draw: std::time::Instant::now(),
@@ -8733,6 +9139,20 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
         }
         if std::env::args().any(|a| a == "--form") {
             app.open_form();
+        }
+        // --open FILE [--page N] [--zoom-to Z]: a file in the viewer (a PDF's page drawn at once: one frame)
+        if let Some(f) = std::env::args().skip_while(|a| a != "--open").nth(1).map(PathBuf::from) {
+            app.selected = 1;
+            app.open_viewer("QWEN4-PORT · CLAUDE ON NODE1".into(), String::new(), Some(f));
+            let arg = |k: &str| std::env::args().skip_while(|a| a != k).nth(1).and_then(|v| v.parse::<f64>().ok());
+            if let Some(v) = app.viewer.as_mut() {
+                v.opened = std::time::Instant::now() - Duration::from_secs(3);
+                if let Some((src, n, p)) = &mut v.pdf {
+                    *p = (arg("--page").unwrap_or(1.0) as usize).clamp(1, *n) - 1;
+                    v.image = pdf::render(src, *p, 2.0);
+                }
+                v.zoom = arg("--zoom-to").unwrap_or(1.0);
+            }
         }
         if std::env::args().any(|a| a == "--view") {
             app.selected = 1;
@@ -8890,7 +9310,7 @@ impl App {
             self.transcribing = false;
             match r {
                 Ok(t) if !t.trim().is_empty() => {
-                    // the words go where TALK was for: the QA report when its pane is open, else the line
+                    // the words go where STT was for: the QA report when its pane is open, else the line
                     let t = t.trim().to_string();
                     self.osk_edit(|a| {
                         let c = a.caret.min(a.input.len());
@@ -8930,6 +9350,13 @@ impl App {
         }
         #[cfg(linux_desk)]
         Msg::Prog(id, f) => self.prog_frame(id, f),
+        Msg::PdfPage(src, page, png) => {
+            if let Some(v) = &mut self.viewer {
+                if v.pdf.as_ref().is_some_and(|(s, _, p)| *s == src && *p == page) {
+                    v.image = Some(png);
+                }
+            }
+        }
         Msg::Updated => {
             if !self.update_ready {
                 play(Snd::Alert);

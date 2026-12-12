@@ -24,7 +24,7 @@ struct State {
     size: (u32, u32, f64),
     /// how many characters the keyboard is still composing at the caret
     composing: usize,
-    /// what TALK has recorded so far
+    /// what STT has recorded so far
     ear: ears::Ear,
 }
 
@@ -64,6 +64,11 @@ pub(crate) fn wake() {
 
 pub(crate) fn open(p: &std::path::Path) {
     call_str("open", &p.to_string_lossy());
+}
+
+/// SAVE: the phone's picker, the file's own type and name given (a name taken becomes "name (1).ext")
+pub(crate) fn save(p: &std::path::Path) {
+    call_str("save", &p.to_string_lossy());
 }
 
 /// A file to another app: the share sheet
@@ -439,7 +444,7 @@ pub extern "system" fn Java_dev_agentbus_panel_Native_wait(_: JNIEnv, _: JObject
     with(|s| s.app.wait_time().map_or(-1, |d| d.as_millis() as jlong)).unwrap_or(-1)
 }
 
-/// TALK: the app starts recording
+/// STT: the app starts recording
 #[no_mangle]
 pub extern "system" fn Java_dev_agentbus_panel_Native_listen(_: JNIEnv, _: JObject) {
     with(|s| {
@@ -498,7 +503,7 @@ pub extern "system" fn Java_dev_agentbus_panel_Native_say(mut env: JNIEnv, _: JO
     });
 }
 
-/// TALK could not (or heard nothing at all)
+/// STT could not (or heard nothing at all)
 #[no_mangle]
 pub extern "system" fn Java_dev_agentbus_panel_Native_heard(mut env: JNIEnv, _: JObject, ok: jboolean, text: JString) {
     let text = string(&mut env, &text);

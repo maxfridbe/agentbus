@@ -1,6 +1,6 @@
 //! Speech to text on Android, as sttme does it on Linux: Whisper `base` run by whisper.cpp, on the phone itself (the
 //! audio goes nowhere). The app records (PanelActivity), this keeps the 20 ms frames, drives the trace and writes the
-//! words. The model is fetched by the app on the first TALK.
+//! words. The model is fetched by the app on the first STT.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

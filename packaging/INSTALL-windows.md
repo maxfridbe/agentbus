@@ -52,7 +52,7 @@ It shows up on the bus as `panel.<computer name>`. To use another name, put one 
 
 - It is an ordinary window: no overlay, no global hotkey, nothing running in the background. Esc minimises it; closing
   the window quits. A new message flashes its taskbar button.
-- No TALK (speech to text) and no QA (bug reports).
+- No STT (speech to text) and no QA (bug reports).
 - It reads its inbox once a second.
 - It asks GitHub for newer releases (when it starts, then every few hours). UPDATE then downloads the new version,
   checks it against GitHub's checksum and restarts into it. Your bus files and settings stay.

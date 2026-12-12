@@ -117,7 +117,20 @@ class Bridge private constructor(private val app: Context) {
         }
     }
 
+    /** OPEN: an app that shows the file (the system's chooser), with a read grant on its content URI */
     fun open(path: String) {
+        main.post {
+            val f = File(path)
+            val view = Intent(Intent.ACTION_VIEW).setDataAndType(FilesProvider.uri(path), FilesProvider.mime(f))
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            val chooser = Intent.createChooser(view, null)
+            val s = screen
+            runCatching { if (s != null) s.startActivity(chooser) else app.startActivity(chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+        }
+    }
+
+    /** SAVE: where the user says (the picker) */
+    fun save(path: String) {
         main.post { screen?.save(path) }
     }
 

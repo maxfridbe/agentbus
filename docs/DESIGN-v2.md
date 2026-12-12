@@ -171,7 +171,7 @@ What a person sees and can do:
 - **Buttons say when they reach the agent.** `(| TELL ME MORE |)`: its press goes to the agent (1.5 s debounce).
   `(|| HOURLY DETAIL ||)`: a long operation, held (dim, breathing) until the agent answers or 60 s pass. Buttons that
   only change the program itself have no separators.
-- **MODIFY** opens the chat's own line under the program (TALK, KEYS with swipe typing, SEND): what is typed goes to the
+- **MODIFY** opens the chat's own line under the program (STT, KEYS with swipe typing, SEND): what is typed goes to the
   sender as a change request, with the program's source, its state and any error. The changed program comes back as a
   new message.
 - **UPDATE** (blinking, as the panel's own) appears on a program when a newer version of it arrives (the same name from

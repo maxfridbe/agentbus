@@ -524,7 +524,7 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// The line to type a change in, at the foot of the program's view (the chat's own: TALK, KEYS and the on-screen
+    /// The line to type a change in, at the foot of the program's view (the chat's own: STT, KEYS and the on-screen
     /// keyboard, SEND); its height
     fn paint_prog_modify(&self, cr: &Cr, p: &ProgView, (bx, by, bw, bh): (f64, f64, f64, f64)) -> f64 {
         let ipad = if bw < 300.0 { 10.0 } else { 22.0 };

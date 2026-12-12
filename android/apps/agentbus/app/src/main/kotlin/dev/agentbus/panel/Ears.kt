@@ -15,8 +15,8 @@ import java.net.URL
 import java.security.MessageDigest
 
 /**
- * TALK's microphone and speech model. The words are made on the phone (widget/src/ears.rs, Whisper `base`, as sttme
- * runs it on Linux); the model is fetched once, on the first TALK, and checked against its hash.
+ * STT's microphone and speech model. The words are made on the phone (widget/src/ears.rs, Whisper `base`, as sttme
+ * runs it on Linux); the model is fetched once, on the first STT, and checked against its hash.
  */
 object Ears {
     private const val MODEL = "ggml-base.bin"
@@ -44,7 +44,7 @@ object Ears {
         if (!able()) return cannot("this phone's processor is too old for speech to text")
         if (!model.exists()) {
             fetch(screen, model)
-            return cannot("getting the speech model (148 MB, once): press TALK again when it has arrived")
+            return cannot("getting the speech model (148 MB, once): press STT again when it has arrived")
         }
         if (recording) return
         val size = maxOf(AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT), 16000)
@@ -127,7 +127,7 @@ object Ears {
                 }
                 if (hash.digest().joinToString("") { "%02x".format(it) } != HASH) error("it arrived damaged")
                 if (!part.renameTo(model)) error("it could not be saved")
-                say("speech model ready: press TALK", true)
+                say("speech model ready: press STT", true)
             } catch (e: Exception) {
                 part.delete()
                 say("no speech model: ${e.message}", true)
