@@ -1,9 +1,10 @@
 # lcars-ts: an LCARS program a panel runs
 
-A program is one TypeScript file, sent to a panel as a file named `NAME.lcars.ts`. The panel shows it as a button
-(`(| NAME |)`); it runs only when the person presses it and allows it (once, or "always allow this code" by its
-sha-256). It runs inside the panel, on a thread of its own: no DOM, no network, no files, no timers. It draws through the
-API below and reaches the bus only through `bus.publish`, to its sender.
+A program is a TypeScript file sent to a panel as `NAME.lcars.ts`, or a bundle `NAME.lcars`: a gzipped tar of the
+program and its files (modules, WebAssembly, pictures, data). The panel shows it as a button (`(| NAME |)`); it runs
+only when the person presses it and allows it (once, or "always allow this code" by its sha-256, the bundle's for a
+bundle). It runs inside the panel, on a thread of its own: no DOM, no network, no timers. It draws through the API
+below, reaches the bus only through `bus.publish` (to its sender), and reaches folders only as the person allows.
 
 The first line `// @title NAME` names its button (else the file name does).
 
@@ -105,7 +106,58 @@ bus.publish(bus.info.from, { action: "more", day: "tue" })   // → Promise: res
   pubsub_pub.sh panel.HOST '{"program":"c589fbf097fbef17","data":"Thursday noon: 46 km/h, gusts to 60."}'
   ```
 
+## Bundles: files, modules, WebAssembly
+
+```sh
+tar czf hello.lcars -C hello/ .     # hello/main.lcars.ts, hello/math.ts, hello/math.wasm, hello/badge.png ...
+pubsub_pub.sh panel.HOST hello.lcars
+```
+
+The bundle runs `main.lcars.ts` (else its one `NAME.lcars.ts` at the top). At most 32 MB as sent, 128 MB and 4096
+files unpacked; no links, no `..`. A lone `.lcars.ts` has no files (the calls below that read them throw).
+
+| call | what |
+|---|---|
+| `require("./math.ts")` | a module of the bundle (CommonJS: it sets `module.exports`), run once; `.json` too. Inside it: `__dirname`, `require`, `resources`, `wasm` relative to it |
+| `resources.text(p)` / `resources.bytes(p)` | a file of the bundle (string / Uint8Array); `readText` / `readBytes` the same as Promises; `resources.list()` its paths |
+| `lcars.wasm.load(src)` | WebAssembly: `src` a bundle path (`"./math.wasm"`) or bytes. `wasm` inside a module (relative to it) |
+| `g.drawImage(p, x, y, w?, h?)` | in a canvas: a picture of the bundle (PNG, JPEG, WebP, GIF), its own size unless w, h |
+
+WebAssembly (as vibe_irix's scripts have it): standalone modules only (no imports, no WASI), interpreted (wasmi), so
+roughly 10-20x slower than native. `m.exports.f(...)`: i32, f32, f64 as numbers, i64 as BigInt; one result comes back
+as it is, none as undefined, several as an array. `m.memory.read(at, n)` (Uint8Array) / `write(at, bytes)` /
+`readString(at)` (to the first 0, UTF-8) / `writeString(at, text)` (adds the 0; returns bytes written) / `grow(pages)`:
+copies, through an exported memory named `memory`; allocate with the module's own allocator before writing. `m.close()`.
+Limits: 4 modules at once, 16 MB a module, 64 MB of memory, 1 MB a copy, 20 million fuel units a module for each frame
+or event (a runaway loop throws; the module may be left half-done: close it).
+
+```ts
+// math.ts (math.c: clang --target=wasm32 -nostdlib -O1 -Wl,--no-entry -Wl,--export-all math.c -o math.wasm)
+const m = wasm.load("./math.wasm");
+module.exports = { add: (a: number, b: number) => m.exports.add(a, b) };
+```
+
+## Settings and folders
+
+`lcars.settings.get(key, default)` / `set(key, value)` (JSON; `undefined` removes it) / `all()`: kept by the program's
+title, so a newer version keeps them. `lcars.files.data()`: its own folder (kept by its title), no asking.
+
+`lcars.files.open(path, { write })` asks for a folder: `path` from `~/` or `/`. A strip slides up from the program's
+foot, saying which folder and whether to read it or change files in it: DENY, ALLOW ONCE, ALWAYS ALLOW (remembered
+for this code and folder; a new version asks again). It resolves a folder, or rejects `not-allowed`:
+
+```ts
+lcars.files.open("~/Documents/notes", { write: true }).then((f) => {
+  f.writeText("today.md", "# Today\n");
+  f.list("");  // [{name, dir, size, modified}]
+}, (e) => (status = e.message));
+```
+
+A folder: `path`, `write`, and `list(p) exists(p) stat(p) readText(p) readBytes(p)`, with `write`:
+`writeText(p, s) appendText(p, s) writeBytes(p, bytes) mkdir(p) remove(p) rename(p, to)`. Paths are inside it (no
+`..`, no `/`; a link out is refused); 32 MB a read or write. Ask from a button press, not every frame.
+
 ## Limits
 
-Source 2 MB. Loops and recursion are bounded; a program that throws stops and shows its error (RESTART runs it again).
+Source 2 MB (each .ts). Loops and recursion are bounded; a program that throws stops and shows its error (RESTART runs it again).
 `console.log` shows on the panel's status line. A program suspends when the viewer closes (its state is gone).

@@ -30,14 +30,59 @@ fn sha_hex(b: &[u8]) -> String {
     Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// A file that is a program: NAME.lcars.ts
+/// A file that is a program: NAME.lcars.ts, or a bundle NAME.lcars (a gzipped tar of one and its files)
 pub(crate) fn is_program(p: &Path) -> bool {
-    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().ends_with(".lcars.ts"))
+    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        let n = n.to_ascii_lowercase();
+        n.ends_with(".lcars.ts") || n.ends_with(".lcars")
+    })
 }
 
-/// The button a program is shown as: its `// @title` line, else its file's name
+pub(crate) fn is_bundle(p: &Path) -> bool {
+    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().ends_with(".lcars"))
+}
+
+/// The files a bundle carries (its own paths), for the screen before it runs
+fn bundle_files(root: &Path) -> Vec<String> {
+    let mut out = vec![];
+    let mut todo = vec![root.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                todo.push(p);
+            } else if let Ok(rel) = p.strip_prefix(root) {
+                if rel != Path::new(".unpacked") {
+                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The program's code: a lone file's, or the program in a bundle (unpacked once)
+fn source_of(path: &Path) -> String {
+    if is_bundle(path) {
+        return proghost::open_bundle(path).map(|b| b.source).unwrap_or_default();
+    }
+    fs::read_to_string(path).unwrap_or_default()
+}
+
+/// The button a program is shown as: its `// @title` line, else its file's name (kept: a card asks every frame)
 pub(crate) fn title_of(path: &Path) -> String {
-    let src = fs::read_to_string(path).unwrap_or_default();
+    static TITLES: std::sync::Mutex<Option<HashMap<PathBuf, String>>> = std::sync::Mutex::new(None);
+    if let Some(t) = TITLES.lock().unwrap().get_or_insert_with(HashMap::new).get(path) {
+        return t.clone();
+    }
+    let t = title_read(path);
+    TITLES.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.to_path_buf(), t.clone());
+    t
+}
+
+fn title_read(path: &Path) -> String {
+    let src = source_of(path);
     if let Some(t) = src.lines().take(20).find_map(|l| l.trim().strip_prefix("// @title")).map(str::trim).filter(|t| !t.is_empty()) {
         return t.to_uppercase();
     }
@@ -47,7 +92,9 @@ pub(crate) fn title_of(path: &Path) -> String {
         [a, b, rest] if a.chars().all(|c| c.is_ascii_digit()) && b.len() == 8 => rest.to_string(),
         _ => name,
     };
-    name.trim_end_matches(".lcars.ts").trim_end_matches(".LCARS.TS").replace(['-', '_'], " ").to_uppercase()
+    let lower = name.to_ascii_lowercase();
+    let cut = if lower.ends_with(".lcars.ts") { 9 } else if lower.ends_with(".lcars") { 6 } else { 0 };
+    name[..name.len() - cut].replace(['-', '_'], " ").to_uppercase()
 }
 
 fn trusted_file() -> PathBuf {
@@ -113,6 +160,8 @@ pub(crate) struct Frame {
     pub canvases: HashMap<String, Vec<Value>>,
     pub animate: bool,
     pub publish: Vec<Value>,
+    /// folders it asked for (lcars.files.open): {n, path, write}
+    pub asks: Vec<Value>,
     pub logs: Vec<String>,
     /// the program set bus.onmessage (else the panel shows an answer to it itself)
     pub listens: bool,
@@ -147,9 +196,10 @@ pub(crate) struct Engine {
 }
 
 impl Engine {
-    pub fn new(source: &str, name: &str, info: &Value) -> Result<Engine, String> {
+    pub fn new(source: &str, name: &str, info: &Value, host: proghost::HostCfg) -> Result<Engine, String> {
         let js = compile(source, name)?;
         let mut cx = boa_engine::Context::default();
+        proghost::install(&mut cx, host)?;
         cx.runtime_limits_mut().set_loop_iteration_limit(20_000_000);
         cx.runtime_limits_mut().set_recursion_limit(256);
         cx.runtime_limits_mut().set_stack_size_limit(64 * 1024);
@@ -162,6 +212,7 @@ impl Engine {
 
     fn eval(&mut self, code: &str) -> Result<Value, String> {
         use boa_engine::Source;
+        proghost::reset_budget(&self.cx);
         let v = self.cx.eval(Source::from_bytes(code)).map_err(|e| e.to_string())?;
         self.cx.run_jobs().map_err(|e| e.to_string())?;
         match v.as_string() {
@@ -170,7 +221,19 @@ impl Engine {
         }
     }
 
+    #[cfg(test)]
+    pub fn eval_for_test(&mut self, code: &str) -> Result<(), String> {
+        self.eval(&format!("{code}; undefined")).map(|_| ())
+    }
+
     pub fn event(&mut self, e: &Value) -> Result<(), String> {
+        // a folder allowed: the host lets it in before the program hears
+        if e["type"] == "folder" && e["ok"] == true {
+            let mut e = e.clone();
+            let dir = PathBuf::from(e["dir"].as_str().unwrap_or(""));
+            e["grant"] = json!(proghost::grant(&self.cx, dir, e["write"] == true));
+            return self.eval(&format!("__rt.event({e}); undefined")).map(|_| ());
+        }
         self.eval(&format!("__rt.event({e}); undefined")).map(|_| ())
     }
 
@@ -182,6 +245,7 @@ impl Engine {
             canvases: f["canvases"].as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_array().cloned().unwrap_or_default())).collect()).unwrap_or_default(),
             animate: f["animate"].as_bool().unwrap_or(false),
             publish: f["publish"].as_array().cloned().unwrap_or_default(),
+            asks: f["asks"].as_array().cloned().unwrap_or_default(),
             logs: f["logs"].as_array().map(|a| a.iter().filter_map(|l| l.as_str().map(String::from)).collect()).unwrap_or_default(),
             listens: f["listens"].as_bool().unwrap_or(false),
         })
@@ -189,13 +253,13 @@ impl Engine {
 }
 
 /// Start a program on a thread of its own; its frames (or its error) come to the panel as Msg::Prog
-pub(crate) fn start(id: u64, source: String, name: String, info: Value, out: Sender<Msg>) -> Handle {
+pub(crate) fn start(id: u64, source: String, name: String, info: Value, host: proghost::HostCfg, out: Sender<Msg>) -> Handle {
     let (tx, rx) = mpsc::channel::<In>();
     std::thread::spawn(move || {
         let fail = |e: String| {
             let _ = out.send(Msg::Prog(id, Err(e)));
         };
-        let mut eng = match Engine::new(&source, &name, &info) {
+        let mut eng = match Engine::new(&source, &name, &info, host) {
             Ok(e) => e,
             Err(e) => return fail(e),
         };
@@ -255,25 +319,47 @@ pub(crate) struct ProgView {
     pub answer: Option<(String, std::time::Instant)>,
     /// MODIFY: the line to type in under it, for a change to ask its sender for
     pub modify: bool,
+    /// a bundle's files, unpacked (none: a lone .lcars.ts)
+    pub root: Option<PathBuf>,
+    pub main: String,
+    /// folders it asked for, waiting for the person (the first slides in): {n, path, write, dir}, and when it came
+    pub asks: std::collections::VecDeque<(Value, std::time::Instant)>,
 }
 
 impl ProgView {
     pub fn new(path: &Path, from: &str) -> Option<ProgView> {
-        let source = fs::read_to_string(path).ok()?;
+        let (source, hash, root, main, error) = if is_bundle(path) {
+            match proghost::open_bundle(path) {
+                Ok(b) => (b.source, b.hash, Some(b.root), b.main, None),
+                Err(e) => (String::new(), sha_hex(&fs::read(path).ok()?), None, String::new(), Some(format!("{}: {e}", path.display()))),
+            }
+        } else {
+            let s = fs::read_to_string(path).ok()?;
+            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "program.lcars.ts".into());
+            (s.clone(), sha_hex(s.as_bytes()), None, name, None)
+        };
         Some(ProgView {
             path: path.to_path_buf(),
-            hash: sha_hex(source.as_bytes()),
+            hash,
             source,
+            root,
+            main,
+            asks: Default::default(),
             title: title_of(path),
             from: from.to_string(),
             run: None,
             frame: None,
-            error: None,
+            error,
             sizes: RefCell::new(HashMap::new()),
             drag: None,
             answer: None,
             modify: false,
         })
+    }
+
+    /// What its host is given: its bundle's files, and the name its settings and own folder are kept by
+    pub fn host(&self) -> proghost::HostCfg {
+        proghost::HostCfg { root: self.root.clone(), main: self.main.clone(), slug: proghost::slug(&self.title) }
     }
 
     /// bus.info: what the program is told about itself
@@ -378,9 +464,10 @@ impl App {
         p.error = None;
         p.frame = None;
         p.sizes.borrow_mut().clear();
-        let name = p.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "program.lcars.ts".into());
+        let name = p.main.clone();
         p.run = None;
-        p.run = Some(start(NEXT_RUN.fetch_add(1, Ordering::Relaxed), p.source.clone(), name, info, tx));
+        p.asks.clear();
+        p.run = Some(start(NEXT_RUN.fetch_add(1, Ordering::Relaxed), p.source.clone(), name, info, p.host(), tx));
         self.needs_redraw = true;
     }
 
@@ -388,7 +475,7 @@ impl App {
     pub(crate) fn prog_snapshot(&mut self, cr: &Cr) {
         let me = self.me.clone();
         let Some(p) = self.viewer.as_mut().and_then(|v| v.prog.as_mut()) else { return };
-        let mut eng = match Engine::new(&p.source, "snapshot.lcars.ts", &p.info(&me)) {
+        let mut eng = match Engine::new(&p.source, "snapshot.lcars.ts", &p.info(&me), p.host()) {
             Ok(e) => e,
             Err(e) => {
                 p.error = Some(e);
@@ -555,6 +642,31 @@ impl App {
         bottom - top + 10.0
     }
 
+    /// The answer to the folder the strip asks about: 0 deny, 1 allow once, 2 always allow (this code, this folder)
+    pub(crate) fn prog_folder(&mut self, choice: u8) {
+        let Some(p) = self.viewer.as_mut().and_then(|v| v.prog.as_mut()) else { return };
+        let Some((a, _)) = p.asks.pop_front() else { return };
+        let dir = a["dir"].as_str().unwrap_or("").to_string();
+        let write = a["write"] == true;
+        if choice == 2 {
+            proghost::allow_folder(&p.hash, Path::new(&dir), write);
+        }
+        if let Some(h) = &p.run {
+            h.send(json!({"type": "folder", "n": a["n"], "ok": choice > 0, "dir": dir, "write": write}));
+        }
+        // (the next one, if any, slides in now)
+        if let Some(next) = p.asks.front_mut() {
+            next.1 = std::time::Instant::now();
+        }
+        self.status = format!("{} {} {}", p.title.to_lowercase(), if choice > 0 { "may use" } else { "may not use" }, dir);
+        self.needs_redraw = true;
+    }
+
+    /// The folder strip is sliding in
+    pub(crate) fn prog_sliding(&self) -> bool {
+        self.viewer.as_ref().and_then(|v| v.prog.as_ref()).and_then(|p| p.asks.front()).is_some_and(|(_, t)| t.elapsed() < Duration::from_millis(320))
+    }
+
     pub(crate) fn prog_event(&self, e: Value) {
         if let Some(h) = self.viewer.as_ref().and_then(|v| v.prog.as_ref()).and_then(|p| p.run.as_ref()) {
             h.send(e);
@@ -607,6 +719,26 @@ impl App {
                         }
                         let _ = tx.send(Msg::Sent(if ok { format!("program sent to {rk}") } else { format!("program: not sent: {error}") }));
                     });
+                }
+                // a folder asked for: allowed before (ALWAYS ALLOW) goes at once; else the strip slides in to ask
+                for a in &f.asks {
+                    let n = a["n"].as_u64().unwrap_or(0);
+                    let write = a["write"] == true;
+                    let Some(dir) = a["path"].as_str().and_then(proghost::folder_of) else {
+                        if let Some(h) = &p.run {
+                            h.send(json!({"type": "folder", "n": n, "ok": false}));
+                        }
+                        status = Some(format!("{}: a folder must be named from ~ or / (no ..)", p.title.to_lowercase()));
+                        continue;
+                    };
+                    if proghost::folder_allowed(&p.hash, &dir, write) {
+                        if let Some(h) = &p.run {
+                            h.send(json!({"type": "folder", "n": n, "ok": true, "dir": dir.to_string_lossy(), "write": write}));
+                        }
+                    } else if p.asks.len() < 8 {
+                        p.asks.push_back((json!({"n": n, "write": write, "dir": dir.to_string_lossy()}), std::time::Instant::now()));
+                        play(Snd::Message);
+                    }
                 }
                 p.frame = Some(f);
             }
@@ -709,6 +841,15 @@ impl App {
             let _ = show_m(cr, "COMPILING…");
             return;
         };
+        // a folder asked for: a strip slides up from its foot (the program above it, still running)
+        let bh = match p.asks.front() {
+            Some((a, t)) => {
+                let k = (t.elapsed().as_secs_f64() / 0.3).clamp(0.0, 1.0);
+                let k = 1.0 - (1.0 - k).powi(3);
+                bh - self.paint_prog_folder(cr, p, a, (bx, by, bw, bh), k)
+            }
+            None => bh,
+        };
         let mut seen = HashMap::new();
         // an answer the program does not take itself: a strip at its foot, the program above it
         let strip = p.answer.as_ref().map(|(t, _)| t.clone());
@@ -756,6 +897,75 @@ impl App {
         }
     }
 
+    /// The folder strip: what asks, for which folder, to read or to change it; DENY / ALLOW ONCE / ALWAYS ALLOW.
+    /// `k` 0..1: how far it has slid in. Its height.
+    fn paint_prog_folder(&self, cr: &Cr, p: &ProgView, a: &Value, (bx, by, bw, bh): (f64, f64, f64, f64), k: f64) -> f64 {
+        let narrow = bw < 560.0;
+        let h = if narrow { 292.0 } else { 136.0 };
+        let y = by + bh - h * k;
+        let _ = cr.save();
+        cr.rectangle(bx, by, bw, bh);
+        cr.clip();
+        set(cr, BLACK);
+        cr.rectangle(bx, y, bw, h);
+        let _ = cr.fill();
+        // an elbow: the amber bar along its top, down its left
+        let write = a["write"] == true;
+        let c = if write { AMBER } else { BLUE };
+        // (narrow: a slim elbow, the words over two lines, the buttons stacked)
+        let ew = if narrow { 30.0 } else { 120.0 };
+        rounded_corners(cr, bx, y + 6.0, ew, h - 6.0, [if narrow { 15.0 } else { 26.0 }, 0.0, 0.0, if narrow { 15.0 } else { 26.0 }]);
+        set(cr, c);
+        let _ = cr.fill();
+        cr.rectangle(bx + ew - 20.0, y + 6.0, bw - ew + 20.0, 12.0);
+        let _ = cr.fill();
+        if !narrow {
+            font(cr, LCARS_FONT, 16.0, false);
+            set(cr, BLACK);
+            for (i, l) in ["FOLDER", if write { "CHANGE" } else { "READ" }].iter().enumerate() {
+                cr.move_to(bx + 108.0 - text_w(cr, l), y + 44.0 + i as f64 * 20.0);
+                let _ = show_m(cr, l);
+            }
+        }
+        let x = bx + ew + 14.0;
+        let room = bw - ew - 26.0;
+        let what = if write { "CHANGE FILES IN" } else { "READ" };
+        font(cr, LCARS_FONT, 20.0, false);
+        set(cr, c);
+        let mut ty = y + 44.0;
+        if narrow {
+            cr.move_to(x, ty);
+            let _ = show_m(cr, &ellipsize(cr, &p.title, room));
+            ty += 24.0;
+            font(cr, LCARS_FONT, 16.0, false);
+            cr.move_to(x, ty);
+            let _ = show_m(cr, &ellipsize(cr, if write { "WANTS TO CHANGE A FOLDER" } else { "WANTS TO READ A FOLDER" }, room));
+        } else {
+            cr.move_to(x, ty);
+            let _ = show_m(cr, &ellipsize(cr, &format!("{} WANTS TO {what} A FOLDER", p.title), room));
+        }
+        ty += 24.0;
+        font(cr, MONO_FONT, if narrow { 13.0 } else { 15.0 }, false);
+        set(cr, TEXT);
+        cr.move_to(x, ty);
+        let dir = a["dir"].as_str().unwrap_or("");
+        let home = home().to_string_lossy().to_string();
+        let shown = dir.strip_prefix(&home).map(|r| format!("~{r}")).unwrap_or_else(|| dir.to_string());
+        let _ = show_m(cr, &ellipsize(cr, &shown, room));
+        let by2 = ty + 16.0;
+        if narrow {
+            self.prog_button(cr, x, by2, "DENY", RED, Hit::ProgFolder(0));
+            self.prog_button(cr, x, by2 + BTN_H + 8.0, "ALLOW ONCE", GREEN, Hit::ProgFolder(1));
+            self.prog_button(cr, x, by2 + 2.0 * (BTN_H + 8.0), "ALWAYS ALLOW", AMBER, Hit::ProgFolder(2));
+        } else {
+            let mut x2 = self.prog_button(cr, x, by2, "DENY", RED, Hit::ProgFolder(0)) + GUT;
+            x2 = self.prog_button(cr, x2, by2, "ALLOW ONCE", GREEN, Hit::ProgFolder(1)) + GUT;
+            self.prog_button(cr, x2, by2, "ALWAYS ALLOW", AMBER, Hit::ProgFolder(2));
+        }
+        let _ = cr.restore();
+        h * k
+    }
+
     fn prog_button(&self, cr: &Cr, x: f64, y: f64, label: &str, c: (f64, f64, f64), hit: Hit) -> f64 {
         font(cr, LCARS_FONT, 18.0, false);
         let w = text_w(cr, label) + 44.0;
@@ -784,8 +994,18 @@ impl App {
             ("KIND", format!("LCARS PROGRAM  ·  {}", spec_name().to_uppercase())),
             ("FROM", p.from.to_uppercase()),
             ("CODE", format!("SHA-256 {}…  ·  {} LINES  ·  {:.1} KB", &p.hash[..16].to_uppercase(), p.source.lines().count(), p.source.len() as f64 / 1024.0)),
-            ("REACHES", format!("ONLY ITS SENDER, {}", short_name(&p.from).to_uppercase())),
+            ("REACHES", format!("ONLY ITS SENDER, {}  ·  FOLDERS ONLY AS YOU ALLOW", short_name(&p.from).to_uppercase())),
         ];
+        // a bundle: what it carries
+        let files: Vec<String> = p.root.as_ref().map(|r| bundle_files(r)).unwrap_or_default();
+        let rows: Vec<(&str, String)> = if files.is_empty() {
+            rows.to_vec()
+        } else {
+            let mut r = rows.to_vec();
+            let size = fs::metadata(&p.path).map(|m| m.len()).unwrap_or(0) as f64 / 1024.0;
+            r.insert(3, ("BUNDLE", format!("{} FILES  ·  {:.0} KB  ·  {}", files.len(), size, files.join("  ").to_uppercase())));
+            r
+        };
         for (k, v) in rows {
             set(cr, DIM);
             cr.move_to(x, y);
@@ -1068,7 +1288,8 @@ impl App {
                 let _ = cr.paint();
                 cr.translate(x, y);
                 if let Some(ops) = f.canvases.get(&id) {
-                    replay(cr, ops);
+                    let root = self.viewer.as_ref().and_then(|v| v.prog.as_ref()).and_then(|p| p.root.clone());
+                    replay(cr, ops, &|path: &str| root.as_ref().and_then(|r| proghost::clean_rel(path.trim_start_matches('/')).ok().map(|rel| r.join(rel))).and_then(|p| self.image_natural(&p, 2048)));
                 }
                 let _ = cr.restore();
                 self.hit(x, y, w, h, Hit::ProgPtr(id, false));
@@ -1122,7 +1343,7 @@ impl App {
 }
 
 /// A canvas's recorded commands, onto cairo (its origin at the canvas's top left)
-fn replay(cr: &Cr, ops: &[Value]) {
+fn replay(cr: &Cr, ops: &[Value], image: &dyn Fn(&str) -> Option<cairo::ImageSurface>) {
     let mut fill = TEXT;
     let mut stroke = TEXT;
     let mut alpha = 1.0;
@@ -1248,6 +1469,18 @@ fn replay(cr: &Cr, ops: &[Value]) {
                 let _ = show_m(cr, s);
                 cr.new_path();
             }
+            // drawImage: a picture of its bundle, at its own size or scaled to w x h
+            "im" => {
+                let Some(img) = image(a.get(1).and_then(|v| v.as_str()).unwrap_or("")) else { continue };
+                let (iw, ih) = (img.width() as f64, img.height() as f64);
+                let (w, h) = (if n(4) > 0.0 { n(4) } else { iw }, if n(5) > 0.0 { n(5) } else { ih });
+                let _ = cr.save();
+                cr.translate(n(2), n(3));
+                cr.scale(w / iw.max(1.0), h / ih.max(1.0));
+                let _ = cr.set_source_surface(&img, 0.0, 0.0);
+                let _ = cr.paint_with_alpha(alpha);
+                let _ = cr.restore();
+            }
             _ => {}
         }
     }
@@ -1319,7 +1552,7 @@ mod tests {
         let surf = cairo::ImageSurface::create(cairo::Format::Rgb24, 40, 20).unwrap();
         let cr = Cr::new(&surf).unwrap();
         let ops = json!([["fs", "#ffffff"], ["bp"], ["r", 0, 0, 20, 20], ["f"], ["fs", "#000000"], ["fr", 30, 0, 5, 5]]);
-        replay(&cr, ops.as_array().unwrap());
+        replay(&cr, ops.as_array().unwrap(), &|_| None);
         drop(cr);
         let mut surf = surf;
         let stride = surf.stride() as usize;
@@ -1337,7 +1570,7 @@ lcars.app({ title: "T" }, (ui) => {
   ui.label(a + "/" + l, { id: "n" });
 });"#;
         let info = json!({"from": "agent.x", "allow": ["agent.x"], "limits": {}});
-        let mut e = Engine::new(src, "t.lcars.ts", &info).unwrap();
+        let mut e = Engine::new(src, "t.lcars.ts", &info, proghost::HostCfg { root: None, main: "t.lcars.ts".into(), slug: "test".into() }).unwrap();
         let count = |e: &mut Engine| {
             let f = e.eval("__rt.frame(0)").unwrap();
             let mut l = vec![];

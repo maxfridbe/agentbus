@@ -15,6 +15,7 @@ mod swipe;
 mod pdf;
 /// LCARS TypeScript programs an agent sends (specs/lcars-ts.md)
 mod prog;
+mod proghost;
 
 use std::fs;
 use std::path::PathBuf;
@@ -640,6 +641,8 @@ enum Hit {
     ProgModifySend,
     /// a program: a newer version of it came (the same name from its sender): open that one
     ProgUpdate,
+    /// the folder a program asks for: 0 deny, 1 allow once, 2 always allow
+    ProgFolder(u8),
     /// the viewer's controls
     ViewFont(f64),
     ViewCopy,
@@ -3147,6 +3150,7 @@ impl App {
             }
             Some(Hit::ProgModifySend) => self.prog_modify_send(),
             Some(Hit::ProgUpdate) => self.prog_update(),
+            Some(Hit::ProgFolder(c)) => self.prog_folder(c),
             Some(Hit::ViewForward) => self.forward_view(),
             Some(Hit::ForwardTo(target)) => self.forward_send(target),
             Some(Hit::ForwardClose) => {
@@ -7247,11 +7251,21 @@ impl App {
 
     /// A picture at most `max` px a side, decoded once and kept.
     fn image_max(&self, p: &PathBuf, max: u32) -> Option<ImageSurface> {
-        let key = PathBuf::from(format!("{}#{max}", p.display()));
+        self.image_sized(p, max, true)
+    }
+
+    /// A picture at its own size (made smaller only past `max` px a side): a program draws it as it is
+    fn image_natural(&self, p: &PathBuf, max: u32) -> Option<ImageSurface> {
+        self.image_sized(p, max, false)
+    }
+
+    fn image_sized(&self, p: &PathBuf, max: u32, fill: bool) -> Option<ImageSurface> {
+        let key = PathBuf::from(format!("{}#{max}{}", p.display(), if fill { "" } else { "n" }));
         if let Some(s) = self.images.borrow().get(&key) {
             return s.clone();
         }
-        let surf = image::open(p).ok().map(|i| i.thumbnail(max, max).to_rgba8()).and_then(|img| {
+        let fit = |i: image::DynamicImage| if fill || i.width() > max || i.height() > max { i.thumbnail(max, max) } else { i };
+        let surf = image::open(p).ok().map(|i| fit(i).to_rgba8()).and_then(|img| {
             let (w, h) = (img.width() as i32, img.height() as i32);
             let mut surf = ImageSurface::create(Format::ARgb32, w, h).ok()?;
             let stride = surf.stride() as usize;
@@ -7377,6 +7391,7 @@ impl App {
             || now.duration_since(self.chrome.2) < Duration::from_millis(520)
             || self.talk.is_some()
             || self.repeat.is_some()
+            || self.prog_sliding()
     }
 
     /// The hull's colour now: the selected agent's, eased in over half a second.
@@ -9633,6 +9648,12 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
             let cr = Cr::new(&surf).expect("cr");
             cr.scale(k as f64 * app.zoom, k as f64 * app.zoom);
             app.prog_snapshot(&cr);
+            // --ask-folder DIR: the strip asking for a folder (to change it), slid in
+            if let Some(dir) = std::env::args().position(|a| a == "--ask-folder").and_then(|j| std::env::args().nth(j + 1)) {
+                if let Some(p) = app.viewer.as_mut().and_then(|v| v.prog.as_mut()) {
+                    p.asks.push_back((serde_json::json!({"n": 1, "write": true, "dir": dir}), std::time::Instant::now() - Duration::from_secs(5)));
+                }
+            }
         }
         // --swipe WORDS: each drawn across the on-screen keyboard (through the pointer, as a hand would), what the line
         // got printed; --swipe-hold: the last one left mid-stroke (its trail shows)

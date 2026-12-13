@@ -21,6 +21,10 @@ xkeysym = "0.2"
 # LCARS programs (specs/lcars-ts.md), on every platform: Oxc compiles their TypeScript, Boa runs it
 oxc = { version = "=0.149.0", default-features = false, features = ["codegen", "transformer", "semantic"] }
 boa_engine = { version = "=0.21.1", default-features = false, features = ["jsvalue-enum"] }
+boa_gc = "=0.21.1"
+# a program's WebAssembly (interpreted, metered: vibe_irix's), and its bundle (a gzipped tar)
+wasmi = { version = "=1.1.0", default-features = false, features = ["std"] }
+flate2 = "1"
 
 # Linux: a Wayland overlay (layer shell) or window
 [target.'cfg(unix)'.dependencies]

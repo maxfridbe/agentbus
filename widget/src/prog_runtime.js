@@ -15,6 +15,10 @@ const __rt = (() => {
   let canvases = {};
   let logs = [];
   let outbox = [];
+  // folders asked for (lcars.files.open), waiting for the person
+  let asks = [];
+  const asking = new Map();
+  let nextAsk = 1;
   const pending = new Map();
   let nextPub = 1;
   const sent = [];
@@ -100,6 +104,8 @@ const __rt = (() => {
       measureText(t) { return { width: String(t).length * st.fontSize * (st.font === "mono" ? 0.6 : 0.45) }; },
       // LCARS: a rounded pill, filled
       pill(x, y, w, h) { push("pl", +x, +y, +w, +h); },
+      // a picture of its bundle (PNG, JPEG, WebP, GIF), at x,y; w,h: its size (else its own); sw,sh: its natural size
+      drawImage(path, x, y, w, h) { push("im", String(path), +x, +y, w === undefined ? -1 : +w, h === undefined ? -1 : +h); },
     };
     return { ctx, ops };
   }
@@ -213,6 +219,12 @@ const __rt = (() => {
         if (p) (e.ok ? p.res({ routed: true }) : p.rej(new Error(e.error || "nack")));
         break;
       }
+      case "folder": {
+        const a = asking.get(e.n);
+        asking.delete(e.n);
+        if (a) (e.ok ? a.res(folder(e.grant, e.dir, !!e.write)) : a.rej(new Error("not-allowed: " + a.path)));
+        break;
+      }
       case "message":
         // the agent answered: long operations are free again
         for (const [k, v] of busy) if (v.long) busy.delete(k);
@@ -232,6 +244,116 @@ const __rt = (() => {
     redraw() { wantFrame = true; },
     colors: ["amber", "orange", "lilac", "rose", "blue", "green", "red", "peach", "text", "dim"],
   };
+
+  // --- beyond drawing (the host: proghost.rs) --------------------------------------------------------------------
+  const host = (op, f) => JSON.parse(__lcarsHost(JSON.stringify(Object.assign({ op }, f))));
+  const bytesOut = (b) => Array.from(b instanceof ArrayBuffer ? new Uint8Array(b) : b);
+  const join = (dir, p) => (String(p).startsWith("/") ? String(p) : (dir ? dir + "/" : "") + String(p));
+
+  // a folder it may use: its own (lcars.files.data()), or one the person allowed
+  function folder(grant, dir, write) {
+    const op = (act, path, more) => host("fs", Object.assign({ grant, act, path: String(path || "") }, more));
+    return Object.freeze({
+      path: dir, write,
+      list: (p) => op("list", p),
+      exists: (p) => op("exists", p),
+      stat: (p) => op("stat", p),
+      readText: (p) => op("readText", p),
+      readBytes: (p) => new Uint8Array(op("read", p)),
+      writeText: (p, text) => op("writeText", p, { data: String(text) }),
+      appendText: (p, text) => op("append", p, { data: String(text) }),
+      writeBytes: (p, b) => op("write", p, { data: bytesOut(b) }),
+      mkdir: (p) => op("mkdir", p),
+      remove: (p) => op("remove", p),
+      rename: (p, to) => op("rename", p, { to: String(to) }),
+    });
+  }
+
+  // vibe_irix's WebAssembly: standalone modules, numbers in and out, memory copied
+  function wasmLoad(source, from) {
+    const req = (op, f) => JSON.parse(__wasmRequest(JSON.stringify(Object.assign({ op }, f))));
+    if (typeof source !== "string") source = bytesOut(source);
+    const m = req("load", { source, from: from || "" });
+    const id = m.id;
+    const exports = Object.create(null);
+    for (const [name, sig] of Object.entries(m.exports)) {
+      exports[name] = (...args) => {
+        const a = args.map((v, i) => {
+          if (sig.params[i] !== "I64") return v;
+          if (typeof v !== "bigint") throw new Error("use a BigInt for i64 arguments");
+          return String(v);
+        });
+        const r = req("call", { id, name, args: a }).map((v, i) => (sig.results[i] === "I64" ? BigInt(v) : v));
+        return r.length === 0 ? undefined : r.length === 1 ? r[0] : r;
+      };
+    }
+    return Object.freeze({
+      exports: Object.freeze(exports),
+      memory: Object.freeze({
+        read: (offset, length) => new Uint8Array(req("read", { id, offset, length })),
+        write: (offset, bytes) => req("write", { id, offset, bytes: bytesOut(bytes) }),
+        readString: (offset) => req("readString", { id, offset }),
+        writeString: (offset, text) => req("writeString", { id, offset, text: String(text) }),
+        grow: (pages) => req("grow", { id, pages }),
+      }),
+      close: () => req("close", { id }),
+    });
+  }
+
+  // the bundle's files, relative to the module asking (its __dirname)
+  function resourcesFor(dir) {
+    return Object.freeze({
+      text: (p) => host("asset", { path: String(p), from: dir, as: "text" }),
+      bytes: (p) => new Uint8Array(host("asset", { path: String(p), from: dir })),
+      readText(p) { return new Promise((res) => res(this.text(p))); },
+      readBytes(p) { return new Promise((res) => res(this.bytes(p))); },
+      list: () => host("assets", {}),
+    });
+  }
+  function wasmFor(dir) {
+    return Object.freeze({
+      load: (src) => wasmLoad(src, dir),
+      loadAsync: (src) => new Promise((res) => res(wasmLoad(src, dir))),
+    });
+  }
+
+  // require("./x.ts"): CommonJS modules of the bundle (module.exports), each run once
+  const mods = new Map();
+  function requireFrom(dir) {
+    return function require(path) {
+      const m = host("module", { path: String(path), from: dir });
+      if (mods.has(m.id)) return mods.get(m.id).exports;
+      const module = { exports: {} };
+      mods.set(m.id, module);
+      const fn = (0, eval)("(function (module, exports, require, __dirname, __filename, resources, wasm) {" + m.js + "\n})");
+      fn(module, module.exports, requireFrom(m.dir), m.dir, m.id, resourcesFor(m.dir), wasmFor(m.dir));
+      return module.exports;
+    };
+  }
+  globalThis.require = requireFrom("");
+  globalThis.resources = resourcesFor("");
+  globalThis.__dirname = "";
+  globalThis.module = { exports: {} };
+  globalThis.exports = globalThis.module.exports;
+
+  const files = Object.freeze({
+    // asks the person (a strip slides in); resolves a folder, or rejects not-allowed
+    open(path, o) {
+      const write = !!(o && o.write);
+      const n = nextAsk++;
+      const p = new Promise((res, rej) => asking.set(n, { res, rej, path: String(path) }));
+      asks.push({ n, path: String(path), write });
+      return p;
+    },
+    // its own folder, kept by its name: no asking
+    data: () => folder(0, "", true),
+  });
+  const settings = Object.freeze({
+    get: (k, d) => { const v = host("settings", {})[k]; return v === undefined ? d : v; },
+    set: (k, v) => { host("settings", { set: String(k), value: v === undefined ? null : v }); },
+    all: () => host("settings", {}),
+  });
+  Object.assign(globalThis.lcars, { wasm: wasmFor(""), resources: globalThis.resources, files, settings });
 
   globalThis.bus = {
     get info() { return JSON.parse(JSON.stringify(info)); },
@@ -271,9 +393,10 @@ const __rt = (() => {
       }
       clicks.clear();
       slides.clear();
-      const out = { title: String(opts.title || "PROGRAM"), root, canvases, animate: !!opts.animate || wantFrame, publish: outbox, logs, listens: typeof bus.onmessage === "function" };
+      const out = { title: String(opts.title || "PROGRAM"), root, canvases, animate: !!opts.animate || wantFrame, publish: outbox, asks, logs, listens: typeof bus.onmessage === "function" };
       wantFrame = false;
       outbox = [];
+      asks = [];
       logs = [];
       return JSON.stringify(out);
     },

@@ -12,7 +12,10 @@ kind itself, durably on the broker. An agent asked for "an interactive 3D foreca
 writes a program to that panel's own spec, and sends it. The panel runs it, and a button in it can talk back to the
 agent over the bus, with real RabbitMQ publish semantics and only to the targets the panel allows. The agent answers
 into the running program, and MODIFY sends it a change request from inside the program (see
-[what is built](docs/DESIGN-v2.md#5a-built-lcars-programs-in-the-panels)). Inboxes get stable
+[what is built](docs/DESIGN-v2.md#5a-built-lcars-programs-in-the-panels)). A program can come as a bundle (`NAME.lcars`,
+a gzipped tar) with its own modules, pictures and standalone WebAssembly; it keeps settings, and reaches a folder only
+after the person allows it, once or always, on a strip that slides up in the program ([the spec](widget/specs/lcars-ts.md),
+[an example](widget/examples/wasm-demo)). Inboxes get stable
 ids (the Codex thread, the Claude session) with renameable aliases, so a rename or a restart never loses a
 conversation.
 
