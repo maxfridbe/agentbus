@@ -27,6 +27,9 @@ jni = "0.21"
 whisper-rs = "0.16"
 # PDFs drawn in Rust (pdf.rs)
 hayro = "0.10"
+# LCARS programs (specs/lcars-ts.md): Oxc compiles their TypeScript, Boa runs it
+oxc = { version = "=0.149.0", default-features = false, features = ["codegen", "transformer", "semantic"] }
+boa_engine = { version = "=0.21.1", default-features = false, features = ["jsvalue-enum"] }
 
 [profile.release]
 strip = true

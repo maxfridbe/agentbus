@@ -1,7 +1,7 @@
 # agentbus v2: addresses, capabilities and programs
 
-> **Status:** programs (section 5) run in the desktop panel today, as the `lcars-ts` kind: see
-> [what is built](#5a-built-lcars-programs-in-the-desktop-panel). Addresses, aliases, sending by bindings,
+> **Status:** programs (section 5) run in every panel today (Linux, Windows, the phone), as the `lcars-ts` kind: see
+> [what is built](#5a-built-lcars-programs-in-the-panels). Addresses, aliases, sending by bindings,
 > receive kinds and specs on the broker (sections 1, 2 and 4) are built in the scripts and the panels; subagents
 > (section 3) are not yet. Hosts and ids below are made up.
 
@@ -153,7 +153,7 @@ bus.onmessage = (msg) => { … }       // messages correlated to this program (r
 - **Limits are known and enforced**: `bus.info.limits`, so a program can plan around them.
 - **Lifetime**: a program suspends when the person leaves it.
 
-## 5a. Built: LCARS programs in the desktop panel
+## 5a. Built: LCARS programs in the panels
 
 The first kind a panel runs is **`lcars-ts`** ([its spec](../widget/specs/lcars-ts.md)): one TypeScript file,
 `NAME.lcars.ts`, sent as a file. The panel compiles it (Oxc), runs it in its own JavaScript engine (Boa) on a thread of
@@ -181,8 +181,12 @@ In use it closes the loop: a person asked for a forecast, ran it, pressed its bu
 asked for four changes through MODIFY (day buttons and icons, perspective, an hourly graph), each back within minutes
 without leaving the panel. A fresh agent given only the spec wrote a working program on its first try.
 
-**Not yet:** the phone and Windows panels do not run programs; a program taller than the panel is cut off (no scroll,
-and the program cannot learn its size); the person's preferences are not given to agents (see the to-do).
+Every panel runs them: the same Oxc and Boa (pure Rust) in the Linux, Windows and phone builds, and each advertises
+`lcars-ts-…` with `pdf-…` and `file-…` beside the text, markdown and picture kinds. On the phone a finger drags in a
+canvas or slider as the mouse does, and the viewer takes the whole pane (the rail shut) so a program has the width.
+
+**Not yet:** a program taller than the panel is cut off (no scroll; a program learns its width only from a canvas's
+size, a frame late); the person's preferences are not given to agents (see the to-do).
 
 ## 6. Moving to v2
 

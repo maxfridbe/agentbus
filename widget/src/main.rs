@@ -14,7 +14,6 @@ mod md;
 mod swipe;
 mod pdf;
 /// LCARS TypeScript programs an agent sends (specs/lcars-ts.md)
-#[cfg(linux_desk)]
 mod prog;
 
 use std::fs;
@@ -628,24 +627,16 @@ enum Hit {
     MarkDone,
     MarkCancel,
     /// a program's button or toggle (its id); a canvas or slider it draws (its id, whether a slider)
-    #[cfg(linux_desk)]
     Prog(String),
-    #[cfg(linux_desk)]
     ProgPtr(String, bool),
     /// a program: run it (or again); trust its code and run it; show its source
-    #[cfg(linux_desk)]
     ProgRun,
-    #[cfg(linux_desk)]
     ProgTrust,
-    #[cfg(linux_desk)]
     ProgSource,
     /// a program: MODIFY (the line to say what to change, or away again); send the change asked for
-    #[cfg(linux_desk)]
     ProgModify,
-    #[cfg(linux_desk)]
     ProgModifySend,
     /// a program: a newer version of it came (the same name from its sender): open that one
-    #[cfg(linux_desk)]
     ProgUpdate,
     /// the viewer's controls
     ViewFont(f64),
@@ -1020,6 +1011,8 @@ enum Finger {
     Swipe,
     /// on the viewer's picture: pans it (zoomed in), pages a PDF (swiped across, as it fits); a second finger pinches
     Pan,
+    /// on a program's canvas or slider: down, each move and up go to the program (as the mouse's do)
+    Prog,
 }
 
 /// STT held: pw-record writing the microphone to the reader thread, which conditions it, keeps it and drives the trace
@@ -1576,7 +1569,6 @@ enum Msg {
     /// a PDF's page drawn: the PDF, its page, the picture
     PdfPage(PathBuf, usize, PathBuf),
     /// a program's frame (or why it stopped), by its run's id
-    #[cfg(linux_desk)]
     Prog(u64, Result<prog::Frame, String>),
     /// start again (an update is in place, or the bus was set up)
     #[cfg(api_bus)]
@@ -1702,21 +1694,12 @@ impl Entry {
 
 /// A program (NAME.lcars.ts), on the panels that run them
 fn is_program_file(p: &std::path::Path) -> bool {
-    #[cfg(linux_desk)]
-    return prog::is_program(p);
-    #[cfg(not(linux_desk))]
-    {
-        let _ = p;
-        false
-    }
+    prog::is_program(p)
 }
 
 /// The button a program is shown as
 fn program_title(p: &std::path::Path) -> String {
-    #[cfg(linux_desk)]
-    return prog::title_of(p);
-    #[cfg(not(linux_desk))]
-    p.file_name().map(|n| n.to_string_lossy().to_uppercase()).unwrap_or_default()
+    prog::title_of(p)
 }
 
 /// Two fingers on the viewer's picture (Fill coordinates): each finger's id and where it is; when the second came
@@ -1867,7 +1850,6 @@ struct Viewer {
     /// when closing started, duration, and `(ep, arm_p)` at that instant so closing reverses smoothly
     closing: Option<(std::time::Instant, f64, f64, f64)>,
     /// a program (NAME.lcars.ts): asking to run it, or running
-    #[cfg(linux_desk)]
     prog: Option<prog::ProgView>,
     /// a picture or a PDF's page: how far in (1: as fits), and moved by (px, from the centre)
     zoom: f64,
@@ -3019,31 +3001,24 @@ impl App {
             }
             Some(Hit::ViewImage) => {}
             Some(Hit::ViewClose) => self.close_viewer(),
-            #[cfg(linux_desk)]
             Some(h @ (Hit::Prog(_) | Hit::ProgPtr(..))) => {
                 if let Some((hx, hy, hw, hh, _)) = found {
                     self.prog_press(&h, (hx, hy, hw, hh), (dx, dy));
                 }
             }
-            #[cfg(linux_desk)]
             Some(Hit::ProgRun) => self.prog_run(),
-            #[cfg(linux_desk)]
             Some(Hit::ProgTrust) => {
                 if let Some(p) = self.viewer.as_ref().and_then(|v| v.prog.as_ref()) {
                     prog::trust(&p.hash);
                 }
                 self.prog_run();
             }
-            #[cfg(linux_desk)]
             Some(Hit::ProgSource) => self.prog_source(),
-            #[cfg(linux_desk)]
             Some(Hit::ProgModify) => {
                 let on = !self.prog_modifying();
                 self.prog_modify(on);
             }
-            #[cfg(linux_desk)]
             Some(Hit::ProgModifySend) => self.prog_modify_send(),
-            #[cfg(linux_desk)]
             Some(Hit::ProgUpdate) => self.prog_update(),
             Some(Hit::ViewForward) => self.forward_view(),
             Some(Hit::ForwardTo(target)) => self.forward_send(target),
@@ -3585,15 +3560,11 @@ impl App {
         let is_nav = self.viewer.is_some();
         let image = file.clone().filter(|f| is_image(f));
         // a program: not read as text; it waits to be run
-        #[cfg(linux_desk)]
         let prog = file.as_ref().filter(|f| prog::is_program(f)).and_then(|f| {
             let from = msg_idx.and_then(|i| self.cards().get(i).map(|c| c.from.clone())).unwrap_or_default();
             prog::ProgView::new(f, &from)
         });
-        #[cfg(linux_desk)]
         let is_prog = prog.is_some();
-        #[cfg(not(linux_desk))]
-        let is_prog = false;
         // a PDF: its pages drawn in Rust (hayro), shown as pictures are
         let pdf = file.as_ref().filter(|f| image.is_none() && !is_prog && pdf::is_pdf(f)).and_then(|f| pdf::pages(f).map(|n| (f.clone(), n, 0)));
         let mut other = false;
@@ -3632,11 +3603,10 @@ impl App {
                 (base.0 + (grey.0 - base.0) * k, base.1 + (grey.1 - base.1) * k, base.2 + (grey.2 - base.2) * k)
             })
         });
-        self.viewer = Some(Viewer { title, text, image, path: file, size: prev_size, scroll: 0.0, sel: None, dragging: false, msg_idx, origin: if is_nav { None } else { origin }, card_color, opened, closing: None, #[cfg(linux_desk)] prog, zoom: 1.0, pan: (0.0, 0.0), pdf, other, panning: None });
+        self.viewer = Some(Viewer { title, text, image, path: file, size: prev_size, scroll: 0.0, sel: None, dragging: false, msg_idx, origin: if is_nav { None } else { origin }, card_color, opened, closing: None, prog, zoom: 1.0, pan: (0.0, 0.0), pdf, other, panning: None });
         if self.viewer.as_ref().is_some_and(|v| v.pdf.is_some()) {
             self.pdf_show(0);
         }
-        #[cfg(linux_desk)]
         self.prog_open();
         self.needs_redraw = true;
     }
@@ -4014,7 +3984,6 @@ impl App {
     fn close_viewer(&mut self) {
         self.forward = None;
         // a program stops when it is closed
-        #[cfg(linux_desk)]
         if let Some(p) = self.viewer.as_mut().and_then(|v| v.prog.as_mut()) {
             p.run = None;
         }
@@ -4313,7 +4282,9 @@ impl App {
         // (a folded phone is narrower still)
         let rail = if w < 440.0 { self.rail_w.min(96.0) } else if narrow { self.rail_w.min(112.0) } else { self.rail_w };
         let rail_open = rail.min(w * 0.5).max(96.0);
-        let (sw, nh, sh, ro, ri) = (if self.live || self.naming.is_some() { RAIL_SHUT } else { rail_open }, 46.0, 34.0, 52.0, 30.0);
+        // a phone held upright: the viewer takes the whole pane (a program, a PDF want the width), the rail shut
+        let viewer_wide = w < 600.0 && self.viewer.is_some();
+        let (sw, nh, sh, ro, ri) = (if self.live || self.naming.is_some() || viewer_wide { RAIL_SHUT } else { rail_open }, 46.0, 34.0, 52.0, 30.0);
         self.fill_x.set(sw);
         // the navigation on the right: the geometry mirrored (the text in it upright); the Fill unmirrored below
         let mirror = mirrored();
@@ -4518,8 +4489,8 @@ impl App {
         prof("north");
         // ---- the west rail: the targets, as edge actions ----
         let targets = self.targets();
-        // (naming takes the Fill: the rail's buttons are put away, not greyed)
-        if !self.live && self.naming.is_none() {
+        // (naming, or a phone's viewer, takes the Fill: the rail's buttons are put away, not greyed)
+        if !self.live && self.naming.is_none() && !viewer_wide {
             // the first button sits right under the rail's label (structure) - the label clear above it
             let rail_top = nh + 26.0;
             let rail_bottom = h - sh - ri - 10.0;
@@ -5437,6 +5408,21 @@ impl App {
             }
             controls.push(("FORWARD".into(), Hit::ViewForward, GREEN));
         }
+        // a program's own actions first: on a narrow screen what does not fit is left off from the end
+        if let Some(p) = &v.prog {
+            if !p.from.is_empty() {
+                controls.push((if p.modify { "MODIFYING".into() } else { "MODIFY".into() }, Hit::ProgModify, ORANGE));
+            }
+            if p.run.is_some() {
+                controls.push(("SOURCE".into(), Hit::ProgSource, LILAC));
+                controls.push(("RESTART".into(), Hit::ProgRun, GREEN));
+            }
+        }
+        // a newer version of this program came: UPDATE, blinking as the panel's own (white / orange)
+        if self.prog_newer().is_some() {
+            let blink = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) / 500) % 2 == 0;
+            controls.push(("UPDATE".into(), Hit::ProgUpdate, if blink { TEXT } else { ORANGE }));
+        }
         if v.path.is_some() {
             // any file: open it in another app, save it, share it (the phone's share sheet; elsewhere FORWARD, on the
             // south arm, shares it to an inbox)
@@ -5456,22 +5442,6 @@ impl App {
             south.push((if v.zoom > 1.001 { format!("{}%", (v.zoom * 100.0).round()) } else { "FIT".into() }, Hit::ViewZoom(0), LILAC));
             south.push(("ZOOM -".into(), Hit::ViewZoom(-1), AMBER));
         }
-        #[cfg(linux_desk)]
-        if let Some(p) = &v.prog {
-            if !p.from.is_empty() {
-                controls.push((if p.modify { "MODIFYING".into() } else { "MODIFY".into() }, Hit::ProgModify, ORANGE));
-            }
-            if p.run.is_some() {
-                controls.push(("SOURCE".into(), Hit::ProgSource, LILAC));
-                controls.push(("RESTART".into(), Hit::ProgRun, GREEN));
-            }
-        }
-        // a newer version of this program came: UPDATE, blinking as the panel's own (white / orange)
-        #[cfg(linux_desk)]
-        if self.prog_newer().is_some() {
-            let blink = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) / 500) % 2 == 0;
-            controls.push(("UPDATE".into(), Hit::ProgUpdate, if blink { TEXT } else { ORANGE }));
-        }
         if v.text.is_some() {
             controls.push((if v.sel.is_some() { "COPY SELECTION".into() } else { "COPY ALL".into() }, Hit::ViewCopy, AMBER));
             controls.push(("A+".into(), Hit::ViewFont(1.0), BLUE));
@@ -5481,10 +5451,7 @@ impl App {
         let (bx, by, bw, bh);
         let mut anim_ep = 1.0;
         if lcars {
-            #[cfg(linux_desk)]
             let prog_what = v.prog.as_ref().map(|p| format!("LCARS PROGRAM  ·  {}  ·  {}", if p.run.is_some() { "RUNNING" } else if p.error.is_some() { "STOPPED" } else { "NOT RUN" }, &p.hash[..8].to_uppercase()));
-            #[cfg(not(linux_desk))]
-            let prog_what: Option<String> = None;
             let what = if let Some(w) = prog_what {
                 w
             } else if let Some((_, n, page)) = &v.pdf {
@@ -5589,6 +5556,10 @@ impl App {
                 if show_controls {
                     for (label, hit, color) in &controls {
                         let abw = text_w(cr, label) + 30.0;
+                        // what does not fit is left off (a phone), the title keeping a little room
+                        if x + abw > sx + sww - rail - ri_top - 70.0 {
+                            break;
+                        }
                         set(cr, BLACK);
                         cr.rectangle(x - GUT, sy, GUT, arm);
                         let _ = cr.fill();
@@ -5642,6 +5613,9 @@ impl App {
                 if show_controls {
                     for (label, hit, color) in &controls {
                         let abw = text_w(cr, label) + 30.0;
+                        if x - abw < sx + rail + ri_top + 70.0 {
+                            break;
+                        }
                         x -= abw;
                         set(cr, BLACK);
                         cr.rectangle(x + abw, sy, GUT, arm);
@@ -5779,12 +5753,8 @@ impl App {
         cr.rectangle(bx, by, bw, bh);
         cr.clip();
         self.hit_clip.set(Some((bx, by, bw, bh)));
-        #[cfg(linux_desk)]
         let is_prog = v.prog.is_some();
-        #[cfg(not(linux_desk))]
-        let is_prog = false;
         if is_prog {
-            #[cfg(linux_desk)]
             if let Some(p) = &v.prog {
                 if anim_ep > 0.9 {
                     self.paint_prog(cr, p, (bx, by, bw, bh));
@@ -6513,7 +6483,6 @@ impl App {
 
     fn send(&mut self) {
         // MODIFY open under a program: what is typed is the change asked for (Enter, SEND, the keyboard's own Enter)
-        #[cfg(linux_desk)]
         if self.prog_modifying() {
             return self.prog_modify_send();
         }
@@ -7543,7 +7512,6 @@ impl App {
             return self.cancel_naming();
         }
         // MODIFY: Enter sends the change asked for, Esc leaves it (the program stays)
-        #[cfg(linux_desk)]
         if self.prog_modifying() && !self.shift {
             match ev.keysym {
                 Keysym::Return | Keysym::KP_Enter => return self.prog_modify_send(),
@@ -7551,10 +7519,7 @@ impl App {
                 _ => {}
             }
         }
-        #[cfg(linux_desk)]
         let modifying = self.prog_modifying();
-        #[cfg(not(linux_desk))]
-        let modifying = false;
         // a picture or a PDF's page: + and - zoom, 0 fits, the arrows pan (as it fits: Left / Right page a PDF),
         // Page Up / Page Down page it
         if !modifying && !self.ctrl && self.viewer.as_ref().is_some_and(|v| v.image.is_some() || v.pdf.is_some()) {
@@ -8006,6 +7971,11 @@ impl App {
                     *drag = None;
                 }
             }
+            Finger::Prog => {
+                if let Some(p) = self.viewer.as_mut().and_then(|v| v.prog.as_mut()) {
+                    p.drag = None;
+                }
+            }
             _ => {}
         }
         self.repeat = None;
@@ -8060,6 +8030,13 @@ impl App {
                 }
             }
         }
+        // a program's canvas or slider: the finger drags in it
+        if let Some((hx, hy, hw, hh, h @ Hit::ProgPtr(..))) = self.hit_at(dx, dy) {
+            self.prog_press(&h, (hx, hy, hw, hh), (dx, dy));
+            self.finger = Some((id, pos, pos, Finger::Prog));
+            self.needs_redraw = true;
+            return;
+        }
         if self.swipe_starts(dx, dy) {
             self.swipe = Some(vec![(dx, dy)]);
             self.light(self.hit_at(dx, dy).map(|(hx, hy, hw, hh, _)| (hx, hy, hw, hh)));
@@ -8112,6 +8089,14 @@ impl App {
                 return;
             }
         }
+        if let Some((fid, _, last, Finger::Prog)) = self.finger {
+            if fid == id {
+                self.finger = None;
+                self.prog_drag((last.0 / self.zoom, last.1 / self.zoom), true);
+                self.needs_redraw = true;
+            }
+            return;
+        }
         let Some((fid, start, _, what)) = self.finger else { return };
         if fid != id {
             return;
@@ -8124,7 +8109,7 @@ impl App {
             }
             Finger::Talk => self.stop_talk(),
             Finger::Swipe => self.swipe_end(),
-            Finger::Pan => {}
+            Finger::Pan | Finger::Prog => {}
             Finger::Drag => self.light(None),
             Finger::Held => {
                 self.repeat = None;
@@ -8190,6 +8175,14 @@ impl App {
                 return;
             }
         }
+        if let Some((fid, start, _, Finger::Prog)) = self.finger {
+            if fid == id {
+                self.finger = Some((fid, start, pos, Finger::Prog));
+                self.prog_drag((pos.0 / self.zoom, pos.1 / self.zoom), false);
+                self.needs_redraw = true;
+            }
+            return;
+        }
         let Some((fid, start, last, what)) = self.finger else { return };
         if fid != id {
             return;
@@ -8206,6 +8199,7 @@ impl App {
             Finger::Talk => Finger::Talk,
             Finger::Held => Finger::Held,
             Finger::Pan => Finger::Pan,
+            Finger::Prog => Finger::Prog,
             Finger::Swipe => {
                 if let Some(p) = &mut self.swipe {
                     p.push((pos.0 / self.zoom, pos.1 / self.zoom));
@@ -8357,7 +8351,6 @@ impl App {
                 _ => {}
             }
         }
-        #[cfg(linux_desk)]
         match kind {
             Ptr::Motion if self.prog_drag((dx, dy), false) => {
                 self.needs_redraw = true;
@@ -8485,7 +8478,6 @@ impl App {
                 self.view_zoom_to(z * 1.2f64.powf(-notches), Some((self.fill_lx(dx), dy)));
             } else if self.viewer.is_some() {
                 let d = if value120 != 0 { value120 as f64 / 120.0 * 60.0 } else { absolute * 2.0 };
-                #[cfg(linux_desk)]
                 if self.prog_wheel((dx, dy), d) {
                     return cursor;
                 }
@@ -8582,13 +8574,14 @@ fn register_panel(space: &str) -> String {
 /// on the broker as spec.<kind>-<hash>). Programs only where they run (the desktop panel on Linux).
 fn receive_kinds() -> Vec<(String, &'static str)> {
     use sha2::Digest;
-    let mut specs: Vec<(&str, &'static str)> = vec![
+    let specs: Vec<(&str, &'static str)> = vec![
         ("text", include_str!("../specs/text.md")),
         ("markdown", include_str!("../specs/markdown.md")),
         ("image-common", include_str!("../specs/image-common.md")),
+        ("pdf", include_str!("../specs/pdf.md")),
+        ("file", include_str!("../specs/file.md")),
+        ("lcars-ts", prog::SPEC),
     ];
-    #[cfg(linux_desk)]
-    specs.push(("lcars-ts", prog::SPEC));
     specs
         .into_iter()
         .map(|(kind, text)| {
@@ -9180,9 +9173,7 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
             app.open_viewer("QWEN4-PORT · CLAUDE ON NODE1".into(), "**Status**: a message opened in full.".into(), None);
         }
         // --program FILE [--run]: a program as it arrives (asking to run), or running
-        #[cfg(linux_desk)]
         let prog_file = std::env::args().position(|a| a == "--program").and_then(|j| std::env::args().nth(j + 1)).map(PathBuf::from);
-        #[cfg(linux_desk)]
         if let Some(f) = &prog_file {
             app.selected = 1;
             app.open_viewer("AGENT.CLAUDE.LAPTOP.FORECASTER".into(), String::new(), Some(f.clone()));
@@ -9246,7 +9237,6 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
         app.focused = true;
         let c = if app.live { GREEN } else { app.target_color(app.selected) };
         app.chrome = (c, c, std::time::Instant::now() - Duration::from_secs(5));
-        #[cfg(linux_desk)]
         if prog_file.is_some() && std::env::args().any(|a| a == "--run") {
             let k = app.scale.max(1);
             let surf = ImageSurface::create(Format::ARgb32, app.width as i32 * k, app.height as i32 * k).expect("surface");
@@ -9517,7 +9507,6 @@ impl App {
             play(Snd::Denied);
             self.status = why;
         }
-        #[cfg(linux_desk)]
         Msg::Prog(id, f) => self.prog_frame(id, f),
         Msg::PdfPage(src, page, png) => {
             if let Some(v) = &mut self.viewer {
@@ -9593,7 +9582,6 @@ impl App {
             }
         }
         // an answer to the program running in the viewer: into the program (and kept with the messages)
-        #[cfg(linux_desk)]
         Msg::Reply(e) if self.prog_reply(&e) => {
             if e.space == current_space() {
                 self.reload_messages();
@@ -9821,7 +9809,8 @@ mod v2_tests {
     fn receive_kinds_are_named_by_their_spec() {
         let k = receive_kinds();
         assert!(k.iter().any(|(n, _)| n.starts_with("markdown-") && n.len() == "markdown-".len() + 4));
-        #[cfg(linux_desk)]
+        // every platform: programs, PDFs, any file
         assert!(k.iter().any(|(n, _)| *n == prog::spec_name()));
+        assert!(k.iter().any(|(n, _)| n.starts_with("pdf-")) && k.iter().any(|(n, _)| n.starts_with("file-")));
     }
 }
