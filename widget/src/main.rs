@@ -7237,10 +7237,33 @@ impl App {
         if self.me.is_empty() {
             return vec![];
         }
-        let path = inbox_dir(&current_space()).join(format!("{}.jsonl", self.me));
-        let text = fs::read_to_string(path).unwrap_or_default();
-        let mut v: Vec<Entry> = text.lines().rev().take(500).filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).map(|v| Entry::from_json(&v)).collect();
-        v.reverse();
+        let dir = inbox_dir(&current_space());
+        let read = |name: &str| -> Vec<Entry> {
+            let text = fs::read_to_string(dir.join(format!("{name}.jsonl"))).unwrap_or_default();
+            let mut v: Vec<Entry> = text.lines().rev().take(500).filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).map(|v| Entry::from_json(&v)).collect();
+            v.reverse();
+            v
+        };
+        let mut v = read(&self.me);
+        // v2 (panel.<host>.<id>): the panel's messages from before it had an id are in panel.<host>'s log - kept, as
+        // this panel's own, older than the new log's first
+        let parts: Vec<&str> = self.me.split('.').collect();
+        if parts.len() == 3 && parts[0] == "panel" {
+            let old_me = format!("panel.{}", parts[1]);
+            let first = v.first().map(|e| e.ts).unwrap_or(i64::MAX);
+            let mut old: Vec<Entry> = read(&old_me).into_iter().filter(|e| e.ts <= first).collect();
+            for e in &mut old {
+                if e.from == old_me {
+                    e.from = self.me.clone();
+                }
+                if e.to == old_me {
+                    e.to = self.me.clone();
+                }
+            }
+            old.extend(v);
+            let over = old.len().saturating_sub(500);
+            v = old.split_off(over);
+        }
         v
     }
 
