@@ -7,6 +7,10 @@ plugins {
 // which then fall back to the default debug signing.
 val sharedKeystore = findProperty("appKeystoreFile") as String?
 
+// The architectures build.sh built the panel's library for (its ABIS): one APK each
+val abis = (findProperty("appAbis") as String?)?.split(" ")?.filter { it.isNotBlank() }
+    ?: listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+
 android {
     namespace = "dev.agentbus.panel"
     compileSdk = 34
@@ -15,8 +19,6 @@ android {
         applicationId = "dev.agentbus.panel"
         minSdk = 26
         targetSdk = 34
-        // the panel's library (../../build.sh builds it): phones, and the emulator
-        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
         // Injected by build.sh from git (commit count / git describe);
         // the defaults only apply to builds outside the build system.
         versionCode = (findProperty("appVersionCode") as String?)?.toInt() ?: 1
@@ -45,6 +47,23 @@ android {
             if (sharedKeystore != null) {
                 signingConfig = signingConfigs.getByName("shared")
             }
+        }
+    }
+
+    // one APK per architecture (a phone downloads only its own library), not one carrying them all
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include(*abis.toTypedArray())
+            isUniversalApk = false
+        }
+    }
+
+    // the library compressed in the APK: about half the download (Android unpacks it once, on install)
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
         }
     }
 

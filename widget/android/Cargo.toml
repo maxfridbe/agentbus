@@ -34,3 +34,6 @@ boa_engine = { version = "=0.21.1", default-features = false, features = ["jsval
 [profile.release]
 strip = true
 opt-level = 3
+# smaller (a fifth to a third) at the same speed: the whole program optimised together, in one unit
+lto = true
+codegen-units = 1

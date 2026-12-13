@@ -143,6 +143,8 @@ for app in "${APPS[@]}"; do
     fi
 
     echo "==> Building $app ($BUILD_TASK)"
+    # (APKs of an earlier build would be copied out as this one's)
+    rm -rf "$dir/app/build/outputs/apk"
     # ORG_GRADLE_PROJECT_* env vars become Gradle project properties.
     "$ENGINE" run --rm \
         -v "$(pwd)/$dir:/workspace$ZFLAG" \
@@ -150,6 +152,7 @@ for app in "${APPS[@]}"; do
         -v "$KEYSTORE_FILE:/keystore.jks$ZFLAG" \
         -e "ORG_GRADLE_PROJECT_appVersionCode=$VERSION_CODE" \
         -e "ORG_GRADLE_PROJECT_appVersionName=$VERSION_NAME" \
+        -e "ORG_GRADLE_PROJECT_appAbis=$ABIS" \
         -e "ORG_GRADLE_PROJECT_appKeystoreFile=/keystore.jks" \
         -e "ORG_GRADLE_PROJECT_appKeystorePassword=$storePassword" \
         -e "ORG_GRADLE_PROJECT_appKeyAlias=$keyAlias" \
@@ -161,7 +164,7 @@ for app in "${APPS[@]}"; do
     found=0
     while IFS= read -r apk; do
         found=1
-        # app-debug.apk -> <app>-<version>-debug.apk
+        # app-arm64-v8a-release.apk -> <app>-<version>-arm64-v8a-release.apk
         cp -v "$apk" "output/$app/${app}-${VERSION_NAME}-$(basename "$apk" | sed 's/^app-//')"
     done < <(find "$dir" -path '*/build/outputs/apk/*' -name '*.apk')
     if [ "$found" = "0" ]; then

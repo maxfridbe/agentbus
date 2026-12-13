@@ -9,7 +9,7 @@ The phone must reach the nodes' management port (15672): the same LAN, or Tailsc
 
 ## Download
 
-Each [release](https://github.com/maxfridbe/agentbus/releases) has `agentbus-android.apk`.
+Each [release](https://github.com/maxfridbe/agentbus/releases) has `agentbus-android.apk` (64-bit ARM) and `agentbus-android-armv7.apk` (32-bit ARM).
 
 ## Build
 
