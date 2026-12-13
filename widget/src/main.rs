@@ -610,6 +610,8 @@ enum Hit {
     /// menu: show/hide offline agents older than N days
     HideOffline(bool),
     OfflineDays(u32),
+    /// menu: how many days the bus keeps this panel's inbox while it is closed or offline
+    KeepDays(u32),
     /// send what is typed (the SEND button)
     Send,
     /// QA: open the pane to file a bug; take a screenshot; drop an attached file; file it; cancel; read a report
@@ -1134,6 +1136,28 @@ static OFFLINE_DAYS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 
 const OFFLINE_DAY_STEPS: &[u32] = &[1, 3, 7, 14, 30, 90];
 
+/// INBOX KEPT: the days the bus keeps this panel's inbox unread (closed, asleep, offline), messages waiting in it
+static KEEP_DAYS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(7);
+const KEEP_DAY_STEPS: &[u32] = &[1, 2, 3, 7, 14, 30];
+
+fn keep_days() -> u32 {
+    KEEP_DAYS.load(Ordering::Relaxed).clamp(1, 30)
+}
+
+fn keep_days_step(up: bool) -> u32 {
+    let now = keep_days();
+    if up {
+        KEEP_DAY_STEPS.iter().copied().find(|&d| d > now).unwrap_or(*KEEP_DAY_STEPS.last().unwrap())
+    } else {
+        KEEP_DAY_STEPS.iter().rev().copied().find(|&d| d < now).unwrap_or(KEEP_DAY_STEPS[0])
+    }
+}
+
+fn load_keep_days() -> u32 {
+    let v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    v["keep_days"].as_u64().map(|d| (d as u32).clamp(1, 30)).unwrap_or(7)
+}
+
 fn offline_days_step(up: bool) -> u32 {
     let now = OFFLINE_DAYS.load(Ordering::Relaxed);
     if up {
@@ -1534,7 +1558,7 @@ fn save_settings(theme: Theme, zoom: f64, pinned: bool) {
     if !old.is_object() {
         old = serde_json::json!({});
     }
-    let v = serde_json::json!({"theme": if theme == Theme::Dark { "dark" } else { "lcars" }, "zoom": (zoom * 100.0).round() / 100.0, "pinned": pinned, "rail": load_rail(), "name": load_name(), "font": load_font(), "mirror": mirrored(), "sounds": SOUNDS_ON.load(Ordering::Relaxed), "sfx_volume": SFX_VOL.load(Ordering::Relaxed), "hide_offline": HIDE_OFFLINE.load(Ordering::Relaxed), "offline_days": OFFLINE_DAYS.load(Ordering::Relaxed), "space": current_space()});
+    let v = serde_json::json!({"theme": if theme == Theme::Dark { "dark" } else { "lcars" }, "zoom": (zoom * 100.0).round() / 100.0, "pinned": pinned, "rail": load_rail(), "name": load_name(), "font": load_font(), "mirror": mirrored(), "sounds": SOUNDS_ON.load(Ordering::Relaxed), "sfx_volume": SFX_VOL.load(Ordering::Relaxed), "hide_offline": HIDE_OFFLINE.load(Ordering::Relaxed), "offline_days": OFFLINE_DAYS.load(Ordering::Relaxed), "keep_days": keep_days(), "space": current_space()});
     if let (Some(o), Some(n)) = (old.as_object_mut(), v.as_object()) {
         for (k, x) in n {
             o.insert(k.clone(), x.clone());
@@ -2951,6 +2975,16 @@ impl App {
                 } else {
                     "showing all offline agents".into()
                 };
+            }
+            Some(Hit::KeepDays(d)) => {
+                if d != keep_days() {
+                    KEEP_DAYS.store(d.clamp(1, 30), Ordering::Relaxed);
+                    save_settings(self.theme, self.zoom, self.pinned);
+                    // the inbox declared again for the new length (made anew: what waits in it is kept)
+                    std::thread::spawn(rekeep_panel);
+                }
+                self.menu_open = true;
+                self.status = format!("the bus keeps this panel's inbox {d} day{} while it is closed or offline", if d == 1 { "" } else { "s" });
             }
             Some(Hit::OfflineDays(d)) => {
                 OFFLINE_DAYS.store(d, Ordering::Relaxed);
@@ -5162,6 +5196,14 @@ impl App {
                     ]
                 },
             ),
+            ("INBOX KEPT", {
+                let d = keep_days();
+                vec![
+                    ("DAYS  -".into(), Hit::KeepDays(keep_days_step(false)), false),
+                    (format!("{d}D OFFLINE"), Hit::KeepDays(d), false),
+                    ("DAYS  +".into(), Hit::KeepDays(keep_days_step(true)), false),
+                ]
+            }),
             ("ANDROID INPUT", {
                 let on = ANDROID_INPUT.load(Ordering::Relaxed);
                 vec![("ON".into(), Hit::AndroidInput(true), on), ("OFF".into(), Hit::AndroidInput(false), !on)]
@@ -6362,6 +6404,8 @@ impl App {
             (if HIDE_OFFLINE.load(Ordering::Relaxed) { format!("HIDE OFFLINE > {}D: ON", OFFLINE_DAYS.load(Ordering::Relaxed)) } else { "HIDE OFFLINE: OFF".into() }, Hit::HideOffline(!HIDE_OFFLINE.load(Ordering::Relaxed)), HIDE_OFFLINE.load(Ordering::Relaxed)),
             ("OFFLINE DAYS  -".to_string(), Hit::OfflineDays(offline_days_step(false)), false),
             (format!("OFFLINE DAYS  + ({}D)", OFFLINE_DAYS.load(Ordering::Relaxed)), Hit::OfflineDays(offline_days_step(true)), false),
+            ("INBOX KEPT  -".to_string(), Hit::KeepDays(keep_days_step(false)), false),
+            (format!("INBOX KEPT  + ({}D)", keep_days()), Hit::KeepDays(keep_days_step(true)), false),
         ])
         .chain([("VOLUME  -".to_string(), Hit::SfxVol(sfx_step(false)), false), (format!("VOLUME  + ({}%)", SFX_VOL.load(Ordering::Relaxed)), Hit::SfxVol(sfx_step(true)), false)])
         .chain(std::iter::once(("CLOSE PANEL".to_string(), Hit::Close, false)))
@@ -8554,6 +8598,11 @@ fn register_panel(space: &str) -> String {
     }
     // v2: its queue panel.<host>.<id>, called by its name; what it can receive (each kind's spec on the broker)
     let mut args: Vec<String> = vec!["--name".into(), panel_queue(), "--alias".into(), panel_alias(), "--kind".into(), "user".into(), "--pid".into(), std::process::id().to_string()];
+    // kept while the panel is closed (INBOX KEPT), where the bus's scripts know how
+    if fs::read_to_string(home().join("Scripts/register.sh")).is_ok_and(|t| t.contains("--keep-days)")) {
+        args.push("--keep-days".into());
+        args.push(keep_days().to_string());
+    }
     for (kind, file) in receive_specs() {
         args.push("--receive".into());
         args.push(format!("{kind}={}", file.display()));
@@ -8631,6 +8680,34 @@ fn publish_kind(space: &str, target: &str, what: &std::ffi::OsStr, from: &str, k
 #[cfg(api_bus)]
 fn register_panel(space: &str) -> String {
     winbus::register(space)
+}
+
+/// INBOX KEPT changed: the panel's inbox declared again for the new length
+#[cfg(api_bus)]
+fn rekeep_panel() {
+    winbus::rekeep();
+}
+
+/// INBOX KEPT changed: in each space, the panel's listener stopped and its inbox registered again (register.sh moves
+/// what waits in it to the inbox made anew); the inbox file, watched by name, is the same
+#[cfg(linux_desk)]
+fn rekeep_panel() {
+    let name = panel_queue();
+    for sp in configured_spaces() {
+        let pidfile = inbox_dir(&sp).join(format!("listener-{name}.pid"));
+        let Some(pid) = fs::read_to_string(&pidfile).ok().and_then(|t| t.trim().parse::<i32>().ok()) else { continue };
+        let _ = Command::new("kill").arg(pid.to_string()).status();
+        // (its connection closed: the queue has no reader, so it is taken over)
+        for _ in 0..30 {
+            if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = fs::remove_file(&pidfile);
+        let _ = register_panel(&sp);
+    }
 }
 
 /// A desktop notification (the freedesktop one, through notify-send): who replied, and what.
@@ -8844,6 +8921,7 @@ fn main() -> anyhow::Result<()> {
     SFX_VOL.store(load_sfx_vol(), Ordering::Relaxed);
     HIDE_OFFLINE.store(load_hide_offline(), Ordering::Relaxed);
     OFFLINE_DAYS.store(load_offline_days(), Ordering::Relaxed);
+    KEEP_DAYS.store(load_keep_days(), Ordering::Relaxed);
     // --health: the bus's health (what the menu shows) as markdown, printed
     if std::env::args().any(|a| a == "--health") {
         let h = health(&current_space());

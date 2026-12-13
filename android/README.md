@@ -43,5 +43,5 @@ Tapping the line opens the panel's keyboard; with MENU, **ANDROID INPUT** ON it 
 what is open, then puts the app in the background.
 
 The app keeps the connection with a quiet notification; its *Disconnect* takes the phone off the bus. Android may still
-delay it in deep sleep: the broker holds the phone's messages for an hour, and allowing the app unrestricted battery use
+delay it in deep sleep: the broker holds the phone's messages for the days its menu's INBOX KEPT says (7 at first), and allowing the app unrestricted battery use
 helps.

@@ -81,10 +81,36 @@ fn sign(key: &str, ts: &str, routing_key: &str, body: &[u8]) -> String {
 /// A queue of ours, bound to the exchange by `binding` (and, for the panel's inbox, by its alias and what it receives)
 fn declare(space: &str, name: &str, binding: &str) -> Result<(), String> {
     let vh = space_vhost(space);
-    // (a phone sleeps: its inbox is kept an hour unread, not two minutes)
-    let expires = if cfg!(droid) && name.starts_with("panel.") { 3_600_000 } else { 120_000 };
+    // the panel's own inbox is kept while it is closed or offline, the days its menu says (INBOX KEPT), so what is sent
+    // then waits for it; anything else of ours (the live tap) two minutes unread
+    let own = name == binding && name == super::panel_queue();
+    let expires: u64 = if own { super::keep_days() as u64 * 86_400_000 } else { 120_000 };
     let args = serde_json::json!({"x-expires": expires, "x-queue-type": "classic", "agent-host": host_label(), "agent-dir": home().display().to_string(), "agent-kind": "user"});
-    api(space, "PUT", &format!("/queues/{vh}/{name}"), Some(&serde_json::json!({"durable": true, "auto_delete": false, "arguments": args})))?;
+    let body = serde_json::json!({"durable": true, "auto_delete": false, "arguments": args});
+    if api(space, "PUT", &format!("/queues/{vh}/{name}"), Some(&body)).is_err() {
+        // there already, kept for another length: RabbitMQ will not change that, so it is made anew - what waits in it
+        // taken into the inbox first
+        let q = api(space, "GET", &format!("/queues/{vh}/{name}"), None)?;
+        if q["arguments"]["x-expires"].as_u64() == Some(expires) {
+            return Err(format!("{name} could not be declared"));
+        }
+        if own {
+            let log = inbox_dir(space).join(format!("{name}.jsonl"));
+            let ask = serde_json::json!({"count": 200, "ackmode": "ack_requeue_false", "encoding": "auto"});
+            for _ in 0..50 {
+                let got = api(space, "POST", &format!("/queues/{vh}/{name}/get"), Some(&ask))?;
+                let ms = got.as_array().cloned().unwrap_or_default();
+                for m in &ms {
+                    take(space, m, &log);
+                }
+                if ms.is_empty() {
+                    break;
+                }
+            }
+        }
+        api(space, "DELETE", &format!("/queues/{vh}/{name}"), None)?;
+        api(space, "PUT", &format!("/queues/{vh}/{name}"), Some(&body))?;
+    }
     api(space, "POST", &format!("/bindings/{vh}/e/agents/q/{name}"), Some(&serde_json::json!({"routing_key": binding})))?;
     // v2: the panel's own inbox is called by its host's name and says what it can receive (each spec kept on the broker)
     if name == binding && name.starts_with("panel.") {
@@ -203,10 +229,21 @@ pub(crate) fn tap(space: &str) -> Option<Poller> {
     Some(Poller(stop))
 }
 
-/// The panel's queues go with it
+/// The panel's queues go with it, but for its inbox: that is kept (INBOX KEPT) for what is sent while it is closed
 pub(crate) fn unregister() {
     for (sp, vh, name) in MINE.lock().unwrap().drain(..) {
-        let _ = api(&sp, "DELETE", &format!("/queues/{vh}/{name}"), None);
+        if name != super::panel_queue() {
+            let _ = api(&sp, "DELETE", &format!("/queues/{vh}/{name}"), None);
+        }
+    }
+}
+
+/// INBOX KEPT changed: the panel's inbox declared again for the new length, in every space it is registered in
+pub(crate) fn rekeep() {
+    let own = super::panel_queue();
+    let spaces: Vec<String> = MINE.lock().unwrap().iter().filter(|(_, _, n)| *n == own).map(|(s, _, _)| s.clone()).collect();
+    for sp in spaces {
+        let _ = declare(&sp, &own, &own);
     }
 }
 

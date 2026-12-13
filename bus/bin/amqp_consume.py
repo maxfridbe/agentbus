@@ -225,8 +225,10 @@ def table(d):
         out += shortstr(k)
         if isinstance(v, bool):
             out += b"t" + struct.pack("B", 1 if v else 0)
-        elif isinstance(v, int):
+        elif isinstance(v, int) and -2**31 <= v < 2**31:
             out += b"I" + struct.pack(">i", v)
+        elif isinstance(v, int):
+            out += b"l" + struct.pack(">q", v)
         elif isinstance(v, dict):
             out += b"F" + table(v)
         else:
@@ -375,6 +377,7 @@ def alive(pid):
 # rename.sh writes the new alias to alias-<name> and sends SIGUSR1: the listener moves the binding (an exclusive queue
 # is bound only by the connection that owns it)
 _realias = [False]
+_prev_pidfile = [None]
 
 
 def _on_usr1(signum, frame):
@@ -405,8 +408,13 @@ def consume(name, pid, key, log, ready, bind=None):
         alias = os.environ.get("AGENT_ALIAS", "")
     if alias:
         args["agent-alias"] = alias
-    # queue.declare: not passive, not durable, exclusive, auto-delete; then bind it by its own name, then consume
-    c.method(1, 50, 10, struct.pack(">H", 0) + shortstr(name) + bytes([0b00001100]) + table(args))
+    # queue.declare: not passive, not durable, exclusive, auto-delete; then bind it by its own name, then consume.
+    # A panel's inbox kept while it is closed (register.sh --keep-days): durable, not exclusive, gone only after
+    # that long unread (x-expires), so what is sent while it is offline waits for it
+    keep = 0 if bind else int(os.environ.get("AGENT_KEEP_MS", "0") or 0)
+    if keep > 0:
+        args.update({"x-expires": keep, "x-queue-type": "classic"})
+    c.method(1, 50, 10, struct.pack(">H", 0) + shortstr(name) + bytes([0b00000010 if keep > 0 else 0b00001100]) + table(args))
     c.expect(50, 11)
     c.method(1, 50, 20, struct.pack(">H", 0) + shortstr(name) + shortstr(EXCHANGE) + shortstr(bind or name) + b"\x00" + table({}))
     c.expect(50, 21)
@@ -418,8 +426,20 @@ def consume(name, pid, key, log, ready, bind=None):
     for k in ([] if bind else os.environ.get("AGENT_RECEIVE", "").split()):
         c.method(1, 50, 20, struct.pack(">H", 0) + shortstr(name) + shortstr(EXCHANGE) + shortstr(f"{name}.receive.{k}") + b"\x00" + table({}))
         c.expect(50, 21)
-    c.method(1, 60, 20, struct.pack(">H", 0) + shortstr(name) + shortstr("inbox") + b"\x00" + table({}))  # basic.consume, acked
-    c.expect(60, 21)
+    # basic.consume, acked; a kept inbox's (not exclusive) the one reader it may have: a second listener is refused
+    c.method(1, 60, 20, struct.pack(">H", 0) + shortstr(name) + shortstr("inbox") + (b"\x04" if keep > 0 else b"\x00") + table({}))
+    try:
+        c.expect(60, 21)
+    except IOError as e:
+        if keep > 0 and " 403 " in str(e):
+            # gone at once, touching nothing: the files beside the inbox are the live listener's
+            if _prev_pidfile[0] is not None:
+                open(os.path.join(INBOX, "listener-" + name + ".pid"), "w").write(_prev_pidfile[0])
+            open(ready, "w").write("refused\n")
+            with open(os.path.join(INBOX, "listener.log"), "a") as f:
+                f.write(time.strftime("%Y-%m-%dT%H:%M:%S%z") + f" {name}: already has a live inbox ({e}); not listening\n")
+            os._exit(3)
+        raise
     # channel 2 asks every 30 s whether the inbox is still there (passive declare): a node lost with the queue on it
     # may leave this consumer connected to nothing, without a basic.cancel; a 404 closes channel 2 and we redeclare
     c.method(2, 20, 10, shortstr(""))
@@ -553,6 +573,10 @@ def main():
     log = os.path.join(INBOX, name + ".jsonl")
     ready = os.path.join(INBOX, "ready-" + name)
     pidfile = os.path.join(INBOX, "listener-" + name + ".pid")
+    try:  # (put back if this one is refused: a kept inbox's live listener has it)
+        _prev_pidfile[0] = open(pidfile).read()
+    except OSError:
+        pass
     open(pidfile, "w").write(str(os.getpid()))
     open(log, "a").close()
     try:

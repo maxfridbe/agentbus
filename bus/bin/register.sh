@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # register.sh [FRIENDLY-NAME] [--kind claude|codex|agy|...] [--pid AGENT_PID] [--thread ID] [--id ID]
-#             [--foreground] [--name EXACT.QUEUE --alias NAME] [--receive KIND-HASH=SPECFILE ...]
+#             [--foreground] [--name EXACT.QUEUE --alias NAME] [--receive KIND-HASH=SPECFILE ...] [--keep-days N]
 #
 # Give the calling agent an inbox on the agent bus (v2): the queue agent.<kind>.<host>.<id>, bound by its id and by its
 # alias, agent.<kind>.<host>.<id>.alias.<friendly-name>. The id is the conversation's own (--id: Claude Code's session,
@@ -18,10 +18,12 @@
 # CODEX_THREAD_ID). An id that already has a live listener is refused. Messages are data: the listener never runs them.
 # --receive (a panel): a kind it accepts, bound as <queue>.receive.<kind-hash>; its spec is kept on the broker as the
 # empty durable queue spec.<kind-hash> (its arguments: the spec), readable by anyone (specs.sh).
+# --keep-days N (a panel): its inbox outlives its listener, kept N days unread (x-expires) so messages sent while it is
+# closed or offline wait for it. A different N than the queue has: what waits in it is moved to the queue made anew.
 set -euo pipefail
 . "$(dirname "$(readlink -f "$0")")/rmq_lib.sh"
 
-friendly="" kind="" agent_pid="" fg=0 exact="" thread="" previous="" id="" alias="" receive=()
+friendly="" kind="" agent_pid="" fg=0 exact="" thread="" previous="" id="" alias="" receive=() keep_days=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --name) exact="$2"; shift 2 ;;
@@ -32,6 +34,7 @@ while [ $# -gt 0 ]; do
     --id) id="$2"; shift 2 ;;
     --alias) alias="$2"; shift 2 ;;
     --receive) receive+=("$2"); shift 2 ;;
+    --keep-days) keep_days="$(printf '%s' "$2" | tr -dc '0-9')"; shift 2 ;;
     --foreground) fg=1; shift ;;
     -h | --help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) friendly="$1"; shift ;;
@@ -65,7 +68,27 @@ if [ -n "$exact" ]; then
   name="$exact"
 fi
 # an id is one inbox: one with a live listener is not taken over (a subagent of the same session, a second panel)
-if rmq_inboxes 2>/dev/null | grep -qx "$name"; then echo "register: $name already has a live inbox" >&2; exit 3; fi
+keep_ms=0; [ -n "$keep_days" ] && [ "$keep_days" -gt 0 ] && keep_ms=$((keep_days * 86400000))
+held=""
+if [ "$keep_ms" -gt 0 ]; then
+  # a kept inbox stays while nobody reads it: live only with a listener on it
+  qinfo="$(rmq_api GET "/queues/$RMQ_VHOST/$(jq -rn --arg n "$name" '$n|@uri')" 2>/dev/null || true)"
+  if [ -n "$qinfo" ] && jq -e '.name' >/dev/null 2>&1 <<<"$qinfo"; then
+    [ "$(jq -r '.consumers // 0' <<<"$qinfo")" -gt 0 ] && { echo "register: $name already has a live inbox" >&2; exit 3; }
+    # kept for another length (or not kept): RabbitMQ will not change it, so it is made anew - its waiting messages
+    # taken first and given back to the new one, as they were sent (still signed)
+    if [ "$(jq -r '.arguments["x-expires"] // 0' <<<"$qinfo")" != "$keep_ms" ] || [ "$(jq -r '.durable' <<<"$qinfo")" != true ]; then
+      held="$(mktemp)"
+      qp="/queues/$RMQ_VHOST/$(jq -rn --arg n "$name" '$n|@uri')"
+      while :; do
+        got="$(rmq_api POST "$qp/get" '{"count": 200, "ackmode": "ack_requeue_false", "encoding": "auto"}' 2>/dev/null || echo '[]')"
+        jq -c '.[]' <<<"$got" >> "$held" 2>/dev/null || break
+        [ "$(jq 'length' <<<"$got" 2>/dev/null || echo 0)" -gt 0 ] || break
+      done
+      rmq_api DELETE "$qp" >/dev/null 2>&1 || true
+    fi
+  fi
+elif rmq_inboxes 2>/dev/null | grep -qx "$name"; then echo "register: $name already has a live inbox" >&2; exit 3; fi
 
 mkdir -p "$RMQ_INBOX_DIR"
 echo "$name" > "$RMQ_INBOX_DIR/$reg"
@@ -85,7 +108,7 @@ for r in "${receive[@]}"; do
     '{durable: true, auto_delete: false, arguments: {"x-expires": 2592000000, "x-max-length": 0, spec: $spec, "spec-sha256": $sha}}')" >/dev/null 2>&1 || true
   kinds="$kinds $k"
 done
-export AGENT_REG="$reg" AGENT_KEY="$key" AGENT_PREVIOUS="$previous" AGENT_ALIAS="$alias" AGENT_RECEIVE="${kinds# }"
+export AGENT_REG="$reg" AGENT_KEY="$key" AGENT_PREVIOUS="$previous" AGENT_ALIAS="$alias" AGENT_RECEIVE="${kinds# }" AGENT_KEEP_MS="$keep_ms"
 : >> "$RMQ_INBOX_DIR/$name.jsonl"
 
 # pushed: one AMQP connection holding an exclusive queue the broker delivers to (amqp_consume.py); the queue goes when
@@ -99,6 +122,18 @@ if command -v python3 >/dev/null 2>&1; then
   ( AGENT_DIR="$dir" AGENT_KIND="$kind" setsid python3 "$RMQ_DIR/bin/amqp_consume.py" "$name" "$agent_pid" </dev/null >/dev/null 2>>"$RMQ_INBOX_DIR/listener.log" & )
   for _ in $(seq 1 150); do [ -f "$RMQ_INBOX_DIR/ready-$name" ] && break; sleep 0.1; done
   [ -f "$RMQ_INBOX_DIR/ready-$name" ] || { echo "register: the inbox did not come up (see $RMQ_INBOX_DIR/listener.log)" >&2; exit 1; }
+  # (a kept inbox with a reader already: its listener refused, and gone)
+  if [ "$(cat "$RMQ_INBOX_DIR/ready-$name" 2>/dev/null)" = refused ]; then
+    echo "register: $name already has a live inbox" >&2; exit 3
+  fi
+  # the messages that waited in the inbox it replaced, published again by the keys they came by (it is bound by them)
+  if [ -n "$held" ]; then
+    while IFS= read -r m; do
+      [ -n "$m" ] || continue
+      rmq_api POST "/exchanges/$RMQ_VHOST/$RMQ_EXCHANGE/publish" "$(jq -c '{properties: .properties, routing_key: .routing_key, payload: .payload, payload_encoding: .payload_encoding}' <<<"$m")" >/dev/null 2>&1 || true
+    done < "$held"
+    rm -f "$held"
+  fi
   # a Codex conversation in a shared app-server: woken when a message comes (codex queue --resume), by a bridge that
   # lives as long as this inbox's listener (codex_wake.py)
   codex_bin="$HOME/.local/bin/codex"; [ -x "$codex_bin" ] || codex_bin="$(type -P codex || true)"

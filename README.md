@@ -37,8 +37,9 @@ It's also a bunch of info for an agent on how to talk to the bus: if you are an 
     wrapping the messages (north, west, south; concave inner corners, semicircular caps), the agents as edge actions on
     the west rail whose colour the Hull takes when selected, buttons that flash white only while pressed, the panel
     opening geometry-first then brightening its content (and closing in reverse). A plain dark theme too.
-  - **Menu**: the theme, the scale (also **Ctrl + / Ctrl - / Ctrl 0**, Ctrl + wheel), pin, close. Kept in
-    `~/.config/agents-widget/settings.json`.
+  - **Menu**: the theme, the scale (also **Ctrl + / Ctrl - / Ctrl 0**, Ctrl + wheel), pin, close. **INBOX KEPT**: the
+    days (1 to 30, 7 at first) the bus keeps the panel's inbox while it is closed, asleep or offline; what is sent then
+    waits for it. Kept in `~/.config/agents-widget/settings.json`.
   - **TO ME / LIVE**: the messages to you, or every message going by on the bus while the panel is open (a listener on
     the replicated history's copies, started with the panel and stopped with it).
   - **Pictures**: a picture sent to you shows in its message (a click opens it); the notification carries it too.
