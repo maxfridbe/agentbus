@@ -115,7 +115,7 @@ Versions are `yy.mmdd.##`: the date and the day's release number. Pushing such a
 ## Android
 
 The same panel runs on a phone: the same Rust and Cairo code, laid out for a narrow screen. Each release has
-`agentbus-android.apk` (64-bit ARM: nearly every phone) and `agentbus-android-armv7.apk` (32-bit ARM, older phones); give it a bus file made by `./setup.sh phone`, or type the server and keys into it. See
+`agentbus-android-arm64-v8a.apk` (64-bit ARM: nearly every phone) and `agentbus-android-armeabi-v7a.apk` (32-bit ARM, older phones); give it a bus file made by `./setup.sh phone`, or type the server and keys into it. See
 [`android/`](android/README.md).
 
 ## Setting up

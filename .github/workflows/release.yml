@@ -170,20 +170,20 @@ jobs:
           # phones only (the emulator's x86_64 is built locally): one APK each, a phone takes only its own
           ABIS="arm64-v8a armeabi-v7a" BUILD_TASK=assembleRelease android/build.sh agentbus
           mkdir -p dist
-          cp android/output/agentbus/*-arm64-v8a-release.apk dist/agentbus-android.apk
-          cp android/output/agentbus/*-armeabi-v7a-release.apk dist/agentbus-android-armv7.apk
+          cp android/output/agentbus/*-arm64-v8a-release.apk dist/agentbus-android-arm64-v8a.apk
+          cp android/output/agentbus/*-armeabi-v7a-release.apk dist/agentbus-android-armeabi-v7a.apk
           ls -la dist
       - name: The APK is signed
         run: |
-          for a in agentbus-android.apk agentbus-android-armv7.apk; do
+          for a in agentbus-android-arm64-v8a.apk agentbus-android-armeabi-v7a.apk; do
             docker run --rm -v "$PWD/dist:/d:ro" androidbase-builder /opt/android-sdk/build-tools/34.0.0/apksigner verify --print-certs "/d/$a"
           done
       - uses: actions/upload-artifact@v4
         with:
           name: agentbus-android
           path: |
-            dist/agentbus-android.apk
-            dist/agentbus-android-armv7.apk
+            dist/agentbus-android-arm64-v8a.apk
+            dist/agentbus-android-armeabi-v7a.apk
           if-no-files-found: error
 
   publish:
