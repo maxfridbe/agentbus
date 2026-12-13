@@ -696,6 +696,14 @@ enum Hit {
     FontAll,
     /// drop what is attached
     Unattach,
+    /// ATTACH (beside STT): a file for the message - the phone's own picker, else the LCARS file browser
+    Attach,
+    /// the file browser: leave it; a place (PICTURES, DOWNLOADS...); the folder above; an entry (a folder opens, a
+    /// file is attached)
+    BrowseClose,
+    BrowseTo(PathBuf),
+    BrowseUp,
+    BrowsePick(usize),
     /// restart into the newly installed build
     Update,
     /// the server and keys: open it; one of its fields; paste into one; paste a whole bus file; work only; try and save;
@@ -1325,9 +1333,78 @@ fn nearest_caret(rows: &[(f64, f64, Vec<(usize, f64)>)], dx: f64, dy: f64) -> Op
 }
 
 /// The widths of STT, KEYS and SEND beside the line (0: not shown), narrower where the pane is
-fn line_buttons(pane: f64, talk: bool, keys: bool) -> [f64; 3] {
+/// The chat box's buttons' widths: ATTACH, STT, KEYS, SEND (0: not shown)
+fn line_buttons(pane: f64, attach: bool, talk: bool, keys: bool) -> [f64; 4] {
     let narrow = |full: f64| if pane < 560.0 { (pane * 0.16).clamp(40.0, 80.0) } else { full };
-    [if talk { narrow(104.0) } else { 0.0 }, if keys { narrow(80.0) } else { 0.0 }, narrow(96.0)]
+    // (ATTACH is "+" on a narrow pane: four full buttons would leave the line no room)
+    [if attach { if pane < 560.0 { (pane * 0.1).clamp(34.0, 52.0) } else { 96.0 } } else { 0.0 }, if talk { narrow(104.0) } else { 0.0 }, if keys { narrow(80.0) } else { 0.0 }, narrow(96.0)]
+}
+
+/// The file browser (ATTACH, where the panel draws its own: Linux, Windows): a folder's entries, folders first
+struct Browse {
+    dir: PathBuf,
+    entries: Vec<BrowseEntry>,
+    err: Option<String>,
+}
+
+struct BrowseEntry {
+    name: String,
+    dir: bool,
+    size: u64,
+    /// modified, seconds since 1970
+    at: u64,
+}
+
+impl Browse {
+    fn open(dir: PathBuf) -> Browse {
+        let mut entries = Vec::new();
+        let err = match fs::read_dir(&dir) {
+            Ok(rd) => {
+                for e in rd.flatten().take(5000) {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    // (hidden ones are not offered)
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    let Ok(m) = fs::metadata(e.path()) else { continue };
+                    let at = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+                    entries.push(BrowseEntry { name, dir: m.is_dir(), size: m.len(), at });
+                }
+                None
+            }
+            Err(e) => Some(e.to_string()),
+        };
+        // folders by name, then files newest first (a screenshot just taken is at the top)
+        entries.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| if a.dir { a.name.to_lowercase().cmp(&b.name.to_lowercase()) } else { b.at.cmp(&a.at) }));
+        Browse { dir, entries, err }
+    }
+}
+
+/// The places the browser offers, those that are there (none on a phone: its own picker is used there)
+#[cfg(droid)]
+fn browse_places() -> Vec<(&'static str, PathBuf)> {
+    Vec::new()
+}
+
+#[cfg(not(droid))]
+fn browse_places() -> Vec<(&'static str, PathBuf)> {
+    let pics = home().join("Pictures");
+    [("SCREENSHOTS", pics.join("Screenshots")), ("PICTURES", pics), ("DOWNLOADS", downloads_dir()), ("DESKTOP", home().join("Desktop")), ("DOCUMENTS", home().join("Documents")), ("HOME", home())]
+        .into_iter()
+        .filter(|(_, p)| p.is_dir())
+        .collect()
+}
+
+/// Where the browser opens: where a file was last attached from, else the first place there is
+static BROWSE_LAST: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+fn human_size(n: u64) -> String {
+    match n {
+        n if n >= 1 << 30 => format!("{:.1} GB", n as f64 / (1u64 << 30) as f64),
+        n if n >= 1 << 20 => format!("{:.1} MB", n as f64 / (1u64 << 20) as f64),
+        n if n >= 1 << 10 => format!("{} KB", n >> 10),
+        n => format!("{n} B"),
+    }
 }
 /// the one gutter (0.4375rem) between Hull action segments
 const GUT: f64 = 7.0;
@@ -2069,6 +2146,8 @@ struct App {
     /// the bus's health (markdown) for the menu, as last read; the menu scrolled by this much
     health: String,
     menu_scroll: f64,
+    /// ATTACH's file browser, while open (it scrolls by menu_scroll: one interrupt at a time)
+    browse: Option<Browse>,
     menu_max: std::cell::Cell<f64>,
     /// the user's name (shown on their own messages instead of "you"; /name sets it)
     user_name: String,
@@ -2164,8 +2243,8 @@ impl App {
     pub(crate) fn paint_input_line(&self, cr: &Cr, mx: f64, mw: f64, bottom: f64, ipad: f64) -> f64 {
         let face = LCARS_FONT;
         let chrome = self.chrome_now();
-        let [talk_w, keys_w, send_w] = line_buttons(mw, !self.sttme.is_empty(), self.has_touch() || self.osk);
-        let iw = [talk_w, keys_w, send_w].iter().filter(|w| **w > 0.0).fold(mw, |left, w| left - w - GUT);
+        let [att_w, talk_w, keys_w, send_w] = line_buttons(mw, self.can_attach(), !self.sttme.is_empty(), self.has_touch() || self.osk);
+        let iw = [att_w, talk_w, keys_w, send_w].iter().filter(|w| **w > 0.0).fold(mw, |left, w| left - w - GUT);
         let osk_h = self.osk_h();
         let (ilines, ih) = self.input_layout(cr, iw - 2.0 * ipad);
         let iy = bottom - 16.0 - ih - osk_h;
@@ -2237,6 +2316,20 @@ impl App {
         let mut sx = mx + iw + GUT;
         // (small buttons take smaller names)
         let size = if send_w < 46.0 { 12.0 } else if send_w < 70.0 { 14.0 } else { 18.0 };
+        if att_w > 0.0 {
+            // ATTACH: a file for the message (lit while one is attached)
+            cr.rectangle(sx, iy, att_w, ih);
+            set(cr, if self.attach.is_some() { AMBER } else { ROSE });
+            let _ = cr.fill();
+            self.flash(cr, sx, iy, att_w, ih);
+            self.hit(sx, iy, att_w, ih, Hit::Attach);
+            font(cr, face, if att_w < 60.0 { 26.0 } else { size }, false);
+            set(cr, BLACK);
+            let al = if att_w < 60.0 { "+" } else { "ATTACH" };
+            cr.move_to(sx + (att_w - text_w(cr, al)) / 2.0, iy + ih / 2.0 + 7.0);
+            let _ = show_m(cr, al);
+            sx += att_w + GUT;
+        }
         if talk_w > 0.0 {
             // STT: held, it listens (lit white); let go, sttme writes what was said into the line
             cr.rectangle(sx, iy, talk_w, ih);
@@ -3202,6 +3295,26 @@ impl App {
                 self.status = if self.pinned { "pinned as a window".into() } else { "an overlay again".into() };
             }
             Some(Hit::Unattach) => self.attach = None,
+            Some(Hit::Attach) => self.start_attach(),
+            Some(Hit::BrowseClose) => self.close_browse(),
+            Some(Hit::BrowseTo(dir)) => self.browse_to(dir),
+            Some(Hit::BrowseUp) => {
+                if let Some(up) = self.browse.as_ref().and_then(|b| b.dir.parent().map(|p| p.to_path_buf())) {
+                    self.browse_to(up);
+                }
+            }
+            Some(Hit::BrowsePick(i)) => {
+                let Some(b) = &self.browse else { return };
+                let Some(e) = b.entries.get(i) else { return };
+                let path = b.dir.join(&e.name);
+                if e.dir {
+                    self.browse_to(path);
+                } else {
+                    *BROWSE_LAST.lock().unwrap() = Some(b.dir.clone());
+                    self.close_browse();
+                    self.attach_file(path);
+                }
+            }
             #[cfg(windows)]
             Some(Hit::Update) => win::update(self),
             #[cfg(droid)]
@@ -3297,7 +3410,7 @@ impl App {
     }
 
     fn interrupted(&self) -> bool {
-        self.menu_open || self.qa.is_some() || self.form.is_some() || self.naming.is_some()
+        self.menu_open || self.qa.is_some() || self.form.is_some() || self.naming.is_some() || self.browse.is_some()
     }
 
     /// QA: open the pane for the conversation's target, with a picture of the panel as it is now.
@@ -4832,8 +4945,7 @@ impl App {
         let (mx, mw) = (fx + 28.0, fw - 56.0);
         // (a narrow line keeps less of itself for margins)
         let ipad = if mw < 300.0 { 10.0 } else { 22.0 };
-        let [talk_bw, keys_bw, send_bw] = line_buttons(mw, !self.sttme.is_empty(), self.has_touch() || self.osk);
-        let line_w = [talk_bw, keys_bw, send_bw].iter().filter(|w| **w > 0.0).fold(mw, |left, w| left - w - GUT);
+        let line_w = line_buttons(mw, self.can_attach(), !self.sttme.is_empty(), self.has_touch() || self.osk).iter().filter(|w| **w > 0.0).fold(mw, |left, w| left - w - GUT);
         let (_, input_h) = self.input_layout(cr, line_w - 2.0 * ipad);
         let osk_h = self.osk_h();
         let input_y = fy + fh - input_h - 16.0 - osk_h;
@@ -5102,6 +5214,8 @@ impl App {
         // the interrupt: the menu in the pane's place, revealed (painted throughout, brightening; never from nothing)
         if self.naming.is_some() && away >= 0.999 {
             self.paint_naming(cr, (fx, fy, fw, fh), since - 0.32);
+        } else if self.browse.is_some() && away >= 0.999 {
+            self.paint_browse(cr, (fx, fy, fw, fh));
         } else if self.menu_open && away >= 0.999 {
             // a section in MENU's colour
             let (cx, cy, cw, ch) = self.paint_section_north(cr, (fx, fy, fw, fh), AMBER, "SETTINGS", &[("CLOSE".to_string(), Hit::Menu, RED)], "ESC OR MENU RETURNS TO THE MESSAGES");
@@ -6650,6 +6764,179 @@ impl App {
     }
 
     /// The label of the view of this panel's own inbox: its address (PANEL.LAPTOP), or TO ME before it has one
+    /// ATTACH shows where a file can go with the message: the line to a conversation (not while naming an inbox, or
+    /// in the viewer, whose line is a program's change request). Every agent takes a file (it gets the file's path).
+    fn can_attach(&self) -> bool {
+        self.naming.is_none() && self.viewer.is_none()
+    }
+
+    /// ATTACH: the phone's own file picker; elsewhere the panel's file browser, an interrupt over the messages
+    fn start_attach(&mut self) {
+        #[cfg(droid)]
+        {
+            android::pick_attach();
+        }
+        #[cfg(not(droid))]
+        {
+            let start = BROWSE_LAST.lock().unwrap().clone().filter(|d| d.is_dir()).or_else(|| browse_places().first().map(|(_, p)| p.clone())).unwrap_or_else(home);
+            self.browse = Some(Browse::open(start));
+            self.menu_scroll = 0.0;
+            self.menu_open = false;
+            self.menu_t = Some(std::time::Instant::now());
+        }
+        self.needs_redraw = true;
+    }
+
+    fn browse_to(&mut self, dir: PathBuf) {
+        self.browse = Some(Browse::open(dir));
+        self.menu_scroll = 0.0;
+        self.needs_redraw = true;
+    }
+
+    fn close_browse(&mut self) {
+        if self.browse.take().is_some() {
+            self.menu_t = Some(std::time::Instant::now());
+        }
+        self.needs_redraw = true;
+    }
+
+    /// A file for the message being written: it goes with it when SEND is pressed
+    pub(crate) fn attach_file(&mut self, path: PathBuf) {
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        self.attach = Some(path);
+        self.status = format!("{name} is attached");
+        self.focused = true;
+        self.needs_redraw = true;
+    }
+
+    /// The file browser (ATTACH): a section in ATTACH's colour over the whole Fill - the places along the top, the
+    /// folder shown (UP beside it), then its entries: folders (blue) open, files (pictures green, shown small) attach
+    fn paint_browse(&self, cr: &Cr, whole: (f64, f64, f64, f64)) {
+        let Some(b) = &self.browse else { return };
+        let face = LCARS_FONT;
+        let to = short_name(&self.chat()).to_uppercase();
+        let (cx, cy, cw, ch) = self.paint_section_north(cr, whole, BLUE, &format!("ATTACH A FILE  ·  TO {to}"), &[("CLOSE".to_string(), Hit::BrowseClose, RED)], "A FILE CHOSEN GOES WITH THE MESSAGE  ·  BACKSPACE GOES UP  ·  ESC CANCELS");
+        let pill = |cr: &Cr, x: f64, y: f64, w: f64, h: f64, color: (f64, f64, f64), hit: Hit| {
+            rounded(cr, x, y, w, h, h / 2.0);
+            set(cr, color);
+            let _ = cr.fill();
+            self.flash_r(cr, x, y, w, h, [h / 2.0; 4]);
+            self.hit(x, y, w, h, hit);
+        };
+        // the places, wrapping
+        let narrow = cw < 420.0;
+        let mut x = cx;
+        let mut y = cy + 6.0;
+        font(cr, face, if narrow { 14.0 } else { 16.0 }, false);
+        for (label, dir) in browse_places() {
+            let w = text_w(cr, label) + if narrow { 22.0 } else { 36.0 };
+            if x + w > cx + cw && x > cx {
+                x = cx;
+                y += 42.0;
+            }
+            pill(cr, x, y, w, 34.0, if dir == b.dir { AMBER } else { LILAC }, Hit::BrowseTo(dir.clone()));
+            set(cr, BLACK);
+            cr.move_to(x + (w - text_w(cr, label)) / 2.0, y + 23.0);
+            let _ = show_m(cr, label);
+            x += w + GUT;
+        }
+        y += 46.0;
+        // the folder, UP beside it
+        let up_w = 70.0;
+        let has_up = b.dir.parent().is_some();
+        if has_up {
+            pill(cr, cx, y, up_w, 34.0, BLUE, Hit::BrowseUp);
+            set(cr, BLACK);
+            cr.move_to(cx + (up_w - text_w(cr, "UP")) / 2.0, y + 24.0);
+            let _ = show_m(cr, "UP");
+        }
+        let px = if has_up { cx + up_w + 14.0 } else { cx };
+        font(cr, "Monospace", 14.0, false);
+        set(cr, TEXT);
+        let shown = b.dir.to_string_lossy().replace(&home().to_string_lossy().to_string(), "~");
+        // (a long path keeps its end: the folder you are in)
+        let avail = cx + cw - px;
+        let mut shown_t = shown.clone();
+        while text_w(cr, &shown_t) > avail && shown_t.chars().count() > 4 {
+            shown_t = format!("…{}", shown_t.chars().skip(2).collect::<String>());
+        }
+        cr.move_to(px, y + 23.0);
+        let _ = show_m(cr, &shown_t);
+        y += 46.0;
+        // the entries, scrolled, clipped to the content
+        let top = y;
+        let bottom = cy + ch;
+        let row = 48.0;
+        let _ = cr.save();
+        cr.rectangle(cx - 4.0, top, cw + 8.0, (bottom - top).max(0.0));
+        cr.clip();
+        let mut ry = top - self.menu_scroll;
+        if let Some(e) = &b.err {
+            font(cr, face, 16.0, false);
+            set(cr, RED);
+            cr.move_to(cx, ry + 24.0);
+            let _ = show_m(cr, &ellipsize(cr, &format!("CANNOT READ THIS FOLDER: {e}").to_uppercase(), cw));
+        } else if b.entries.is_empty() {
+            font(cr, face, 16.0, false);
+            set(cr, DIM);
+            cr.move_to(cx, ry + 24.0);
+            let _ = show_m(cr, "NOTHING HERE");
+        }
+        for (i, e) in b.entries.iter().enumerate() {
+            if ry + row >= top && ry <= bottom {
+                let path = b.dir.join(&e.name);
+                let pic = !e.dir && is_image(&path);
+                let color = if e.dir { BLUE } else if pic { GREEN } else { LILAC };
+                let h = row - 8.0;
+                // (only the part inside the list takes a click)
+                let (hy, hh) = (ry.max(top), (ry + h).min(bottom) - ry.max(top));
+                rounded(cr, cx, ry, cw, h, h / 2.0);
+                set(cr, color);
+                let _ = cr.fill();
+                if hh > 0.0 {
+                    self.flash_r(cr, cx, hy, cw, hh, [h / 2.0; 4]);
+                    self.hit(cx, hy, cw, hh, Hit::BrowsePick(i));
+                }
+                let mut tx = cx + 22.0;
+                // (a narrow pane keeps its width for the name)
+                if pic && e.size < 40 << 20 && !narrow {
+                    // a small picture of it (decoded once, kept)
+                    set(cr, BLACK);
+                    cr.rectangle(tx - 4.0, ry + 3.0, 60.0, h - 6.0);
+                    let _ = cr.fill();
+                    if let Some(img) = self.image_max(&path, 96) {
+                        let (iw, ih) = (img.width() as f64, img.height() as f64);
+                        let k = (56.0 / iw).min((h - 10.0) / ih);
+                        let _ = cr.save();
+                        cr.translate(tx - 2.0 + (56.0 - iw * k) / 2.0, ry + 5.0 + (h - 10.0 - ih * k) / 2.0);
+                        cr.scale(k, k);
+                        let _ = cr.set_source_surface(&img, 0.0, 0.0);
+                        let _ = cr.paint();
+                        let _ = cr.restore();
+                    }
+                    tx += 66.0;
+                }
+                let what = if e.dir {
+                    "FOLDER".to_string()
+                } else {
+                    let when = clock(e.at as i64).to_uppercase();
+                    if narrow { human_size(e.size) } else { format!("{}  ·  {when}", human_size(e.size)) }
+                };
+                font(cr, face, 15.0, false);
+                let ww = text_w(cr, &what);
+                set(cr, BLACK);
+                cr.move_to(cx + cw - 22.0 - ww, ry + h / 2.0 + 6.0);
+                let _ = show_m(cr, &what);
+                font(cr, body(), 16.0, false);
+                cr.move_to(tx, ry + h / 2.0 + 6.0);
+                let _ = show_m(cr, &ellipsize(cr, &e.name, (cx + cw - 40.0 - ww - tx).max(20.0)));
+            }
+            ry += row;
+        }
+        let _ = cr.restore();
+        self.menu_max.set((b.entries.len() as f64 * row - (bottom - top) + 8.0).max(0.0));
+    }
+
     /// NAME: a dialog in the middle of the pane asks for a name for this inbox (what it is called now, to change)
     fn start_naming(&mut self, q: String) {
         if q.is_empty() {
@@ -6741,8 +7028,7 @@ impl App {
         let _ = cr.fill();
         // the line to type in, under the title (the chat's own control: STT, KEYS and the keyboard, SET), sliding
         // down out of the rule; the keyboard, when up, under it
-        let [talk_w, keys_w, send_w] = line_buttons(mw, !self.sttme.is_empty(), self.has_touch() || self.osk);
-        let iw = [talk_w, keys_w, send_w].iter().filter(|w| **w > 0.0).fold(mw, |left, w| left - w - GUT);
+        let iw = line_buttons(mw, self.can_attach(), !self.sttme.is_empty(), self.has_touch() || self.osk).iter().filter(|w| **w > 0.0).fold(mw, |left, w| left - w - GUT);
         let (_, ih) = self.input_layout(cr, iw - 2.0 * ipad);
         let line_bottom = fy + 78.0 + ih + 16.0 + self.osk_h();
         let a = k(0.25, 0.40);
@@ -7610,6 +7896,12 @@ impl App {
         match ev.keysym {
             Keysym::Return | Keysym::KP_Enter if self.shift => self.insert("\n"),
             Keysym::F11 => self.toggle_full(),
+            Keysym::Escape if self.browse.is_some() => self.close_browse(),
+            Keysym::BackSpace if self.browse.is_some() && self.input.is_empty() => {
+                if let Some(up) = self.browse.as_ref().and_then(|b| b.dir.parent().map(|p| p.to_path_buf())) {
+                    self.browse_to(up);
+                }
+            }
             Keysym::Escape if self.menu_open => {
                 self.menu_open = false;
                 self.menu_t = Some(std::time::Instant::now());
@@ -7623,7 +7915,7 @@ impl App {
             Keysym::Page_Up | Keysym::Page_Down => {
                 let up = ev.keysym == Keysym::Page_Up;
                 let page = (self.height as f64 / self.zoom * 0.6).max(120.0);
-                if self.menu_open {
+                if self.menu_open || self.browse.is_some() {
                     self.menu_scroll = (self.menu_scroll + if up { -page } else { page }).clamp(0.0, self.menu_max.get());
                 } else if self.theme == Theme::Lcars {
                     self.scroll_px_by(if up { page } else { -page }, true);
@@ -8296,7 +8588,7 @@ impl App {
                     self.rail_scroll = (self.rail_scroll - d).clamp(0.0, self.rail_max.get());
                 } else if self.viewer.is_some() {
                     self.view_scroll(-d);
-                } else if self.menu_open {
+                } else if self.menu_open || self.browse.is_some() {
                     self.menu_scroll = (self.menu_scroll - d).clamp(0.0, self.menu_max.get());
                 } else if self.theme == Theme::Lcars {
                     self.scroll_px_by(d, false);
@@ -8538,7 +8830,7 @@ impl App {
                     return cursor;
                 }
                 self.view_scroll(d);
-            } else if self.menu_open {
+            } else if self.menu_open || self.browse.is_some() {
                 let d = if value120 != 0 { value120 as f64 / 120.0 * 60.0 } else { absolute };
                 self.menu_scroll = (self.menu_scroll + d).clamp(0.0, self.menu_max.get());
                 self.needs_redraw = true;
@@ -9165,6 +9457,7 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
         user_name: load_name(),
         health: String::new(),
         menu_scroll: 0.0,
+        browse: None,
         menu_max: std::cell::Cell::new(0.0),
         update_ready: false,
         form: None,
@@ -9309,6 +9602,13 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
         }
         if std::env::args().any(|a| a == "--osk") {
             app.osk = true;
+        }
+        // --browse DIR: ATTACH's file browser open on DIR; --attached FILE: a file attached to the line
+        if let Some(d) = std::env::args().position(|a| a == "--browse").and_then(|j| std::env::args().nth(j + 1)) {
+            app.browse = Some(Browse::open(PathBuf::from(d)));
+        }
+        if let Some(f) = std::env::args().position(|a| a == "--attached").and_then(|j| std::env::args().nth(j + 1)) {
+            app.attach = Some(PathBuf::from(f));
         }
         if std::env::args().any(|a| a == "--menu") {
             app.menu_open = true;
@@ -9869,6 +10169,31 @@ mod talk_tests {
         assert_eq!(&b[..4], b"RIFF");
         assert_eq!(u32::from_le_bytes([b[24], b[25], b[26], b[27]]), 16000);
         assert_eq!(b.len(), 44 + 6);
+    }
+}
+
+#[cfg(test)]
+mod browse_tests {
+    use super::*;
+
+    #[test]
+    fn folders_first_then_newest_files_hidden_left_out() {
+        let d = std::env::temp_dir().join(format!("browse-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("zeta")).unwrap();
+        fs::create_dir_all(d.join("Alpha")).unwrap();
+        fs::write(d.join("old.txt"), "o").unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        fs::write(d.join("new.png"), "n").unwrap();
+        fs::write(d.join(".hidden"), "h").unwrap();
+        let b = Browse::open(d.clone());
+        let names: Vec<&str> = b.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["Alpha", "zeta", "new.png", "old.txt"]);
+        assert!(b.err.is_none());
+        assert!(Browse::open(d.join("missing")).err.is_some());
+        assert_eq!(human_size(1536), "1 KB");
+        assert_eq!(human_size(5 << 20), "5.0 MB");
+        let _ = fs::remove_dir_all(&d);
     }
 }
 

@@ -33,6 +33,8 @@ It's also a bunch of info for an agent on how to talk to the bus: if you are an 
   WayWidget uses): the cluster's nodes, every agent with an inbox, the messages, and a line to type one. Click or
   Up/Down (Tab) picks who gets it - "everyone" is `agent.#` - Enter sends, Esc closes; Ctrl+U clears the line, Ctrl+W a
   word, **Ctrl+V pastes** (a picture on the clipboard, or a file's path, is attached and sent with the message).
+  **ATTACH** (beside STT; "+" on a narrow pane) picks a file to send with the message: the panel's own file browser
+  (screenshots, pictures, downloads...; pictures shown small, the newest first), the system's picker on a phone.
   - **Themes**: LCARS (the default) follows the LCARS grammar: one Hull
     wrapping the messages (north, west, south; concave inner corners, semicircular caps), the agents as edge actions on
     the west rail whose colour the Hull takes when selected, buttons that flash white only while pressed, the panel

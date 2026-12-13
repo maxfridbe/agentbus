@@ -59,11 +59,7 @@ class PanelActivity : Activity() {
                         if (idx >= 0) c.getString(idx)?.takeIf { it.isNotBlank() }?.let { displayName = it }
                     }
                 }
-                val safe = displayName.replace(Regex("[^A-Za-z0-9._-]+"), "_").takeLast(80).ifEmpty { "shared-file" }
-                val dir = File(cacheDir, "shared").apply { mkdirs() }
-                val out = File(dir, "${System.currentTimeMillis()}-$safe")
-                contentResolver.openInputStream(uri)!!.use { from -> out.outputStream().use { to -> from.copyTo(to) } }
-                Native.shareFile(out.absolutePath)
+                Native.shareFile(copyIn(uri, "shared", displayName).absolutePath)
                 Bridge.get(this).wake()
             }.onFailure { Toast.makeText(this, "could not read shared file: ${it.message}", Toast.LENGTH_LONG).show() }
             intent.action = Intent.ACTION_MAIN
@@ -136,6 +132,34 @@ class PanelActivity : Activity() {
         Bridge.get(this).wake()
     }
 
+    /** A file from elsewhere (a content: uri), copied into the app's cache under its own name */
+    private fun copyIn(uri: Uri, folder: String, displayName: String): File {
+        val safe = displayName.replace(Regex("[^A-Za-z0-9._-]+"), "_").takeLast(80).ifEmpty { "file" }
+        val dir = File(cacheDir, folder).apply { mkdirs() }
+        val out = File(dir, "${System.currentTimeMillis()}-$safe")
+        contentResolver.openInputStream(uri)!!.use { from -> out.outputStream().use { to -> from.copyTo(to) } }
+        return out
+    }
+
+    /** A content: uri's name as the phone shows it */
+    private fun nameOf(uri: Uri): String {
+        var name = "file"
+        runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) c.getString(idx)?.takeIf { it.isNotBlank() }?.let { name = it }
+                }
+            }
+        }
+        return name
+    }
+
+    /** ATTACH: any file, for the message being written */
+    fun pickAttach() {
+        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 7)
+    }
+
     /** A bus file from the phone's own files */
     fun pick() {
         startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 6)
@@ -158,6 +182,11 @@ class PanelActivity : Activity() {
         if (request == 2) {
             runCatching { contentResolver.openOutputStream(uri)!!.use { it.write(File(saving).readBytes()) } }
                 .onFailure { Toast.makeText(this, "not saved: ${it.message}", Toast.LENGTH_LONG).show() }
+        } else if (request == 7) {
+            runCatching {
+                Native.attached(copyIn(uri, "attach", nameOf(uri)).absolutePath)
+                Bridge.get(this).wake()
+            }.onFailure { Toast.makeText(this, "not attached: ${it.message}", Toast.LENGTH_LONG).show() }
         } else if (request == 6) {
             runCatching {
                 contentResolver.openInputStream(uri)!!.use { from ->

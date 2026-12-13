@@ -89,6 +89,10 @@ class Bridge private constructor(private val app: Context) {
         main.post { screen?.pick() }
     }
 
+    fun pickAttach() {
+        main.post { screen?.pickAttach() }
+    }
+
     fun keyboard(show: Boolean) {
         main.post { screen?.keyboard(show) }
     }

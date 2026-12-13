@@ -89,6 +89,11 @@ pub(crate) fn pick_file() {
     call("pick");
 }
 
+/// ATTACH: the phone's own file picker; the file chosen comes back by Native.attached
+pub(crate) fn pick_attach() {
+    call("pickAttach");
+}
+
 pub(crate) fn keyboard(show: bool) {
     bridge(|env, b| env.call_method(b, "keyboard", "(Z)V", &[JValue::Bool(show as u8)]).map(drop));
 }
@@ -536,6 +541,13 @@ pub extern "system" fn Java_dev_agentbus_panel_Native_shareFile(mut env: JNIEnv,
         s.app.open_forward_bar(format!("SEND {name}"), String::new(), Some(path), true);
         s.app.needs_redraw = true;
     });
+}
+
+/// A file chosen with ATTACH (copied into the app's cache): it goes with the message being written
+#[no_mangle]
+pub extern "system" fn Java_dev_agentbus_panel_Native_attached(mut env: JNIEnv, _: JObject, path: JString) {
+    let path = PathBuf::from(string(&mut env, &path));
+    with(|s| s.app.attach_file(path));
 }
 
 /// Plain text shared into the app via Android ACTION_SEND: open the online-agent picker
