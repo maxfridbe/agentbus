@@ -115,12 +115,19 @@ jobs:
           if ((Get-Content "$env:USERPROFILE\.config\rabbitmq\host-label") -ne 'cipc') { throw "host-label wrong" }
       - name: Check UPDATE (the packaged program updates a copy of itself to the latest release)
         shell: pwsh
+        # (GitHub's API allows few calls without a login from a runner's shared address: the job's token, and tries again)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           $t = "$env:RUNNER_TEMP\update-check"
           Expand-Archive dist\agentbus-panel-windows-x86_64.zip $t
           $d = "$t\agentbus-panel-windows-x86_64"
           Set-Content "$d\VERSION" "00.0000.00"
-          $p = Start-Process "$d\agents-widget.exe" -ArgumentList "--update","--from","00.0000.00" -PassThru -Wait
+          foreach ($try in 1..3) {
+            $p = Start-Process "$d\agents-widget.exe" -ArgumentList "--update","--from","00.0000.00" -PassThru -Wait
+            if ($p.ExitCode -eq 0) { break }
+            "try $try exited $($p.ExitCode)"; Start-Sleep -Seconds 20
+          }
           if ($p.ExitCode -ne 0) { throw "update exited $($p.ExitCode)" }
           $v = (Get-Content "$d\VERSION").Trim()
           if ($v -eq "00.0000.00") { throw "nothing was updated" }

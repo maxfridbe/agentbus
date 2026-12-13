@@ -33,7 +33,14 @@ fn newer(latest: &str, current: &str) -> bool {
 
 fn get(url: &str, limit: u64) -> Result<Vec<u8>, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(180))).build().into();
-    let mut r = agent.get(url).header("User-Agent", "agents-widget").call().map_err(|e| e.to_string())?;
+    let mut req = agent.get(url).header("User-Agent", "agents-widget");
+    // (GitHub's API allows few calls without a login, from an address many share - CI's: a token there, if set)
+    if url.starts_with("https://api.github.com/") {
+        if let Some(t) = std::env::var("GITHUB_TOKEN").ok().filter(|t| !t.is_empty()) {
+            req = req.header("Authorization", &format!("Bearer {t}"));
+        }
+    }
+    let mut r = req.call().map_err(|e| e.to_string())?;
     r.body_mut().with_config().limit(limit).read_to_vec().map_err(|e| e.to_string())
 }
 
