@@ -4587,11 +4587,8 @@ impl App {
                 }
                 let (l1, l2) = if t == EVERYONE {
                     ("EVERYONE".to_string(), "ALL INBOXES".to_string())
-                } else if is_panel(t) {
-                    (t.trim_start_matches("panel.").to_uppercase(), "PANEL".to_string())
                 } else {
-                    let p: Vec<&str> = t.split('.').collect();
-                    (p.get(3..).map(|r| r.join(".")).unwrap_or_default().to_uppercase(), format!("{} · {}", p.get(1).unwrap_or(&""), p.get(2).unwrap_or(&"")).to_uppercase())
+                    rail_lines(t)
                 };
                 let l2 = if self.offline(t) { format!("OFFLINE · {l2}") } else { l2 };
                 cr.rectangle(0.0, y, sw, bh);
@@ -6936,7 +6933,8 @@ impl App {
     }
 
     fn mine_label(&self) -> String {
-        if self.me.is_empty() { "TO ME".into() } else { self.me.to_uppercase() }
+        // (this panel by its name, not its v2 queue panel.<host>.<id>)
+        if self.me.is_empty() { "TO ME".into() } else if self.me == panel_queue() { format!("PANEL.{}", panel_alias()).to_uppercase() } else { self.me.to_uppercase() }
     }
 
     fn reload_messages(&mut self) {
@@ -7793,6 +7791,20 @@ fn set_alias(queue: &str, alias: &str) {
             m.insert(queue.to_string(), alias.to_string());
         }
     }
+}
+
+/// A target's two lines on the rail: its name (a v2 inbox's alias, never its id) and what it is
+fn rail_lines(t: &str) -> (String, String) {
+    let p: Vec<&str> = t.split('.').collect();
+    if is_panel(t) {
+        // v2 (panel.<host>.<id>): by its name, else its host
+        let n = if p.len() >= 3 { alias_of(t).unwrap_or_else(|| p[1].to_string()) } else { t.trim_start_matches("panel.").to_string() };
+        return (n.to_uppercase(), "PANEL".to_string());
+    }
+    // v2 (agent.<kind>.<host>.<id>): by its alias, else the id's first part
+    let rest = p.get(3..).map(|r| r.join(".")).unwrap_or_default();
+    let n = if p.len() == 4 && rest.len() >= 32 && rest.contains('-') { alias_of(t).unwrap_or_else(|| short_id(&rest)) } else { rest };
+    (n.to_uppercase(), format!("{} · {}", p.get(1).unwrap_or(&""), p.get(2).unwrap_or(&"")).to_uppercase())
 }
 
 fn alias_of(queue: &str) -> Option<String> {
@@ -9881,6 +9893,13 @@ mod v2_tests {
         assert!(!is_panel("panel.phone.x.alias.max"));
         set_alias("panel.phone.7c2f9e4a-5b1d-4e8a-9f3c-2d6b8a1e0f57", "max");
         assert_eq!(short_name("panel.phone.7c2f9e4a-5b1d-4e8a-9f3c-2d6b8a1e0f57"), "max (panel on phone)");
+        // the rail: by alias, never the id
+        assert_eq!(rail_lines(id), ("BOATCAD".into(), "CLAUDE · NODE1".into()));
+        assert_eq!(rail_lines("agent.claude.node1.1a2b3c4d-0000-4000-8000-000000000000"), ("1A2B3C4D".into(), "CLAUDE · NODE1".into()));
+        assert_eq!(rail_lines("agent.codex.node2.render-farm"), ("RENDER-FARM".into(), "CODEX · NODE2".into()));
+        assert_eq!(rail_lines("panel.phone.7c2f9e4a-5b1d-4e8a-9f3c-2d6b8a1e0f57"), ("MAX".into(), "PANEL".into()));
+        assert_eq!(rail_lines("panel.tablet.9c2f9e4a-5b1d-4e8a-9f3c-2d6b8a1e0f57"), ("TABLET".into(), "PANEL".into()));
+        assert_eq!(rail_lines("panel.laptop"), ("LAPTOP".into(), "PANEL".into()));
     }
 
     #[test]
