@@ -7,12 +7,13 @@ curl -sSfL "https://cairographics.org/releases/cairo-$V.tar.xz" -o cairo.tar.xz
 echo "445ed8208a6e4823de1226a74ca319d3600e83f6369f99b14265006599c32ccb  cairo.tar.xz" | sha256sum -c -
 tar -xf cairo.tar.xz
 cd "cairo-$V"
-for pair in arm64:aarch64 x86_64:x86_64; do
-  abi=${pair%:*} cpu=${pair#*:}
+# <folder>:<the NDK compiler's prefix>:<meson cpu family>:<cpu> - 32-bit ARM's compiler is armv7a-linux-androideabi
+for spec in arm64:aarch64-linux-android:aarch64:aarch64 x86_64:x86_64-linux-android:x86_64:x86_64 armeabi-v7a:armv7a-linux-androideabi:arm:armv7a; do
+  IFS=: read -r abi cc family cpu <<<"$spec"
   cat > "/tmp/$abi.ini" <<INI
 [binaries]
-c = '$NDK_BIN/${cpu}-linux-android26-clang'
-cpp = '$NDK_BIN/${cpu}-linux-android26-clang++'
+c = '$NDK_BIN/${cc}26-clang'
+cpp = '$NDK_BIN/${cc}26-clang++'
 ar = '$NDK_BIN/llvm-ar'
 strip = '$NDK_BIN/llvm-strip'
 pkg-config = 'pkg-config'
@@ -20,11 +21,13 @@ pkg-config = 'pkg-config'
 needs_exe_wrapper = true
 [host_machine]
 system = 'android'
-cpu_family = '$cpu'
+cpu_family = '$family'
 cpu = '$cpu'
 endian = 'little'
 INI
-  PKG_CONFIG_LIBDIR=/nonexistent meson setup "build-$abi" --cross-file "/tmp/$abi.ini" --prefix="/opt/cairo/$abi" --libdir=lib --default-library=static --buildtype=release \
+  # pixman's 32-bit ARM code asks the NDK's cpufeatures which SIMD the CPU has
+  extra=(); [ "$family" = arm ] && extra=(-Dpixman:cpu-features-path="$NDK/sources/android/cpufeatures")
+  PKG_CONFIG_LIBDIR=/nonexistent meson setup "build-$abi" "${extra[@]}" --cross-file "/tmp/$abi.ini" --prefix="/opt/cairo/$abi" --libdir=lib --default-library=static --buildtype=release \
     --force-fallback-for=zlib,libpng,freetype2,fontconfig,pixman,expat -Dtests=disabled -Dxlib=disabled -Dxcb=disabled -Dglib=disabled -Dspectre=disabled \
     -Dzlib=enabled -Dpng=enabled -Dfreetype=enabled -Dfontconfig=enabled \
     -Dfreetype2:harfbuzz=disabled -Dfreetype2:brotli=disabled -Dfreetype2:bzip2=disabled \

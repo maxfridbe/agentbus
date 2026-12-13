@@ -85,15 +85,17 @@ fi
 
 # --- The panel's library ---------------------------------------------------
 NATIVE_IMAGE="${NATIVE_IMAGE:-agentbus-native}"
-ABIS="${ABIS:-arm64-v8a x86_64}"
+ABIS="${ABIS:-arm64-v8a armeabi-v7a x86_64}"
 if [ "${SKIP_IMAGE_BUILD:-0}" != "1" ]; then
     echo "==> Building the native image: $NATIVE_IMAGE"
     "$ENGINE" build -t "$NATIVE_IMAGE" native
 fi
 for abi in $ABIS; do
     case "$abi" in
-        arm64-v8a) target=aarch64-linux-android cairo=arm64 ;;
-        x86_64)    target=x86_64-linux-android cairo=x86_64 ;;
+        # target: Rust's; cc: the NDK compiler's prefix; lib: the sysroot's folder (they differ only for 32-bit ARM)
+        arm64-v8a)   target=aarch64-linux-android cc=aarch64-linux-android lib=aarch64-linux-android cairo=arm64 ;;
+        armeabi-v7a) target=armv7-linux-androideabi cc=armv7a-linux-androideabi lib=arm-linux-androideabi cairo=armeabi-v7a ;;
+        x86_64)      target=x86_64-linux-android cc=x86_64-linux-android lib=x86_64-linux-android cairo=x86_64 ;;
         *) echo "error: unknown ABI $abi" >&2; exit 1 ;;
     esac
     out="apps/agentbus/app/src/main/jniLibs/$abi"
@@ -114,13 +116,13 @@ for abi in $ABIS; do
         -e PKG_CONFIG_ALLOW_CROSS=1 -e PKG_CONFIG_ALL_STATIC=1 -e SYSTEM_DEPS_LINK=static \
         -e "PKG_CONFIG_LIBDIR=/opt/cairo/$cairo/lib/pkgconfig" \
         "$NATIVE_IMAGE" bash -c "set -e
-            export CARGO_TARGET_${upper}_LINKER=\$NDK_BIN/${target}26-clang CC_${under}=\$NDK_BIN/${target}26-clang AR_${under}=\$NDK_BIN/llvm-ar
+            export CARGO_TARGET_${upper}_LINKER=\$NDK_BIN/${cc}26-clang CC_${under}=\$NDK_BIN/${cc}26-clang AR_${under}=\$NDK_BIN/llvm-ar
             printf 'set(ANDROID_ABI $abi)\nset(ANDROID_PLATFORM android-26)\nset(ANDROID_STL c++_shared)\ninclude(%s/build/cmake/android.toolchain.cmake)\n' \$NDK > /tmp/toolchain.cmake
             export CMAKE_TOOLCHAIN_FILE=/tmp/toolchain.cmake
             sysroot=\$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot
-            export BINDGEN_EXTRA_CLANG_ARGS=\"--target=${target}26 --sysroot=\$sysroot\"
+            export BINDGEN_EXTRA_CLANG_ARGS=\"--target=${cc}26 --sysroot=\$sysroot\"
             cargo build --release --target $target --manifest-path /widget/android/Cargo.toml
-            cp /target/$target/release/libpanel.so \$sysroot/usr/lib/$target/libc++_shared.so /out/"
+            cp /target/$target/release/libpanel.so \$sysroot/usr/lib/$lib/libc++_shared.so /out/"
 done
 
 # the LCARS face (SIL Open Font License), into the app
