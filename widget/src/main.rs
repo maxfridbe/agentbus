@@ -10065,7 +10065,8 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
             app.osk = true;
         }
         // --browse DIR: ATTACH's file browser open on DIR; --attached FILE: a file attached to the line
-        // --saving FILE: SAVE's browser open for FILE (in Downloads)
+        // --saving FILE: SAVE's browser open for FILE (in Downloads; the desktop's)
+        #[cfg(not(droid))]
         if let Some(f) = std::env::args().position(|a| a == "--saving").and_then(|j| std::env::args().nth(j + 1)) {
             let name = PathBuf::from(&f).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             let c = name.len();
