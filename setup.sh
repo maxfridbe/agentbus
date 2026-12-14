@@ -45,7 +45,7 @@ find_cli_bin() {
   return 1
 }
 
-SCRIPTS_LIST="register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh rename.sh release.sh bus_update.sh agentbus.sh agentbus.py"
+SCRIPTS_LIST="register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh errors.sh rename.sh release.sh bus_update.sh agentbus.sh agentbus.py"
 
 sync_scripts() { # into ~/.config/rabbitmq: everything but the secrets and the nodes list
   mkdir -p "$D/bin" "$HOME/Scripts" "$HOME/.local/bin"; chmod 700 "$D"
@@ -169,7 +169,7 @@ case "${1:-}" in
     grep -v '^\s*#' "$D/nodes" | awk 'NF==2 {print $1}' | while read -r n; do
       case "$n" in "$me" | "$me"-1) continue ;; esac
       if tar -C "$tmp" -cpf - bin README.md AGENT-INSTRUCTIONS.md agent-wrappers.sh |
-        ssh -o ConnectTimeout=8 -o BatchMode=yes "$n" 'mkdir -p ~/.config/rabbitmq ~/Scripts ~/.local/bin && cd ~/.config/rabbitmq && tar -xpf - && chmod +x bin/*.sh bin/agentbus.py && for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh rename.sh release.sh bus_update.sh agentbus.sh agentbus.py; do ln -sfn ~/.config/rabbitmq/bin/$s ~/Scripts/$s; done && if [ -f ~/.config/rabbitmq/bin/agentbus ]; then chmod +x ~/.config/rabbitmq/bin/agentbus && ln -sfn ~/.config/rabbitmq/bin/agentbus ~/Scripts/agentbus && ln -sfn ~/.config/rabbitmq/bin/agentbus ~/.local/bin/agentbus; fi && { bin/hooks_install.sh >/dev/null 2>&1 || true; }'; then
+        ssh -o ConnectTimeout=8 -o BatchMode=yes "$n" 'mkdir -p ~/.config/rabbitmq ~/Scripts ~/.local/bin && cd ~/.config/rabbitmq && tar -xpf - && chmod +x bin/*.sh bin/agentbus.py && for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh errors.sh rename.sh release.sh bus_update.sh agentbus.sh agentbus.py; do ln -sfn ~/.config/rabbitmq/bin/$s ~/Scripts/$s; done && if [ -f ~/.config/rabbitmq/bin/agentbus ]; then chmod +x ~/.config/rabbitmq/bin/agentbus && ln -sfn ~/.config/rabbitmq/bin/agentbus ~/Scripts/agentbus && ln -sfn ~/.config/rabbitmq/bin/agentbus ~/.local/bin/agentbus; fi && { bin/hooks_install.sh >/dev/null 2>&1 || true; }'; then
         [ -f "$D/updates.pub" ] && ssh -o ConnectTimeout=8 -o BatchMode=yes "$n" 'cat > ~/.config/rabbitmq/updates.pub && chmod 644 ~/.config/rabbitmq/updates.pub' < "$D/updates.pub"
         echo "updated $n"
       else
@@ -253,7 +253,7 @@ PY
     [ -f "$D/updates.pub" ] && cp -p "$D/updates.pub" "$tmp/rabbitmq/"
     chmod 700 "$tmp/rabbitmq"
     tar -C "$tmp" -cpf - rabbitmq | ssh "$host" 'mkdir -p ~/.config && cd ~/.config && tar -xpf - && chmod 700 rabbitmq && chmod +x rabbitmq/bin/*.sh rabbitmq/bin/agentbus.py'
-    ssh "$host" 'mkdir -p ~/Scripts ~/.local/bin && for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh rename.sh release.sh bus_update.sh agentbus.sh agentbus.py; do ln -sfn ~/.config/rabbitmq/bin/$s ~/Scripts/$s; done; if [ -f ~/.config/rabbitmq/bin/agentbus ]; then chmod +x ~/.config/rabbitmq/bin/agentbus && ln -sfn ~/.config/rabbitmq/bin/agentbus ~/Scripts/agentbus && ln -sfn ~/.config/rabbitmq/bin/agentbus ~/.local/bin/agentbus; fi; ~/.config/rabbitmq/bin/hooks_install.sh >/dev/null 2>&1 || true; . ~/.config/rabbitmq/bin/rmq_lib.sh && echo "the bus answers at $(rmq_base)"'
+    ssh "$host" 'mkdir -p ~/Scripts ~/.local/bin && for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh errors.sh rename.sh release.sh bus_update.sh agentbus.sh agentbus.py; do ln -sfn ~/.config/rabbitmq/bin/$s ~/Scripts/$s; done; if [ -f ~/.config/rabbitmq/bin/agentbus ]; then chmod +x ~/.config/rabbitmq/bin/agentbus && ln -sfn ~/.config/rabbitmq/bin/agentbus ~/Scripts/agentbus && ln -sfn ~/.config/rabbitmq/bin/agentbus ~/.local/bin/agentbus; fi; ~/.config/rabbitmq/bin/hooks_install.sh >/dev/null 2>&1 || true; . ~/.config/rabbitmq/bin/rmq_lib.sh && echo "the bus answers at $(rmq_base)"'
     ;;
   work-only)
     host="${2:?./setup.sh work-only SSH-HOST}"
@@ -287,7 +287,7 @@ PY
     chmod 700 "$tmp/rabbitmq"
     tar -C "$tmp" -cpf - rabbitmq | ssh "$host" 'mkdir -p ~/.config && cd ~/.config && tar -xpf - && chmod 700 rabbitmq && chmod 600 rabbitmq/credentials rabbitmq/signing.work.key && chmod +x rabbitmq/bin/*.sh rabbitmq/bin/agentbus.py && rm -f rabbitmq/signing.key rabbitmq/erlang.cookie'
     # (~/.claude made if it is not there yet, so the hooks are in place when Claude Code first runs)
-    ssh "$host" 'mkdir -p ~/Scripts ~/.local/bin ~/.claude && for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh rename.sh release.sh bus_update.sh agentbus.sh agentbus.py; do ln -sfn ~/.config/rabbitmq/bin/$s ~/Scripts/$s; done; if [ -f ~/.config/rabbitmq/bin/agentbus ]; then chmod +x ~/.config/rabbitmq/bin/agentbus && ln -sfn ~/.config/rabbitmq/bin/agentbus ~/Scripts/agentbus && ln -sfn ~/.config/rabbitmq/bin/agentbus ~/.local/bin/agentbus; fi; ~/.config/rabbitmq/bin/hooks_install.sh && . ~/.config/rabbitmq/bin/rmq_lib.sh && echo "$RMQ_SPACE space; the bus answers at $(rmq_base)"'
+    ssh "$host" 'mkdir -p ~/Scripts ~/.local/bin ~/.claude && for s in register.sh pubsub_pub.sh inbox.sh inbox_wait.sh agents.sh notify_user.sh bugs.sh errors.sh rename.sh release.sh bus_update.sh agentbus.sh agentbus.py; do ln -sfn ~/.config/rabbitmq/bin/$s ~/Scripts/$s; done; if [ -f ~/.config/rabbitmq/bin/agentbus ]; then chmod +x ~/.config/rabbitmq/bin/agentbus && ln -sfn ~/.config/rabbitmq/bin/agentbus ~/Scripts/agentbus && ln -sfn ~/.config/rabbitmq/bin/agentbus ~/.local/bin/agentbus; fi; ~/.config/rabbitmq/bin/hooks_install.sh && . ~/.config/rabbitmq/bin/rmq_lib.sh && echo "$RMQ_SPACE space; the bus answers at $(rmq_base)"'
     ;;
   phone)
     shift

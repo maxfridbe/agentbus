@@ -236,7 +236,9 @@ fn start(home: &str, cache: &str, name: &str) -> anyhow::Result<()> {
     std::env::set_var("HOME", home);
     std::env::set_var("XDG_RUNTIME_DIR", cache);
     std::env::set_var("TMPDIR", cache);
+    errs::start();
     fonts(home, cache);
+    errs::stage("fonts");
     // the device's name on the bus, until the form gives another
     let label = bus_dir().join("host-label");
     if !label.is_file() {
@@ -249,11 +251,14 @@ fn start(home: &str, cache: &str, name: &str) -> anyhow::Result<()> {
     SFX_VOL.store(load_sfx_vol(), Ordering::Relaxed);
     ANDROID_INPUT.store(load_flag("android_input"), Ordering::Relaxed);
     let (tx, rx) = mpsc::channel::<Msg>();
+    errs::stage("settings read");
     let mut app = build_app(Plat::default(), Sender(tx), false, false, false)?;
     app.configured = true;
     if credentials().is_none() {
+        errs::stage("no bus yet: its form");
         app.open_form();
     }
+    errs::stage("state kept; waiting for the first frame");
     STATE.with(|s| *s.borrow_mut() = Some(State { app, rx, size: (0, 0, 1.0), composing: 0, ear: Default::default() }));
     Ok(())
 }
@@ -300,6 +305,7 @@ pub extern "system" fn Java_dev_agentbus_panel_Native_init(mut env: JNIEnv, _: J
     }
     let (home, cache, name) = (string(&mut env, &home), string(&mut env, &cache), string(&mut env, &name));
     if let Err(e) = start(&home, &cache, &name) {
+        errs::report("start-failed", &format!("{e:#}"));
         let _ = env.throw_new("java/lang/RuntimeException", e.to_string());
     }
 }
@@ -336,6 +342,7 @@ pub extern "system" fn Java_dev_agentbus_panel_Native_draw(env: JNIEnv, _: JObje
         }
         s.app.needs_redraw = false;
         s.app.last_draw = Instant::now();
+        errs::ready();
     });
 }
 

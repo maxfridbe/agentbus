@@ -16,6 +16,7 @@ mod pdf;
 /// LCARS TypeScript programs an agent sends (specs/lcars-ts.md)
 mod prog;
 mod proghost;
+mod errs;
 
 use std::fs;
 use std::path::PathBuf;
@@ -9668,6 +9669,11 @@ fn main() -> anyhow::Result<()> {
     HIDE_OFFLINE.store(load_hide_offline(), Ordering::Relaxed);
     OFFLINE_DAYS.store(load_offline_days(), Ordering::Relaxed);
     KEEP_DAYS.store(load_keep_days(), Ordering::Relaxed);
+    // --report-error TEXT: a report sent to the errors bucket (agents.errors), as a panel that went wrong would
+    if let Some(i) = std::env::args().position(|a| a == "--report-error") {
+        let text = std::env::args().nth(i + 1).unwrap_or_else(|| "a test report".into());
+        return errs::send_now("test", &text).then_some(()).ok_or_else(|| anyhow::anyhow!("the errors bucket did not take it"));
+    }
     // --health: the bus's health (what the menu shows) as markdown, printed
     if std::env::args().any(|a| a == "--health") {
         let h = health(&current_space());
@@ -9691,6 +9697,9 @@ fn main() -> anyhow::Result<()> {
     let snapshot_only = std::env::args().any(|a| a == "--snapshot");
     if !snapshot_only && !claim_instance(daemon)? {
         return Ok(());
+    }
+    if !snapshot_only {
+        errs::start();
     }
     plat_main(daemon, snapshot_only)
 }
@@ -9797,8 +9806,11 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
         register_panel(space)
     };
     let mut me_by_space = std::collections::HashMap::new();
+    errs::stage("spaces read");
     for sp in configured_spaces() {
+        errs::stage(&format!("registering in {sp}"));
         let mut n = register(&sp);
+        errs::stage(&format!("registered in {sp}: {}", if n.is_empty() { "refused" } else { "ok" }));
         if n.is_empty() && !snapshot_only {
             // the bus not answering just now: the panel is still itself (its messages shown, its inbox file watched),
             // and registers in the background until it can (else it would run with no inbox, its history unshown)
@@ -9824,6 +9836,7 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
     if !snapshot_only {
         follow_releases();
     }
+    errs::stage("watching");
 
     let mut app = App {
         plat,
@@ -9945,7 +9958,12 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
         hidden_unread: std::collections::HashMap::new(),
         tx,
     };
+    errs::stage("panel made");
     app.reload_messages();
+    errs::stage("messages read");
+    // (a phone is ready when it has drawn its first frame)
+    #[cfg(not(droid))]
+    errs::ready();
     Ok(app)
 }
 
