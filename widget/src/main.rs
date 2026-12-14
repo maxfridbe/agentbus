@@ -701,6 +701,10 @@ enum Hit {
     Unattach,
     /// ATTACH (beside STT): a file for the message - the phone's own picker, else the LCARS file browser
     Attach,
+    /// a narrow pane's SEND TO (0) and OPT (1): their pane opened or closed
+    Pick(u8),
+    /// SAVE's browser: save the file here, under the name typed
+    SaveHere,
     /// SEARCH (the option row): its box under the heading, opened or closed; the box itself (the keys go to it)
     Search,
     SearchBox,
@@ -1409,6 +1413,8 @@ fn browse_places() -> Vec<(&'static str, PathBuf)> {
 
 /// Where the browser opens: where a file was last attached from, else the first place there is
 static BROWSE_LAST: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+/// where SAVE last put a file (its browser opens there next)
+static SAVE_LAST: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
 fn human_size(n: u64) -> String {
     match n {
@@ -1540,6 +1546,18 @@ fn card_elbow(cr: &Cr, x: f64, y: f64, w: f64, h: f64, head: f64, bar: f64) {
     cr.arc(x + bar / 2.0, y + h - bar / 2.0, bar / 2.0, 0.0, PI);
     cr.line_to(x, y + ro);
     cr.arc(x + ro, y + ro, ro, PI, 1.5 * PI);
+    cr.close_path();
+}
+
+/// A bar rounded at its left end (a narrow pane's arms have a cap at each end).
+fn pill_left(cr: &Cr, x: f64, y: f64, w: f64, h: f64) {
+    use std::f64::consts::PI;
+    let r = h / 2.0;
+    cr.new_path();
+    cr.move_to(x + w, y);
+    cr.line_to(x + w, y + h);
+    cr.line_to(x + r, y + h);
+    cr.arc(x + r, y + r, r, PI / 2.0, 1.5 * PI);
     cr.close_path();
 }
 
@@ -2164,6 +2182,13 @@ struct App {
     menu_scroll: f64,
     /// ATTACH's file browser, while open (it scrolls by menu_scroll: one interrupt at a time)
     browse: Option<Browse>,
+    /// a narrow LCARS pane (no rail): the pane open from the north arm - 0 SEND TO (whom to talk to), 1 OPT (QA, FULL,
+    /// PIN, MENU, UPDATE) - an interrupt, as the menu is; and whether the panel is laid out narrow (as last painted)
+    pick: Option<u8>,
+    compact: std::cell::Cell<bool>,
+    /// SAVE (the viewer's file, on the desktop): the browser open to say where - the file, and the name it is to have
+    /// (with its caret; the keys type into it while the browser is open)
+    saving: Option<(PathBuf, String, usize)>,
     menu_max: std::cell::Cell<f64>,
     /// the user's name (shown on their own messages instead of "you"; /name sets it)
     user_name: String,
@@ -3142,6 +3167,11 @@ impl App {
                 play(snd);
             }
         }
+        // SEND TO or OPT: a choice made in it closes it (the chat, or what was chosen, in its place)
+        if self.pick.is_some() && matches!(hit, Some(Hit::Target(_) | Hit::Qa | Hit::Full | Hit::Pin | Hit::Menu | Hit::Update | Hit::View(_) | Hit::Space(_))) {
+            self.pick = None;
+            self.menu_t = Some(std::time::Instant::now());
+        }
         // a message open in full closes when another of the panel's panes is picked (bug: it stayed over them)
         if matches!(hit, Some(Hit::Target(_) | Hit::Space(_) | Hit::View(_) | Hit::Qa | Hit::Menu | Hit::PageUp | Hit::ToNewest)) {
             self.close_viewer();
@@ -3423,6 +3453,14 @@ impl App {
             Some(Hit::Unattach) => self.attach = None,
             Some(Hit::Attach) => self.start_attach(),
             Some(Hit::Search) => self.toggle_search(),
+            Some(Hit::SaveHere) => self.save_here(),
+            Some(Hit::Pick(k)) => {
+                self.pick = if self.pick == Some(k) { None } else { Some(k) };
+                self.menu_open = false;
+                self.browse = None;
+                self.menu_scroll = 0.0;
+                self.menu_t = Some(std::time::Instant::now());
+            }
             Some(Hit::SearchBox) => {
                 self.search_focus = true;
                 self.kb_focus = true;
@@ -3440,6 +3478,10 @@ impl App {
                 let path = b.dir.join(&e.name);
                 if e.dir {
                     self.browse_to(path);
+                } else if let Some((_, name, caret)) = &mut self.saving {
+                    // saving: a file there lends its name (saved beside it, not over it)
+                    *name = e.name.clone();
+                    *caret = name.len();
                 } else {
                     *BROWSE_LAST.lock().unwrap() = Some(b.dir.clone());
                     self.close_browse();
@@ -3542,7 +3584,7 @@ impl App {
     }
 
     fn interrupted(&self) -> bool {
-        self.menu_open || self.qa.is_some() || self.form.is_some() || self.naming.is_some() || self.browse.is_some()
+        self.menu_open || self.qa.is_some() || self.form.is_some() || self.naming.is_some() || self.browse.is_some() || self.pick.is_some()
     }
 
     /// QA: open the pane for the conversation's target, with a picture of the panel as it is now.
@@ -4538,7 +4580,18 @@ impl App {
         // the Hull: one path, N + W + S, the outer corners convex (ro), the inner concave (ri)
         let n_end = arm_end - cap_w - GUT;
         let s_end = arm_end - cap_w - GUT;
-        hull_c(cr, w.min(n_end), h, sw, nh, sh, ro, ri, s_end);
+        if sw <= 0.0 {
+            // narrow (no rail): the north and south arms apart, each with a cap at its west end too
+            for (y, bh) in [(0.0, nh), (h - sh, sh)] {
+                // (each filled alone: the cap's path starts a new one)
+                pill_left(cr, 0.0, y, cap_w, bh);
+                cr.rectangle(cap_w + GUT, y, (n_end - cap_w - GUT).max(0.0), bh);
+                set(cr, chrome);
+                let _ = cr.fill();
+            }
+        } else {
+            hull_c(cr, w.min(n_end), h, sw, nh, sh, ro, ri, s_end);
+        }
         set(cr, chrome);
         let _ = cr.fill();
         // the caps: the free tips of the arms, semicircles facing the opening (east)
@@ -4563,8 +4616,16 @@ impl App {
         let rail_open = rail.min(w * 0.5).max(96.0);
         // a phone held upright: the viewer takes the whole pane (a program, a PDF want the width), the rail shut
         let viewer_wide = w < 600.0 && self.viewer.is_some();
-        let (sw, nh, sh, ro, ri) = (if self.live || self.naming.is_some() || viewer_wide { RAIL_SHUT } else { rail_open }, 46.0, 34.0, 52.0, 30.0);
+        // narrow: no rail at all - whom to talk to is SEND TO's pane, the north arm's actions OPT's
+        let compact = w < NARROW;
+        self.compact.set(compact);
+        let (sw, nh, sh, ro, ri) = (if compact { 0.0 } else if self.live || self.naming.is_some() || viewer_wide { RAIL_SHUT } else { rail_open }, 46.0, 34.0, 52.0, 30.0);
         self.fill_x.set(sw);
+        if compact {
+            self.rail_hit_w.set(0.0);
+        }
+        // where the arms' controls start: east of the rail's elbow, or of a narrow pane's west caps
+        let west = if compact { 34.0 + GUT } else { rail_open + ri + 4.0 };
         // the navigation on the right: the geometry mirrored (the text in it upright); the Fill unmirrored below
         let mirror = mirrored();
         let _ = cr.save();
@@ -4636,7 +4697,7 @@ impl App {
         set(cr, BLACK);
         let title = "AGENT BUS";
         // Anchor north-arm controls to `rail_open` so toggling ALL PANELS never shifts the buttons under the pointer
-        let tx = rail_open + ri + 4.0;
+        let tx = west;
         let mut x = tx;
         if !narrow {
             cr.move_to(tx, nh - 7.0);
@@ -4653,8 +4714,19 @@ impl App {
         let tight = w < 520.0;
         let mine = if tight { "TO ME".to_string() } else { self.mine_label() };
         let mut views: Vec<(&str, bool, (f64, f64, f64))> = vec![(mine.as_str(), false, LILAC), ("ALL PANELS", true, GREEN)];
-        if tight {
+        if tight && !compact {
             x = sw + 16.0;
+        }
+        if compact {
+            // SEND TO: whom to talk to, in a pane of its own (the rail's place)
+            font(cr, face, 17.0, false);
+            let l = "SEND TO";
+            let bw = text_w(cr, l) + if tight { 26.0 } else { 40.0 };
+            self.segment(cr, x, 0.0, bw, nh, if self.pick == Some(0) { AMBER } else { BLUE }, l, 17.0, Hit::Pick(0));
+            set(cr, BLACK);
+            cr.rectangle(x + bw, 0.0, GUT, nh);
+            let _ = cr.fill();
+            x += bw + GUT;
         }
         let (action_pad, view_pad) = if tight { (18.0, 10.0) } else { (40.0, 28.0) };
         // the actions, at the east end of the north arm, before its cap
@@ -4669,6 +4741,10 @@ impl App {
         actions.push(("MENU", Hit::Menu));
         if self.update_ready {
             actions.insert(0, ("UPDATE", Hit::Update));
+        }
+        // narrow: the actions under OPT, their own pane
+        if compact {
+            actions = vec![("OPT", Hit::Pick(1))];
         }
         font(cr, face, 17.0, false);
         let mut ax = n_end;
@@ -4754,6 +4830,10 @@ impl App {
             let blink = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) / 500) % 2 == 0;
             let color = match hit {
                 Hit::Update => if blink { TEXT } else { ORANGE },
+                // (an update waiting: OPT blinks as UPDATE would)
+                Hit::Pick(_) if self.pick == Some(1) => AMBER,
+                Hit::Pick(_) if self.update_ready && blink => TEXT,
+                Hit::Pick(_) => BLUE,
                 Hit::Menu if self.menu_open => AMBER,
                 Hit::Menu => BLUE,
                 Hit::Qa => ORANGE,
@@ -4769,7 +4849,7 @@ impl App {
         // ---- the west rail: the targets, as edge actions ----
         let targets = self.targets();
         // (naming, or a phone's viewer, takes the Fill: the rail's buttons are put away, not greyed)
-        if !self.live && self.naming.is_none() && !viewer_wide {
+        if !self.live && self.naming.is_none() && !viewer_wide && !compact {
             // the first button sits right under the rail's label (structure) - the label clear above it
             let rail_top = nh + 26.0;
             let rail_bottom = h - sh - ri - 10.0;
@@ -4933,7 +5013,7 @@ impl App {
         // accent, WORK in its red; the hidden one is dim, blinking its colour with a count
         let blink = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) / 500) % 2 == 0;
         // Anchor south-arm space buttons to `rail_open` too so they stay put when ALL PANELS collapses the rail
-        let mut spx = rail_open + ri + 4.0;
+        let mut spx = west;
         font(cr, face, 15.0, false);
         let cur_space = current_space();
         let space_slide_p = self.space_slide.as_ref().map(|(_, _, _, t0)| (t0.elapsed().as_secs_f64() / TOGGLE_SLIDE_S).min(1.0));
@@ -5350,6 +5430,8 @@ impl App {
             self.paint_naming(cr, (fx, fy, fw, fh), since - 0.32);
         } else if self.browse.is_some() && away >= 0.999 {
             self.paint_browse(cr, (fx, fy, fw, fh));
+        } else if self.pick.is_some() && away >= 0.999 {
+            self.paint_pick(cr, (fx, fy, fw, fh));
         } else if self.menu_open && away >= 0.999 {
             // a section in MENU's colour
             let (cx, cy, cw, ch) = self.paint_section_north(cr, (fx, fy, fw, fh), AMBER, "SETTINGS", &[("CLOSE".to_string(), Hit::Menu, RED)], "ESC OR MENU RETURNS TO THE MESSAGES");
@@ -6935,6 +7017,7 @@ impl App {
     }
 
     fn close_browse(&mut self) {
+        self.saving = None;
         if self.browse.take().is_some() {
             self.menu_t = Some(std::time::Instant::now());
         }
@@ -6950,13 +7033,97 @@ impl App {
         self.needs_redraw = true;
     }
 
+    /// A narrow pane's SEND TO (the rail's targets, one a row) or OPT (the north arm's actions), as a section over the
+    /// Fill: a choice closes it
+    fn paint_pick(&self, cr: &Cr, whole: (f64, f64, f64, f64)) {
+        let Some(k) = self.pick else { return };
+        let face = LCARS_FONT;
+        let chrome = self.chrome_now();
+        let targets = self.targets();
+        // (label, second line, colour, hit, unread)
+        let mut rows: Vec<(String, String, (f64, f64, f64), Hit, usize)> = vec![];
+        if k == 0 {
+            for (i, t) in targets.iter().enumerate() {
+                let (l1, l2) = if t == EVERYONE { ("EVERYONE".to_string(), "ALL INBOXES".to_string()) } else { rail_lines(t) };
+                let off = self.offline(t);
+                let l2 = if off { format!("OFFLINE · {l2}") } else { l2 };
+                let color = if i == self.selected && !self.live { chrome } else if off { IDLE_C } else { TARGET_COLORS[i % TARGET_COLORS.len()] };
+                let un = if i == self.selected && !self.live { 0 } else { self.unread(t, &targets) };
+                rows.push((l1, l2, color, Hit::Target(i), un));
+            }
+        } else {
+            if self.update_ready {
+                rows.push(("UPDATE".into(), "A NEW BUILD IS READY: RESTART INTO IT".into(), ORANGE, Hit::Update, 0));
+            }
+            rows.push(("QA".into(), "A BUG REPORT, WITH A PICTURE OF THE PANEL".into(), ORANGE, Hit::Qa, 0));
+            if !cfg!(droid) {
+                rows.push((if self.full { "EXIT FULL" } else { "FULL" }.into(), "THE WHOLE SCREEN".into(), ROSE, Hit::Full, 0));
+            }
+            if self.has_overlay() {
+                rows.push((if self.pinned { "UNPIN" } else { "PIN" }.into(), if self.pinned { "AN OVERLAY AGAIN" } else { "A WINDOW THAT STAYS" }.into(), ROSE, Hit::Pin, 0));
+            }
+            rows.push(("MENU".into(), "SETTINGS".into(), BLUE, Hit::Menu, 0));
+        }
+        let (title, col, foot) = if k == 0 { ("SEND TO  ·  WHOM TO TALK TO", BLUE, "A CHOICE SHOWS ITS CONVERSATION  ·  ESC RETURNS") } else { ("OPTIONS", BLUE, "ESC RETURNS TO THE MESSAGES") };
+        let (cx, cy, cw, ch) = self.paint_section_north(cr, whole, col, title, &[("CLOSE".to_string(), Hit::Pick(k), RED)], foot);
+        let bh = 56.0;
+        let total = rows.len() as f64 * (bh + GUT);
+        self.menu_max.set((total - ch).max(0.0));
+        let scroll = self.menu_scroll.clamp(0.0, self.menu_max.get());
+        let _ = cr.save();
+        cr.rectangle(cx, cy, cw, ch);
+        cr.clip();
+        self.hit_clip.set(Some((cx, cy, cw, ch)));
+        let mut y = cy - scroll;
+        for (l1, l2, color, hit, un) in rows {
+            if y + bh >= cy && y <= cy + ch {
+                // a row as the rail's buttons are: square, the names to the east; a count, black, at the west end
+                rounded_corners(cr, cx, y, cw, bh, [bh / 2.0, 0.0, 0.0, bh / 2.0]);
+                set(cr, color);
+                let _ = cr.fill();
+                self.flash(cr, cx, y, cw, bh);
+                self.hit(cx, y, cw, bh, hit);
+                let mut taken = 0.0;
+                if un > 0 {
+                    font(cr, face, 18.0, false);
+                    let l = un.to_string();
+                    let w = text_w(cr, &l) + 22.0;
+                    set(cr, BLACK);
+                    cr.rectangle(cx + bh / 2.0, y, w, bh);
+                    let _ = cr.fill();
+                    set(cr, color);
+                    cr.move_to(cx + bh / 2.0 + (w - text_w(cr, &l)) / 2.0, y + 34.0);
+                    let _ = show_m(cr, &l);
+                    taken = w + bh / 2.0;
+                }
+                set(cr, BLACK);
+                font(cr, face, 21.0, false);
+                let a = ellipsize(cr, &l1, cw - 30.0 - taken);
+                cr.move_to(cx + cw - 14.0 - text_w(cr, &a), y + 27.0);
+                let _ = show_m(cr, &a);
+                font(cr, face, 13.0, false);
+                let b = ellipsize(cr, &l2, cw - 30.0 - taken);
+                cr.move_to(cx + cw - 14.0 - text_w(cr, &b), y + 46.0);
+                let _ = show_m(cr, &b);
+            }
+            y += bh + GUT;
+        }
+        let _ = cr.restore();
+        self.hit_clip.set(None);
+    }
+
     /// The file browser (ATTACH): a section in ATTACH's colour over the whole Fill - the places along the top, the
     /// folder shown (UP beside it), then its entries: folders (blue) open, files (pictures green, shown small) attach
     fn paint_browse(&self, cr: &Cr, whole: (f64, f64, f64, f64)) {
         let Some(b) = &self.browse else { return };
         let face = LCARS_FONT;
         let to = short_name(&self.chat()).to_uppercase();
-        let (cx, cy, cw, ch) = self.paint_section_north(cr, whole, BLUE, &format!("ATTACH A FILE  ·  TO {to}"), &[("CLOSE".to_string(), Hit::BrowseClose, RED)], "A FILE CHOSEN GOES WITH THE MESSAGE  ·  BACKSPACE GOES UP  ·  ESC CANCELS");
+        let (title, foot) = if self.saving.is_some() {
+            ("SAVE A FILE  ·  WHERE IT GOES".to_string(), "SAVE PUTS IT IN THE FOLDER SHOWN  ·  ENTER SAVES  ·  ESC CANCELS")
+        } else {
+            (format!("ATTACH A FILE  ·  TO {to}"), "A FILE CHOSEN GOES WITH THE MESSAGE  ·  BACKSPACE GOES UP  ·  ESC CANCELS")
+        };
+        let (cx, cy, cw, ch) = self.paint_section_north(cr, whole, BLUE, &title, &[("CLOSE".to_string(), Hit::BrowseClose, RED)], foot);
         let pill = |cr: &Cr, x: f64, y: f64, w: f64, h: f64, color: (f64, f64, f64), hit: Hit| {
             rounded(cr, x, y, w, h, h / 2.0);
             set(cr, color);
@@ -7004,6 +7171,42 @@ impl App {
         cr.move_to(px, y + 23.0);
         let _ = show_m(cr, &shown_t);
         y += 46.0;
+        // SAVE: the name it is to have (the chat's kind of box, the keys in it), SAVE at its east end
+        if let Some((_, name, caret)) = &self.saving {
+            let chrome = self.chrome_now();
+            let (h, sw) = (40.0, 100.0);
+            let bw = cw - sw - GUT;
+            rounded_corners(cr, cx, y, bw, h, [20.0, 0.0, 0.0, 20.0]);
+            set(cr, SURFACE2);
+            let _ = cr.fill_preserve();
+            set(cr, chrome);
+            cr.set_line_width(2.0);
+            let _ = cr.stroke();
+            font(cr, body(), 16.0, false);
+            let pad = 18.0;
+            let c = (*caret).min(name.len());
+            let mut from = 0;
+            while from < c && text_w(cr, &name[from..c]) > bw - 2.0 * pad - 4.0 {
+                from += name[from..].chars().next().map(|ch| ch.len_utf8()).unwrap_or(1);
+            }
+            set(cr, TEXT);
+            cr.move_to(cx + pad, y + 26.0);
+            let _ = show_m(cr, &ellipsize(cr, &name[from..], bw - 2.0 * pad));
+            set(cr, chrome);
+            cr.rectangle(cx + pad + text_w(cr, &name[from..c]), y + 10.0, 2.0, 20.0);
+            let _ = cr.fill();
+            let sx = cx + bw + GUT;
+            rounded_corners(cr, sx, y, sw, h, [0.0, 20.0, 20.0, 0.0]);
+            set(cr, if name.trim().is_empty() { IDLE_C } else { GREEN });
+            let _ = cr.fill();
+            self.flash_r(cr, sx, y, sw, h, [0.0, 20.0, 20.0, 0.0]);
+            self.hit(sx, y, sw, h, Hit::SaveHere);
+            font(cr, face, 18.0, false);
+            set(cr, BLACK);
+            cr.move_to(sx + (sw - text_w(cr, "SAVE")) / 2.0, y + 27.0);
+            let _ = show_m(cr, "SAVE");
+            y += h + 12.0;
+        }
         // the entries, scrolled, clipped to the content
         let top = y;
         let bottom = cy + ch;
@@ -7347,16 +7550,43 @@ impl App {
         }
         #[cfg(not(droid))]
         {
+            // the panel's own file browser, saying where (no dialog of the system's over the panel): it opens where the
+            // last file was saved, else in Downloads; the name as the file came
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
             let name = shown_file_name(&name);
-            let dir = downloads_dir();
-            let to = free_name(&dir, &name);
-            self.status = match fs::create_dir_all(&dir).and_then(|_| fs::copy(&p, &to)) {
-                Ok(_) => format!("saved to {}", to.display()),
-                Err(e) => format!("not saved: {e}"),
-            };
+            let start = SAVE_LAST.lock().unwrap().clone().filter(|d| d.is_dir()).unwrap_or_else(downloads_dir);
+            let _ = fs::create_dir_all(&start);
+            let caret = name.len();
+            self.saving = Some((p, name, caret));
+            self.browse = Some(Browse::open(start));
+            self.menu_scroll = 0.0;
+            self.menu_open = false;
+            self.menu_t = Some(std::time::Instant::now());
         }
         self.needs_redraw = true;
+    }
+
+    /// SAVE's browser: the file copied into the folder shown under the name typed (a file there already keeps its
+    /// own: the new one takes a free name beside it)
+    fn save_here(&mut self) {
+        let (Some((src, name, _)), Some(b)) = (&self.saving, &self.browse) else { return };
+        let name = name.trim().replace(['/', '\\'], "_");
+        if name.is_empty() || name == "." || name == ".." {
+            self.status = "type a name to save it as".into();
+            play(Snd::Denied);
+            self.needs_redraw = true;
+            return;
+        }
+        let dir = b.dir.clone();
+        let to = free_name(&dir, &name);
+        self.status = match fs::copy(src, &to) {
+            Ok(_) => {
+                *SAVE_LAST.lock().unwrap() = Some(dir);
+                format!("saved to {}", to.display())
+            }
+            Err(e) => format!("not saved: {e}"),
+        };
+        self.close_browse();
     }
 
     fn mine_label(&self) -> String {
@@ -7991,6 +8221,29 @@ impl App {
                     }
                 }
             }
+        } else if self.saving.is_some() && self.browse.is_some() && !self.menu_open {
+            // SAVE's browser has the keys: the name (Enter saves, Esc cancels; the list's keys move the list)
+            match ev.keysym {
+                Keysym::Escape => self.close_browse(),
+                Keysym::Return | Keysym::KP_Enter => self.save_here(),
+                Keysym::Up | Keysym::Down | Keysym::Page_Up | Keysym::Page_Down => self.key_inner(ev),
+                _ => {
+                    let Some((src, t, c)) = self.saving.take() else { return };
+                    let typed = std::mem::replace(&mut self.input, t);
+                    let typed_caret = std::mem::replace(&mut self.caret, c);
+                    let attach = self.attach.take();
+                    let rows = std::mem::take(&mut *self.input_rows.borrow_mut());
+                    self.key_inner(ev);
+                    *self.input_rows.borrow_mut() = rows;
+                    let t = std::mem::replace(&mut self.input, typed).replace('\n', " ");
+                    let c = std::mem::replace(&mut self.caret, typed_caret).min(t.len());
+                    self.attach = attach;
+                    // (the browser itself may have closed under the keys)
+                    if self.browse.is_some() {
+                        self.saving = Some((src, t, c));
+                    }
+                }
+            }
         } else if self.search.is_some() && self.search_focus && !self.interrupted() && self.viewer.is_none() && self.naming.is_none() {
             // SEARCH has the keys: Esc closes it, Enter (or Tab) hands them back to the line; the list's own keys
             // still move the list; the rest edits what is looked for as the line is edited
@@ -8082,6 +8335,10 @@ impl App {
             Keysym::Return | Keysym::KP_Enter if self.shift => self.insert("\n"),
             Keysym::F11 => self.toggle_full(),
             Keysym::Escape if self.browse.is_some() => self.close_browse(),
+            Keysym::Escape if self.pick.is_some() => {
+                self.pick = None;
+                self.menu_t = Some(std::time::Instant::now());
+            }
             Keysym::BackSpace if self.browse.is_some() && self.input.is_empty() => {
                 if let Some(up) = self.browse.as_ref().and_then(|b| b.dir.parent().map(|p| p.to_path_buf())) {
                     self.browse_to(up);
@@ -8100,7 +8357,7 @@ impl App {
             Keysym::Page_Up | Keysym::Page_Down => {
                 let up = ev.keysym == Keysym::Page_Up;
                 let page = (self.height as f64 / self.zoom * 0.6).max(120.0);
-                if self.menu_open || self.browse.is_some() {
+                if self.menu_open || self.browse.is_some() || self.pick.is_some() {
                     self.menu_scroll = (self.menu_scroll + if up { -page } else { page }).clamp(0.0, self.menu_max.get());
                 } else if self.theme == Theme::Lcars {
                     self.scroll_px_by(if up { page } else { -page }, true);
@@ -8773,7 +9030,7 @@ impl App {
                     self.rail_scroll = (self.rail_scroll - d).clamp(0.0, self.rail_max.get());
                 } else if self.viewer.is_some() {
                     self.view_scroll(-d);
-                } else if self.menu_open || self.browse.is_some() {
+                } else if self.menu_open || self.browse.is_some() || self.pick.is_some() {
                     self.menu_scroll = (self.menu_scroll - d).clamp(0.0, self.menu_max.get());
                 } else if self.theme == Theme::Lcars {
                     self.scroll_px_by(d, false);
@@ -8812,7 +9069,7 @@ impl App {
         // the drag handle: the gap between the west rail and the messages (LCARS, nothing interrupting)
         if self.theme == Theme::Lcars && !self.live && !self.interrupted() && self.viewer.is_none() {
             let h = self.height as f64 / self.zoom;
-            let near = (dx - self.rail_edge()).abs() <= 9.0 && dy > 76.0 && dy < h - 64.0;
+            let near = !self.compact.get() && (dx - self.rail_edge()).abs() <= 9.0 && dy > 76.0 && dy < h - 64.0;
             match kind {
                 Ptr::Press if near => {
                     self.dragging_rail = true;
@@ -9015,7 +9272,7 @@ impl App {
                     return cursor;
                 }
                 self.view_scroll(d);
-            } else if self.menu_open || self.browse.is_some() {
+            } else if self.menu_open || self.browse.is_some() || self.pick.is_some() {
                 let d = if value120 != 0 { value120 as f64 / 120.0 * 60.0 } else { absolute };
                 self.menu_scroll = (self.menu_scroll + d).clamp(0.0, self.menu_max.get());
                 self.needs_redraw = true;
@@ -9541,7 +9798,21 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
     };
     let mut me_by_space = std::collections::HashMap::new();
     for sp in configured_spaces() {
-        let n = register(&sp);
+        let mut n = register(&sp);
+        if n.is_empty() && !snapshot_only {
+            // the bus not answering just now: the panel is still itself (its messages shown, its inbox file watched),
+            // and registers in the background until it can (else it would run with no inbox, its history unshown)
+            n = panel_queue();
+            let sp2 = sp.clone();
+            std::thread::spawn(move || {
+                for k in 0u64.. {
+                    std::thread::sleep(Duration::from_secs((5 * (k + 1)).min(60)));
+                    if !register_panel(&sp2).is_empty() {
+                        break;
+                    }
+                }
+            });
+        }
         if !snapshot_only && !n.is_empty() {
             watch_inbox(inbox_dir(&sp).join(format!("{n}.jsonl")), sp.clone(), tx.clone());
         }
@@ -9645,6 +9916,9 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
         health: String::new(),
         menu_scroll: 0.0,
         browse: None,
+        pick: None,
+        compact: std::cell::Cell::new(false),
+        saving: None,
         menu_max: std::cell::Cell::new(0.0),
         update_ready: false,
         form: None,
@@ -9791,6 +10065,17 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
             app.osk = true;
         }
         // --browse DIR: ATTACH's file browser open on DIR; --attached FILE: a file attached to the line
+        // --saving FILE: SAVE's browser open for FILE (in Downloads)
+        if let Some(f) = std::env::args().position(|a| a == "--saving").and_then(|j| std::env::args().nth(j + 1)) {
+            let name = PathBuf::from(&f).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let c = name.len();
+            app.saving = Some((PathBuf::from(&f), name, c));
+            app.browse = Some(Browse::open(downloads_dir()));
+        }
+        // --pick 0|1: a narrow pane's SEND TO or OPT open
+        if let Some(k) = std::env::args().position(|a| a == "--pick").and_then(|j| std::env::args().nth(j + 1)).and_then(|v| v.parse::<u8>().ok()) {
+            app.pick = Some(k.min(1));
+        }
         if let Some(d) = std::env::args().position(|a| a == "--browse").and_then(|j| std::env::args().nth(j + 1)) {
             app.browse = Some(Browse::open(PathBuf::from(d)));
         }
