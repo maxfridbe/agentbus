@@ -701,6 +701,9 @@ enum Hit {
     Unattach,
     /// ATTACH (beside STT): a file for the message - the phone's own picker, else the LCARS file browser
     Attach,
+    /// SEARCH (the option row): its box under the heading, opened or closed; the box itself (the keys go to it)
+    Search,
+    SearchBox,
     /// the file browser: leave it; a place (PICTURES, DOWNLOADS...); the folder above; an entry (a folder opens, a
     /// file is attached)
     BrowseClose,
@@ -1335,13 +1338,19 @@ fn nearest_caret(rows: &[(f64, f64, Vec<(usize, f64)>)], dx: f64, dy: f64) -> Op
     row.2.iter().min_by(|a, c| (a.1 - dx).abs().total_cmp(&(c.1 - dx).abs())).map(|v| v.0)
 }
 
-/// The widths of STT, KEYS and SEND beside the line (0: not shown), narrower where the pane is
-/// The chat box's buttons' widths: ATTACH, STT, KEYS, SEND (0: not shown)
-fn line_buttons(pane: f64, attach: bool, talk: bool, keys: bool) -> [f64; 4] {
-    let narrow = |full: f64| if pane < 560.0 { (pane * 0.16).clamp(40.0, 80.0) } else { full };
-    // (ATTACH is "+" on a narrow pane: four full buttons would leave the line no room)
-    [if attach { if pane < 560.0 { (pane * 0.1).clamp(34.0, 52.0) } else { 96.0 } } else { 0.0 }, if talk { narrow(104.0) } else { 0.0 }, if keys { narrow(80.0) } else { 0.0 }, narrow(96.0)]
+/// SEND's width beside the line, narrower where the pane is (ATTACH, STT, KEYS and SEARCH are in the row over it)
+fn send_w(pane: f64) -> f64 {
+    if pane < 560.0 { (pane * 0.16).clamp(40.0, 80.0) } else { 96.0 }
 }
+
+/// The line's own width in a pane `pane` wide: SEND beside it
+fn line_w(pane: f64) -> f64 {
+    pane - send_w(pane) - GUT
+}
+
+/// The option row over the line: its pills' height, and the row's with the gap under it
+const OPT_PILL: f64 = 34.0;
+const OPT_ROW: f64 = OPT_PILL + 10.0;
 
 /// The file browser (ATTACH, where the panel draws its own: Linux, Windows): a folder's entries, folders first
 struct Browse {
@@ -2055,6 +2064,10 @@ struct App {
     swipe_alts: Vec<String>,
     /// the keyboard is on the panel (the caret shows, the placeholder goes)
     kb_focus: bool,
+    /// SEARCH: open under the conversation's heading - what is looked for (the messages shown are those with it), its
+    /// caret, and whether the keys go to it (else to the line)
+    search: Option<(String, usize)>,
+    search_focus: bool,
     /// LCARS: the west rail's width (the drag handle between it and the messages moves it); kept in the settings
     rail_w: f64,
     /// the pointer is on the drag handle; it is being dragged
@@ -2246,8 +2259,8 @@ impl App {
     pub(crate) fn paint_input_line(&self, cr: &Cr, mx: f64, mw: f64, bottom: f64, ipad: f64) -> f64 {
         let face = LCARS_FONT;
         let chrome = self.chrome_now();
-        let [att_w, talk_w, keys_w, send_w] = line_buttons(mw, self.can_attach(), !self.sttme.is_empty(), self.has_touch() || self.osk);
-        let iw = [att_w, talk_w, keys_w, send_w].iter().filter(|w| **w > 0.0).fold(mw, |left, w| left - w - GUT);
+        let send_w = send_w(mw);
+        let iw = line_w(mw);
         let osk_h = self.osk_h();
         let (ilines, ih) = self.input_layout(cr, iw - 2.0 * ipad);
         let iy = bottom - 16.0 - ih - osk_h;
@@ -2258,7 +2271,7 @@ impl App {
         rounded_corners(cr, mx, iy, iw, ih, [20.0, 0.0, 0.0, 20.0]);
         set(cr, SURFACE2);
         let _ = cr.fill_preserve();
-        set(cr, if self.focused { chrome } else { DIM });
+        set(cr, if self.focused && !(self.search_focus && self.search.is_some()) { chrome } else { DIM });
         cr.set_line_width(2.0);
         let _ = cr.stroke();
         self.hit(mx, iy, iw, ih, Hit::Input);
@@ -2301,7 +2314,7 @@ impl App {
                 ly += 22.0;
             }
             *self.input_rows.borrow_mut() = geo;
-        } else if self.focused && self.kb_focus {
+        } else if self.focused && self.kb_focus && !(self.search_focus && self.search.is_some()) {
             // focused and empty: no placeholder, the caret waits
             set(cr, chrome);
             cr.rectangle(mx + ipad, iy + 10.0, 2.0, 20.0);
@@ -2316,61 +2329,10 @@ impl App {
             cr.move_to(mx + ipad, iy + 26.0);
             let _ = show_m(cr, &ellipsize(cr, hint, iw - 2.0 * ipad));
         }
-        let mut sx = mx + iw + GUT;
+        let sx = mx + iw + GUT;
         // (small buttons take smaller names)
         let size = if send_w < 46.0 { 12.0 } else if send_w < 70.0 { 14.0 } else { 18.0 };
-        if att_w > 0.0 {
-            // ATTACH: a file for the message (lit while one is attached)
-            cr.rectangle(sx, iy, att_w, ih);
-            set(cr, if self.attach.is_some() { AMBER } else { ROSE });
-            let _ = cr.fill();
-            self.flash(cr, sx, iy, att_w, ih);
-            self.hit(sx, iy, att_w, ih, Hit::Attach);
-            font(cr, face, if att_w < 60.0 { 26.0 } else { size }, false);
-            set(cr, BLACK);
-            let al = if att_w < 60.0 { "+" } else { "ATTACH" };
-            cr.move_to(sx + (att_w - text_w(cr, al)) / 2.0, iy + ih / 2.0 + 7.0);
-            let _ = show_m(cr, al);
-            sx += att_w + GUT;
-        }
-        if talk_w > 0.0 {
-            // STT: held, it listens (lit white); let go, sttme writes what was said into the line
-            cr.rectangle(sx, iy, talk_w, ih);
-            set(cr, if self.transcribing { AMBER } else { GREEN });
-            let _ = cr.fill();
-            self.flash(cr, sx, iy, talk_w, ih);
-            self.hit(sx, iy, talk_w, ih, Hit::Talk);
-            let tl = if self.talk.is_some() || self.listening.is_some() { "LISTENING" } else if self.transcribing { "HEARING" } else { "STT" };
-            font(cr, face, size, false);
-            set(cr, BLACK);
-            // (a small button has no room for the long words: lit white, with dots, while it listens)
-            let tl = if text_w(cr, tl) + 6.0 > talk_w { "• • •" } else { tl };
-            cr.move_to(sx + (talk_w - text_w(cr, tl)) / 2.0, iy + ih / 2.0 + 7.0);
-            let _ = show_m(cr, tl);
-            // sttme's trace, over the messages just above STT
-            // (a pane narrower than the capsule: shrunk to fit it)
-            let k = (mw / 320.0).min(1.0);
-            let cx = if k < 1.0 { mx + mw / 2.0 } else { (sx + talk_w / 2.0).clamp(mx + 170.0, (mx + mw - 170.0).max(mx + 170.0)) };
-            let _ = cr.save();
-            cr.translate(cx, iy);
-            cr.scale(k, k);
-            self.paint_trace(cr, 0.0, 0.0);
-            let _ = cr.restore();
-            sx += talk_w + GUT;
-        }
-        if keys_w > 0.0 {
-            // KEYS: the on-screen keyboard (lit while it shows)
-            cr.rectangle(sx, iy, keys_w, ih);
-            set(cr, if self.osk { AMBER } else { LILAC });
-            let _ = cr.fill();
-            self.flash(cr, sx, iy, keys_w, ih);
-            self.hit(sx, iy, keys_w, ih, Hit::Keys);
-            font(cr, face, size, false);
-            set(cr, BLACK);
-            cr.move_to(sx + (keys_w - text_w(cr, "KEYS")) / 2.0, iy + ih / 2.0 + 7.0);
-            let _ = show_m(cr, "KEYS");
-            sx += keys_w + GUT;
-        }
+        self.paint_line_opts(cr, mx, mw, iy - OPT_ROW);
         // SEND: square where it faces the box, rounded at its free east end
         rounded_corners(cr, sx, iy, send_w, ih, [0.0, 20.0, 20.0, 0.0]);
         set(cr, if typed || self.attach.is_some() { ORANGE } else { (0.45, 0.32, 0.24) });
@@ -2383,7 +2345,164 @@ impl App {
         let act = if self.naming.is_some() { "SET" } else { "SEND" };
         cr.move_to(sx + (send_w - text_w(cr, act)) / 2.0, iy + ih / 2.0 + 7.0);
         let _ = show_m(cr, act);
-        iy
+        iy - self.opt_h()
+    }
+
+    /// The option row's pills over the line: ATTACH, STT, KEYS where they apply, and SEARCH in the chat
+    fn line_opts(&self) -> Vec<(&'static str, Hit, (f64, f64, f64))> {
+        let mut v = vec![];
+        if self.can_attach() {
+            v.push(("ATTACH", Hit::Attach, if self.attach.is_some() { AMBER } else { ROSE }));
+        }
+        if !self.sttme.is_empty() {
+            let tl = if self.talk.is_some() || self.listening.is_some() { "LISTENING" } else if self.transcribing { "HEARING" } else { "STT" };
+            v.push((tl, Hit::Talk, if self.transcribing { AMBER } else { GREEN }));
+        }
+        if self.has_touch() || self.osk {
+            v.push(("KEYS", Hit::Keys, if self.osk { AMBER } else { LILAC }));
+        }
+        if self.naming.is_none() && self.viewer.is_none() {
+            v.push(("SEARCH", Hit::Search, if self.search.is_some() { AMBER } else { BLUE }));
+        }
+        v
+    }
+
+    /// An edit made as the line is edited, on SEARCH's text and caret instead (what is attached, and the line's rows,
+    /// left as they were)
+    fn search_edit(&mut self, f: impl FnOnce(&mut App)) {
+        let Some((t, c)) = self.search.take() else { return f(self) };
+        let typed = std::mem::replace(&mut self.input, t.replace('\n', " "));
+        let typed_caret = std::mem::replace(&mut self.caret, c);
+        let attach = self.attach.take();
+        let rows = std::mem::take(&mut *self.input_rows.borrow_mut());
+        f(self);
+        *self.input_rows.borrow_mut() = rows;
+        let t = std::mem::replace(&mut self.input, typed).replace('\n', " ");
+        let c = std::mem::replace(&mut self.caret, typed_caret).min(t.len());
+        self.attach = attach;
+        self.search = Some((t, c));
+        self.scroll_to.set(0.0);
+        self.scroll_px.set(0.0);
+    }
+
+    /// SEARCH: its box opened (the keys go to it) or closed (the whole conversation again, the keys to the line)
+    fn toggle_search(&mut self) {
+        if self.search.take().is_none() {
+            self.search = Some((String::new(), 0));
+            self.search_focus = true;
+            self.kb_focus = true;
+        } else {
+            self.search_focus = false;
+        }
+        self.scroll_to.set(0.0);
+        self.scroll_px.set(0.0);
+        self.card_h_cache.borrow_mut().clear();
+        self.needs_redraw = true;
+    }
+
+    /// SEARCH's box under the heading: the chat's kind of box (rounded, outlined; the caret while the keys are in it),
+    /// how many messages have it, CLOSE; its height with the gap under it
+    fn paint_search(&self, cr: &Cr, mx: f64, y: f64, mw: f64) -> f64 {
+        let Some((text, caret)) = &self.search else { return 0.0 };
+        let chrome = self.chrome_now();
+        let h = 40.0;
+        let close_w = if mw < 420.0 { 70.0 } else { 90.0 };
+        let n = if text.trim().is_empty() { None } else { Some(self.cards().len()) };
+        font(cr, LCARS_FONT, 15.0, false);
+        let count = n.map(|n| if n == 1 { "1 MESSAGE".to_string() } else { format!("{n} MESSAGES") }).unwrap_or_default();
+        let count_w = if count.is_empty() || mw < 420.0 { 0.0 } else { text_w(cr, &count) + 24.0 };
+        let bw = mw - close_w - GUT - count_w;
+        rounded_corners(cr, mx, y, bw, h, [20.0, 0.0, 0.0, 20.0]);
+        set(cr, SURFACE2);
+        let _ = cr.fill_preserve();
+        let on = self.search_focus && self.focused;
+        set(cr, if on { chrome } else { DIM });
+        cr.set_line_width(2.0);
+        let _ = cr.stroke();
+        self.hit(mx, y, bw, h, Hit::SearchBox);
+        let pad = 18.0;
+        if text.is_empty() && !on {
+            font(cr, LCARS_FONT, 16.0, false);
+            set(cr, DIM);
+            cr.move_to(mx + pad, y + 26.0);
+            let _ = show_m(cr, &ellipsize(cr, "SEARCH THIS CONVERSATION", bw - 2.0 * pad));
+        } else {
+            font(cr, body(), 16.0, false);
+            // (a long search keeps its end, where the caret is)
+            let c = (*caret).min(text.len());
+            let mut from = 0;
+            while from < c && text_w(cr, &text[from..c]) > bw - 2.0 * pad - 4.0 {
+                from += text[from..].chars().next().map(|ch| ch.len_utf8()).unwrap_or(1);
+            }
+            let shown = &text[from..];
+            set(cr, TEXT);
+            cr.move_to(mx + pad, y + 26.0);
+            let _ = show_m(cr, &ellipsize(cr, shown, bw - 2.0 * pad));
+            if on {
+                set(cr, chrome);
+                cr.rectangle(mx + pad + text_w(cr, &text[from..c]), y + 10.0, 2.0, 20.0);
+                let _ = cr.fill();
+            }
+        }
+        if count_w > 0.0 {
+            font(cr, LCARS_FONT, 15.0, false);
+            set(cr, if n == Some(0) { RED } else { chrome });
+            cr.move_to(mx + bw + (count_w - text_w(cr, &count)) / 2.0 + GUT / 2.0, y + 26.0);
+            let _ = show_m(cr, &count);
+        }
+        // CLOSE: square where it faces the box, rounded at its free east end
+        let cx = mx + mw - close_w;
+        rounded_corners(cr, cx, y, close_w, h, [0.0, 20.0, 20.0, 0.0]);
+        set(cr, RED);
+        let _ = cr.fill();
+        self.flash_r(cr, cx, y, close_w, h, [0.0, 20.0, 20.0, 0.0]);
+        self.hit(cx, y, close_w, h, Hit::Search);
+        font(cr, LCARS_FONT, 16.0, false);
+        set(cr, BLACK);
+        cr.move_to(cx + (close_w - text_w(cr, "CLOSE")) / 2.0, y + 26.0);
+        let _ = show_m(cr, "CLOSE");
+        h + 12.0
+    }
+
+    /// The option row's height with its gap (0: no row)
+    pub(crate) fn opt_h(&self) -> f64 {
+        if self.line_opts().is_empty() { 0.0 } else { OPT_ROW }
+    }
+
+    /// The option row at `y`: pills with a gutter between (as the file browser's places), SEARCH at the east end;
+    /// STT's trace over it
+    fn paint_line_opts(&self, cr: &Cr, mx: f64, mw: f64, y: f64) {
+        let opts = self.line_opts();
+        if opts.is_empty() {
+            return;
+        }
+        let narrow = mw < 420.0;
+        font(cr, LCARS_FONT, if narrow { 14.0 } else { 16.0 }, false);
+        let widths: Vec<f64> = opts.iter().map(|(l, _, _)| text_w(cr, l) + if narrow { 22.0 } else { 36.0 }).collect();
+        let mut x = mx;
+        for (i, ((label, hit, color), w)) in opts.iter().zip(&widths).enumerate() {
+            // SEARCH keeps to the east end
+            let px = if matches!(hit, Hit::Search) && i > 0 { (mx + mw - w).max(x) } else { x };
+            rounded(cr, px, y, *w, OPT_PILL, OPT_PILL / 2.0);
+            set(cr, *color);
+            let _ = cr.fill();
+            self.flash_r(cr, px, y, *w, OPT_PILL, [OPT_PILL / 2.0; 4]);
+            self.hit(px, y, *w, OPT_PILL, hit.clone());
+            set(cr, BLACK);
+            cr.move_to(px + (w - text_w(cr, label)) / 2.0, y + 23.0);
+            let _ = show_m(cr, label);
+            if matches!(hit, Hit::Talk) {
+                // sttme's trace, over the messages just above STT (a pane narrower than the capsule: shrunk to fit)
+                let k = (mw / 320.0).min(1.0);
+                let cx = if k < 1.0 { mx + mw / 2.0 } else { (px + w / 2.0).clamp(mx + 170.0, (mx + mw - 170.0).max(mx + 170.0)) };
+                let _ = cr.save();
+                cr.translate(cx, y);
+                cr.scale(k, k);
+                self.paint_trace(cr, 0.0, 0.0);
+                let _ = cr.restore();
+            }
+            x = px + w + GUT;
+        }
     }
 
     /// The keyboard's letter keys as they were drawn: (letter, x, y, w, h)
@@ -2846,6 +2965,9 @@ impl App {
             return self.form_edit(f);
         }
         let on_qa = self.qa.as_ref().is_some_and(|q| q.marking.is_none()) && self.viewer.is_none() && !self.menu_open;
+        if !on_qa && self.search.is_some() && self.search_focus && self.viewer.is_none() && self.naming.is_none() {
+            return self.search_edit(f);
+        }
         if !on_qa {
             f(self);
             return;
@@ -3300,6 +3422,11 @@ impl App {
             }
             Some(Hit::Unattach) => self.attach = None,
             Some(Hit::Attach) => self.start_attach(),
+            Some(Hit::Search) => self.toggle_search(),
+            Some(Hit::SearchBox) => {
+                self.search_focus = true;
+                self.kb_focus = true;
+            }
             Some(Hit::BrowseClose) => self.close_browse(),
             Some(Hit::BrowseTo(dir)) => self.browse_to(dir),
             Some(Hit::BrowseUp) => {
@@ -3338,6 +3465,7 @@ impl App {
             }
             Some(Hit::ToNewest) => self.to_newest(),
             Some(Hit::Input) => {
+                self.search_focus = false;
                 let (dx, dy) = (x / self.zoom, y / self.zoom);
                 self.caret_at(self.fill_lx(dx), dy);
             }
@@ -4949,10 +5077,10 @@ impl App {
         let (mx, mw) = (fx + 28.0, fw - 56.0);
         // (a narrow line keeps less of itself for margins)
         let ipad = if mw < 300.0 { 10.0 } else { 22.0 };
-        let line_w = line_buttons(mw, self.can_attach(), !self.sttme.is_empty(), self.has_touch() || self.osk).iter().filter(|w| **w > 0.0).fold(mw, |left, w| left - w - GUT);
+        let line_w = line_w(mw);
         let (_, input_h) = self.input_layout(cr, line_w - 2.0 * ipad);
         let osk_h = self.osk_h();
-        let input_y = fy + fh - input_h - 16.0 - osk_h;
+        let input_y = fy + fh - input_h - 16.0 - osk_h - self.opt_h();
         let attach_h = if self.attach.is_some() { 64.0 } else { 0.0 };
         // the heading, as the menu's: who this conversation is with (or the traffic), in amber over a rule
         let who = if self.live {
@@ -4967,7 +5095,9 @@ impl App {
         set(cr, main);
         cr.rectangle(mx, fy + 56.0, mw, 3.0);
         let _ = cr.fill();
-        let floor = fy + 68.0;
+        // SEARCH, open: its box under the rule, the list beneath it
+        let search_h = if self.search.is_some() { self.paint_search(cr, mx, fy + 68.0, mw) } else { 0.0 };
+        let floor = fy + 68.0 + search_h;
         let bot_lim = input_y - 14.0 - attach_h;
         let cards = self.cards();
         // the list's geometry: every card's height (cached), how far it can scroll
@@ -6743,7 +6873,14 @@ impl App {
             mine = self.msgs.iter().filter(|e| self.chat_of(e, &targets) == chat).cloned().collect();
             &mine
         };
+        // SEARCH: only the messages with what is looked for (in what they say, who sent them, or their file's name)
+        let want = self.search.as_ref().map(|(t, _)| t.trim().to_lowercase()).filter(|t| !t.is_empty());
         list.iter()
+            .filter(|e| {
+                want.as_ref().is_none_or(|w| {
+                    e.body.to_lowercase().contains(w) || short_name(&e.from).to_lowercase().contains(w) || e.file.as_ref().is_some_and(|f| f.to_string_lossy().to_lowercase().contains(w))
+                })
+            })
             .map(|e| Card {
                 time: clock(e.ts),
                 title: if e.from == self.me {
@@ -7032,9 +7169,9 @@ impl App {
         let _ = cr.fill();
         // the line to type in, under the title (the chat's own control: STT, KEYS and the keyboard, SET), sliding
         // down out of the rule; the keyboard, when up, under it
-        let iw = line_buttons(mw, self.can_attach(), !self.sttme.is_empty(), self.has_touch() || self.osk).iter().filter(|w| **w > 0.0).fold(mw, |left, w| left - w - GUT);
+        let iw = line_w(mw);
         let (_, ih) = self.input_layout(cr, iw - 2.0 * ipad);
-        let line_bottom = fy + 78.0 + ih + 16.0 + self.osk_h();
+        let line_bottom = fy + 78.0 + self.opt_h() + ih + 16.0 + self.osk_h();
         let a = k(0.25, 0.40);
         let _ = cr.save();
         cr.rectangle(fx, fy + 60.0, fw, fh - 60.0);
@@ -7854,6 +7991,16 @@ impl App {
                     }
                 }
             }
+        } else if self.search.is_some() && self.search_focus && !self.interrupted() && self.viewer.is_none() && self.naming.is_none() {
+            // SEARCH has the keys: Esc closes it, Enter (or Tab) hands them back to the line; the list's own keys
+            // still move the list; the rest edits what is looked for as the line is edited
+            match ev.keysym {
+                Keysym::Escape => self.toggle_search(),
+                Keysym::Return | Keysym::KP_Enter | Keysym::Tab => self.search_focus = false,
+                Keysym::Up | Keysym::Down | Keysym::Page_Up | Keysym::Page_Down => self.key_inner(ev),
+                _ => self.search_edit(|app| app.key_inner(ev)),
+            }
+            self.card_h_cache.borrow_mut().clear();
         } else {
             self.key_inner(ev);
         }
@@ -9446,6 +9593,8 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
         swipe_word: None,
         swipe_alts: vec![],
         kb_focus: false,
+        search: None,
+        search_focus: false,
         rail_w: load_rail(),
         rail_scroll: 0.0,
         rail_max: std::cell::Cell::new(0.0),
@@ -9644,6 +9793,12 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
         // --browse DIR: ATTACH's file browser open on DIR; --attached FILE: a file attached to the line
         if let Some(d) = std::env::args().position(|a| a == "--browse").and_then(|j| std::env::args().nth(j + 1)) {
             app.browse = Some(Browse::open(PathBuf::from(d)));
+        }
+        // --search TEXT: SEARCH open, looking for TEXT
+        if let Some(t) = std::env::args().position(|a| a == "--search").and_then(|j| std::env::args().nth(j + 1)) {
+            app.search = Some((t.clone(), t.len()));
+            app.search_focus = true;
+            app.focused = true;
         }
         if let Some(f) = std::env::args().position(|a| a == "--attached").and_then(|j| std::env::args().nth(j + 1)) {
             app.attach = Some(PathBuf::from(f));

@@ -619,8 +619,8 @@ impl App {
         set(cr, BLACK);
         let top = {
             // (measured first: the black behind it, then the line itself)
-            let iw = line_buttons(bw, self.can_attach(), !self.sttme.is_empty(), self.has_touch() || self.osk).iter().filter(|w| **w > 0.0).fold(bw, |left, w| left - w - GUT);
-            bottom - 16.0 - self.input_layout(cr, iw - 2.0 * ipad).1 - self.osk_h() - 34.0
+            let iw = super::line_w(bw);
+            bottom - 16.0 - self.input_layout(cr, iw - 2.0 * ipad).1 - self.osk_h() - self.opt_h() - 34.0
         };
         cr.rectangle(bx, top - 6.0, bw, bottom - top + 6.0);
         let _ = cr.fill();
