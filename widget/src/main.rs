@@ -17,6 +17,7 @@ mod pdf;
 mod prog;
 mod proghost;
 mod errs;
+mod mesh;
 
 use std::fs;
 use std::path::PathBuf;
@@ -1852,6 +1853,24 @@ fn clamp_pan(pan: (f64, f64), shown: (f64, f64), bx: (f64, f64)) -> (f64, f64) {
     (lim(pan.0, shown.0, bx.0), lim(pan.1, shown.1, bx.1))
 }
 
+/// A model's move: as far as keeps some of it in the box
+fn model_pan(pan: (f64, f64), zoom: f64, (bw, bh): (f64, f64)) -> (f64, f64) {
+    let (lx, ly) = (bw / 2.0 + bw.min(bh) * 0.4 * zoom, bh / 2.0 + bw.min(bh) * 0.4 * zoom);
+    (pan.0.clamp(-lx, lx), pan.1.clamp(-ly, ly))
+}
+
+/// A model turned by a drag (px): across turns it about up, along tilts it (not past straight down or up)
+fn orbit_by((yaw, pitch): (f64, f64), (dx, dy): (f64, f64)) -> (f64, f64) {
+    (yaw + dx * 0.01, (pitch + dy * 0.01).clamp(-1.55, 1.55))
+}
+
+/// A size in few figures (12.5, 0.031, 1200)
+fn fmt_g(x: f32) -> String {
+    let x = x as f64;
+    let d = if x >= 100.0 { 0 } else if x >= 10.0 { 1 } else if x >= 1.0 { 2 } else { 3 };
+    format!("{x:.d$}")
+}
+
 /// A bus file's name as sent (the cache adds "<ts>-<hash8>-" before it)
 fn shown_file_name(n: &str) -> String {
     let mut parts = n.splitn(3, '-');
@@ -1992,6 +2011,11 @@ struct Viewer {
     other: bool,
     /// the mouse dragging the picture: where it went down, the pan then
     panning: Option<((f64, f64), (f64, f64))>,
+    /// a 3D model (STL, OBJ): drawn turned (yaw, pitch), zoomed and moved as a picture is
+    model: Option<std::rc::Rc<mesh::Model>>,
+    orbit: (f64, f64),
+    /// the mouse turning the model: where it went down, the turn then
+    turning: Option<((f64, f64), (f64, f64))>,
 }
 
 /// The live tap's reader: amqp_consume.py (Linux); a poller of the management API (Windows)
@@ -2110,6 +2134,8 @@ struct App {
     view_body: std::cell::Cell<(f64, f64, f64, f64)>,
     /// the viewer's picture: its box, and its size there as it fits (zoom 1)
     view_img: std::cell::Cell<Option<(f64, f64, f64, f64, f64, f64)>>,
+    /// the model as last drawn, and how (size, scale, turn, zoom, pan): drawn again only when that changes
+    model_img: std::cell::RefCell<Option<([f64; 9], ImageSurface)>>,
     /// two fingers on the picture: theirs ids, where each is, and the zoom, pan and spread when the second came down
     pinch: Option<Pinch>,
     /// the last tap or click on the picture (a second soon after, near it, zooms)
@@ -3269,6 +3295,13 @@ impl App {
             Some(Hit::ViewCopyFile) => self.copy_view_file(),
             Some(Hit::ViewSave) => self.save_view_file(),
             Some(Hit::ViewZoom(d)) => {
+                if d == 0 {
+                    // a model as it was first shown: turned back, centred
+                    if let Some(v) = self.viewer.as_mut().filter(|v| v.model.is_some()) {
+                        v.orbit = (mesh::Cam::default().yaw, mesh::Cam::default().pitch);
+                        v.pan = (0.0, 0.0);
+                    }
+                }
                 let z = self.viewer.as_ref().map(|v| v.zoom).unwrap_or(1.0);
                 let to = match d {
                     0 => 1.0,
@@ -3889,8 +3922,10 @@ impl App {
         let is_prog = prog.is_some();
         // a PDF: its pages drawn in Rust (hayro), shown as pictures are
         let pdf = file.as_ref().filter(|f| image.is_none() && !is_prog && pdf::is_pdf(f)).and_then(|f| pdf::pages(f).map(|n| (f.clone(), n, 0)));
+        // a 3D model: read into triangles, drawn turned as it is looked at
+        let model = file.as_ref().filter(|f| image.is_none() && !is_prog && pdf.is_none() && mesh::is_model(f)).and_then(|f| mesh::load(f)).map(std::rc::Rc::new);
         let mut other = false;
-        let text = if image.is_some() || is_prog || pdf.is_some() {
+        let text = if image.is_some() || is_prog || pdf.is_some() || model.is_some() {
             None
         } else if let Some(f) = &file {
             match fs::metadata(f).ok().filter(|m| m.len() < 2_000_000).and_then(|_| fs::read(f).ok()).and_then(|b| String::from_utf8(b).ok()) {
@@ -3925,7 +3960,7 @@ impl App {
                 (base.0 + (grey.0 - base.0) * k, base.1 + (grey.1 - base.1) * k, base.2 + (grey.2 - base.2) * k)
             })
         });
-        self.viewer = Some(Viewer { title, text, image, path: file, size: prev_size, scroll: 0.0, sel: None, dragging: false, msg_idx, origin: if is_nav { None } else { origin }, card_color, opened, closing: None, prog, zoom: 1.0, pan: (0.0, 0.0), pdf, other, panning: None });
+        self.viewer = Some(Viewer { title, text, image, path: file, size: prev_size, scroll: 0.0, sel: None, dragging: false, msg_idx, origin: if is_nav { None } else { origin }, card_color, opened, closing: None, prog, zoom: 1.0, pan: (0.0, 0.0), pdf, other, panning: None, model, orbit: (mesh::Cam::default().yaw, mesh::Cam::default().pitch), turning: None });
         if self.viewer.as_ref().is_some_and(|v| v.pdf.is_some()) {
             self.pdf_show(0);
         }
@@ -5807,7 +5842,7 @@ impl App {
         }
         // the south arm's actions, from its end inward: FORWARD; a picture or a PDF's page: zoom; a PDF: its pages
         let mut south: Vec<(String, Hit, (f64, f64, f64))> = vec![("FORWARD".into(), Hit::ViewForward, GREEN)];
-        if v.image.is_some() || v.pdf.is_some() {
+        if v.image.is_some() || v.pdf.is_some() || v.model.is_some() {
             south.push(("ZOOM +".into(), Hit::ViewZoom(1), AMBER));
             south.push((if v.zoom > 1.001 { format!("{}%", (v.zoom * 100.0).round()) } else { "FIT".into() }, Hit::ViewZoom(0), LILAC));
             south.push(("ZOOM -".into(), Hit::ViewZoom(-1), AMBER));
@@ -5826,6 +5861,10 @@ impl App {
                 w
             } else if let Some((_, n, page)) = &v.pdf {
                 format!("PDF  ·  PAGE {} OF {n}", page + 1)
+            } else if let Some(m) = &v.model {
+                let n = m.tris();
+                let n = if n >= 1_000_000 { format!("{:.1}M", n as f64 / 1e6) } else if n >= 10_000 { format!("{}K", n / 1000) } else { n.to_string() };
+                format!("3D MODEL  ·  {}  ·  {n} TRIANGLES  ·  {} × {} × {}", m.kind, fmt_g(m.size[0]), fmt_g(m.size[1]), fmt_g(m.size[2]))
             } else if v.image.is_some() {
                 "PICTURE".to_string()
             } else if v.other {
@@ -6130,6 +6169,9 @@ impl App {
                     self.paint_prog(cr, p, (bx, by, bw, bh));
                 }
             }
+            self.view_lines.borrow_mut().clear();
+        } else if let Some(m) = &v.model {
+            self.paint_model(cr, m, v, (bx, by, bw, bh));
             self.view_lines.borrow_mut().clear();
         } else if let Some(p) = &v.image {
             // as large as fits (a small one at most twice its size), then zoomed and panned; sharper sources zoomed in
@@ -7499,13 +7541,14 @@ impl App {
     fn view_zoom_to(&mut self, to: f64, at: Option<(f64, f64)>) {
         let Some((bx, by, bw, bh, fw, fh)) = self.view_img.get() else { return };
         let Some(v) = &mut self.viewer else { return };
-        let to = to.clamp(1.0, 12.0);
+        let is_model = v.model.is_some();
+        let to = if is_model { to.clamp(0.25, 40.0) } else { to.clamp(1.0, 12.0) };
         let (cx, cy) = (bx + bw / 2.0, by + bh / 2.0);
         let (px, py) = at.unwrap_or((cx, cy));
         let r = to / v.zoom;
         v.pan = (px - cx - (px - cx - v.pan.0) * r, py - cy - (py - cy - v.pan.1) * r);
         v.zoom = to;
-        v.pan = clamp_pan(v.pan, (fw * to, fh * to), (bw, bh));
+        v.pan = if is_model { model_pan(v.pan, to, (bw, bh)) } else { clamp_pan(v.pan, (fw * to, fh * to), (bw, bh)) };
         let sharper = v.pdf.as_ref().is_some_and(|_| to > 1.6);
         let page = v.pdf.as_ref().map(|p| p.2).unwrap_or(0);
         if sharper {
@@ -7517,14 +7560,15 @@ impl App {
     fn view_pan_by(&mut self, d: (f64, f64)) {
         let Some((_, _, bw, bh, fw, fh)) = self.view_img.get() else { return };
         if let Some(v) = &mut self.viewer {
-            v.pan = clamp_pan((v.pan.0 + d.0, v.pan.1 + d.1), (fw * v.zoom, fh * v.zoom), (bw, bh));
+            let to = (v.pan.0 + d.0, v.pan.1 + d.1);
+            v.pan = if v.model.is_some() { model_pan(to, v.zoom, (bw, bh)) } else { clamp_pan(to, (fw * v.zoom, fh * v.zoom), (bw, bh)) };
             self.needs_redraw = true;
         }
     }
 
     /// A point (Fill coordinates) on the viewer's picture
     fn on_view_img(&self, x: f64, y: f64) -> bool {
-        self.viewer.as_ref().is_some_and(|v| v.image.is_some())
+        self.viewer.as_ref().is_some_and(|v| v.image.is_some() || v.model.is_some())
             && self.view_img.get().is_some_and(|(bx, by, bw, bh, _, _)| x >= bx && x <= bx + bw && y >= by && y <= by + bh)
     }
 
@@ -7641,6 +7685,65 @@ impl App {
     }
 
     /// A picture at most `max` px a side, decoded once and kept.
+    /// A 3D model in the viewer's box: drawn (in Rust, mesh::render) as it is turned, zoomed and moved - again only
+    /// when that changes; coarser while a large one is being turned - with a compass of its axes and how to move it
+    fn paint_model(&self, cr: &Cr, m: &std::rc::Rc<mesh::Model>, v: &Viewer, (bx, by, bw, bh): (f64, f64, f64, f64)) {
+        let mut k = cr.user_to_device_distance(1.0, 0.0).map(|d| d.0.abs()).unwrap_or(1.0).clamp(0.5, 4.0);
+        // no more than some 4 million pixels drawn
+        k = k.min((4.0e6 / (bw * bh).max(1.0)).sqrt());
+        let moving = v.turning.is_some() || v.panning.is_some() || self.pinch.is_some() || self.finger.is_some();
+        if moving && m.tris() > 300_000 {
+            k *= 0.5;
+        }
+        let (pw, ph) = ((bw * k).round().max(1.0) as usize, (bh * k).round().max(1.0) as usize);
+        let key = [pw as f64, ph as f64, k, v.orbit.0, v.orbit.1, v.zoom, v.pan.0, v.pan.1, std::rc::Rc::as_ptr(m) as usize as f64];
+        let mut cache = self.model_img.borrow_mut();
+        if cache.as_ref().is_none_or(|(k0, _)| *k0 != key) {
+            let cam = mesh::Cam { yaw: v.orbit.0, pitch: v.orbit.1, zoom: v.zoom, pan: v.pan };
+            let px = mesh::render(m, pw, ph, k, cam, AMBER);
+            *cache = ImageSurface::create_for_data(px, Format::ARgb32, pw as i32, ph as i32, pw as i32 * 4).ok().map(|s| (key, s));
+        }
+        if let Some((_, img)) = cache.as_ref() {
+            let _ = cr.save();
+            cr.translate(bx, by);
+            cr.scale(1.0 / k, 1.0 / k);
+            let _ = cr.set_source_surface(img, 0.0, 0.0);
+            let _ = cr.paint();
+            let _ = cr.restore();
+        }
+        drop(cache);
+        self.view_img.set(Some((bx, by, bw, bh, bw, bh)));
+        self.hit(bx, by, bw, bh, Hit::ViewImage);
+        // the compass: X, Y, Z as the file has them
+        let (cx, cy, r) = (bx + 40.0, by + bh - 40.0, 24.0);
+        font(cr, LCARS_FONT, 13.0, false);
+        cr.set_line_width(2.5);
+        for ((dx, dy), (name, col)) in mesh::axes(mesh::Cam { yaw: v.orbit.0, pitch: v.orbit.1, ..Default::default() }, m.z_up).into_iter().zip([("X", RED), ("Y", GREEN), ("Z", BLUE)]) {
+            set(cr, col);
+            cr.move_to(cx, cy);
+            cr.line_to(cx + dx * r, cy + dy * r);
+            let _ = cr.stroke();
+            cr.move_to(cx + dx * (r + 9.0) - 4.0, cy + dy * (r + 9.0) + 5.0);
+            let _ = show_m(cr, name);
+        }
+        let how = if self.has_touch() { "ONE FINGER TURNS  ·  TWO PINCH AND MOVE  ·  TAP TWICE TO ZOOM" } else { "DRAG TO TURN  ·  SHIFT-DRAG TO MOVE  ·  WHEEL TO ZOOM" };
+        set(cr, DIM);
+        // on one line where it fits, else a line each (from the bottom up), clear of the compass
+        let room = (bw - 110.0).max(40.0);
+        let w_of = |t: &str| cr.text_extents(t).map(|e| e.x_advance()).unwrap_or(0.0);
+        let lines: Vec<String> = if w_of(how) <= room { vec![how.to_string()] } else { how.rsplit("  ·  ").map(|t| ellipsize(cr, t, room)).collect() };
+        for (i, t) in lines.iter().enumerate() {
+            let (tx, ty) = (bx + bw - w_of(t) - 12.0, by + bh - 14.0 - i as f64 * 18.0);
+            // on a dark band, readable over the model
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.7);
+            cr.rectangle(tx - 6.0, ty - 14.0, w_of(t) + 12.0, 18.0);
+            let _ = cr.fill();
+            set(cr, DIM);
+            cr.move_to(tx, ty);
+            let _ = show_m(cr, t);
+        }
+    }
+
     fn image_max(&self, p: &PathBuf, max: u32) -> Option<ImageSurface> {
         self.image_sized(p, max, true)
     }
@@ -8961,7 +9064,14 @@ impl App {
         }
         if let Some((fid, start, last, Finger::Pan)) = self.finger {
             if fid == id {
-                self.view_pan_by(((pos.0 - last.0) / self.zoom, (pos.1 - last.1) / self.zoom));
+                let d = ((pos.0 - last.0) / self.zoom, (pos.1 - last.1) / self.zoom);
+                // a model: one finger turns it (two pinch it: zoom and move)
+                if let Some(v) = self.viewer.as_mut().filter(|v| v.model.is_some()) {
+                    v.orbit = orbit_by(v.orbit, d);
+                    self.needs_redraw = true;
+                } else {
+                    self.view_pan_by(d);
+                }
                 self.finger = Some((fid, start, pos, Finger::Pan));
                 return;
             }
@@ -9179,10 +9289,32 @@ impl App {
         match kind {
             Ptr::Press if on_img => {
                 let at = (self.fill_lx(dx), dy);
+                let shift = self.shift;
                 if let Some(v) = &mut self.viewer {
-                    v.panning = Some((at, v.pan));
+                    // a model: dragged it turns (with Shift held it moves)
+                    if v.model.is_some() && !shift {
+                        v.turning = Some((at, v.orbit));
+                    } else {
+                        v.panning = Some((at, v.pan));
+                    }
                 }
                 self.view_tap(at);
+                return cursor;
+            }
+            Ptr::Motion if self.viewer.as_ref().is_some_and(|v| v.turning.is_some()) => {
+                let at = (self.fill_lx(dx), dy);
+                if let Some(v) = &mut self.viewer {
+                    if let Some(((sx, sy), o)) = v.turning {
+                        v.orbit = orbit_by(o, (at.0 - sx, at.1 - sy));
+                        self.needs_redraw = true;
+                    }
+                }
+                return cursor;
+            }
+            Ptr::Release if self.viewer.as_ref().is_some_and(|v| v.turning.is_some()) => {
+                if let Some(v) = &mut self.viewer {
+                    v.turning = None;
+                }
                 return cursor;
             }
             Ptr::Motion if self.viewer.as_ref().is_some_and(|v| v.panning.is_some()) => {
@@ -9903,6 +10035,7 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
         view_lines: std::cell::RefCell::new(Vec::new()),
         view_body: std::cell::Cell::new((0.0, 0.0, 0.0, 0.0)),
         view_img: std::cell::Cell::new(None),
+        model_img: std::cell::RefCell::new(None),
         pinch: None,
         last_tap: None,
         view_max: std::cell::Cell::new(0.0),
