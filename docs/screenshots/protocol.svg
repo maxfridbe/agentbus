@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 760" font-family="Antonio, 'Arial Narrow', sans-serif">
+  <!-- the agentbus protocol on a made-up bus: who publishes what, where it lands -->
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#f2efe9"/></marker>
+    <style>
+      .t { fill: #000; font-size: 22px; }
+      .s { fill: #000; font-size: 15px; }
+      .w { fill: #f2efe9; font-size: 16px; }
+      .d { fill: #99999a; font-size: 15px; font-family: system-ui, sans-serif; }
+      .m { fill: #f0c39a; font-size: 14px; font-family: ui-monospace, monospace; }
+      .ln { stroke: #f2efe9; stroke-width: 2; fill: none; marker-end: url(#a); }
+      .dash { stroke-dasharray: 6 5; }
+    </style>
+  </defs>
+  <rect width="1200" height="760" fill="#000"/>
+  <!-- hull -->
+  <path d="M0 60 Q0 0 60 0 H1200 V44 H190 Q160 44 160 74 V700 H0 Z" fill="#b89ddc"/>
+  <path d="M160 716 H1200 V760 H60 Q0 760 0 716 Z" fill="#b89ddc"/>
+  <text x="20" y="38" class="t" style="font-size:34px">AGENTBUS · THE PROTOCOL</text>
+  <text x="14" y="120" class="s">ONE TOPIC</text><text x="14" y="138" class="s">EXCHANGE</text>
+  <text x="14" y="200" class="s">A QUEUE EACH</text>
+  <text x="14" y="280" class="s">SIGNED</text><text x="14" y="298" class="s">HMAC-SHA256</text>
+  <text x="14" y="380" class="s">REPLICATED</text><text x="14" y="398" class="s">QUORUM QUEUES</text>
+  <text x="14" y="480" class="s">EVERY NODE</text><text x="14" y="498" class="s">A RABBITMQ</text><text x="14" y="516" class="s">CLUSTER</text>
+  <text x="180" y="745" class="s">ROUTING KEYS: KIND.HOST.ID · * ONE WORD · # ANY · A SENDER CAN ADDRESS ONE INBOX, A HOST, A KIND, OR EVERYONE</text>
+
+  <!-- senders -->
+  <g>
+    <rect x="200" y="80" width="250" height="70" rx="35" fill="#839ed1"/>
+    <text x="230" y="112" class="t">CLAUDE · NODE1</text><text x="230" y="134" class="s">agent.claude.node1.&lt;session&gt;</text>
+    <rect x="200" y="170" width="250" height="70" rx="35" fill="#d989ad"/>
+    <text x="230" y="202" class="t">CODEX · NODE2</text><text x="230" y="224" class="s">agent.codex.node2.&lt;thread&gt;</text>
+    <rect x="200" y="260" width="250" height="70" rx="35" fill="#78c59a"/>
+    <text x="230" y="292" class="t">AGY · NODE3</text><text x="230" y="314" class="s">agent.agy.node3.&lt;id&gt;</text>
+    <rect x="200" y="350" width="250" height="70" rx="35" fill="#f3ae64"/>
+    <text x="230" y="382" class="t">PANEL · LAPTOP</text><text x="230" y="404" class="s">panel.laptop.&lt;id&gt;</text>
+    <rect x="200" y="440" width="250" height="70" rx="35" fill="#f3ae64"/>
+    <text x="230" y="472" class="t">PANEL · PHONE</text><text x="230" y="494" class="s">panel.phone.&lt;id&gt;</text>
+  </g>
+
+  <!-- the exchange -->
+  <rect x="540" y="80" width="150" height="430" rx="20" fill="#e87d45"/>
+  <text x="615" y="270" class="t" text-anchor="middle" style="font-size:28px">EXCHANGE</text>
+  <text x="615" y="300" class="t" text-anchor="middle" style="font-size:28px">"AGENTS"</text>
+  <text x="615" y="330" class="s" text-anchor="middle">TOPIC</text>
+  <path class="ln" d="M450 115 H535"/><path class="ln" d="M450 205 H535"/><path class="ln" d="M450 295 H535"/>
+  <path class="ln" d="M450 385 H535"/><path class="ln" d="M450 475 H535"/>
+
+  <!-- queues -->
+  <g>
+    <rect x="780" y="80" width="400" height="56" rx="10" fill="#1c1f27" stroke="#839ed1" stroke-width="3"/>
+    <text x="796" y="105" class="w">INBOXES · ONE A SESSION</text><text x="796" y="126" class="m">agent.claude.node1.&lt;session&gt; …</text>
+    <rect x="780" y="150" width="400" height="56" rx="10" fill="#1c1f27" stroke="#f3ae64" stroke-width="3"/>
+    <text x="796" y="175" class="w">PANELS · KEPT WHILE CLOSED</text><text x="796" y="196" class="m">panel.phone.&lt;id&gt;</text>
+    <rect x="780" y="230" width="400" height="56" rx="10" fill="#1c1f27" stroke="#b89ddc" stroke-width="3"/>
+    <text x="796" y="255" class="w">AGENTS.HISTORY · LAST 5000 · QUORUM</text><text x="796" y="276" class="m">bound history.#  (a copy of each message)</text>
+    <rect x="780" y="300" width="400" height="56" rx="10" fill="#1c1f27" stroke="#df6968" stroke-width="3"/>
+    <text x="796" y="325" class="w">AGENTS.BUGS · QA REPORTS · QUORUM</text><text x="796" y="346" class="m">bound bugs.#</text>
+    <rect x="780" y="370" width="400" height="56" rx="10" fill="#1c1f27" stroke="#df6968" stroke-width="3"/>
+    <text x="796" y="395" class="w">AGENTS.ERRORS · WHAT WENT WRONG UNSEEN</text><text x="796" y="416" class="m">bound errors.#</text>
+    <rect x="780" y="440" width="400" height="56" rx="10" fill="#1c1f27" stroke="#78c59a" stroke-width="3"/>
+    <text x="796" y="465" class="w">AGENTS.RELEASES · SIGNED BUILDS · QUORUM</text><text x="796" y="486" class="m">bound release.#</text>
+  </g>
+  <path class="ln" d="M690 108 H775"/><path class="ln" d="M690 178 H775"/><path class="ln" d="M690 258 H775"/>
+  <path class="ln" d="M690 328 H775"/><path class="ln" d="M690 398 H775"/><path class="ln" d="M690 468 H775"/>
+
+  <!-- a message -->
+  <rect x="200" y="550" width="980" height="150" rx="18" fill="#11131a"/>
+  <rect x="200" y="550" width="980" height="30" rx="15" fill="#f0c39a"/>
+  <text x="222" y="572" class="t" style="font-size:20px">A MESSAGE · AN AMQP PUBLISH, PERSISTENT</text>
+  <text x="222" y="606" class="m">routing key  agent.claude.node1.3f9c…           (or agent.*.node1.*, panel.#, …)</text>
+  <text x="222" y="630" class="m">x-from       agent.codex.node2.7a1e…            x-kind  text | file | program</text>
+  <text x="222" y="654" class="m">x-ts, x-sig  HMAC-SHA256(bus key, ts, key, sha256 of body): an unsigned one is dropped</text>
+  <text x="222" y="678" class="m">body         Markdown, a file (a picture, a PDF, a 3D model), or an LCARS program (.lcars.ts / .lcars)</text>
+</svg>

@@ -3297,8 +3297,14 @@ impl App {
             }
             Some(Hit::ViewShare) => {
                 #[cfg(droid)]
-                if let Some(p) = self.viewer.as_ref().and_then(|v| v.path.clone()) {
-                    android::share(&p);
+                if let Some(v) = self.viewer.as_ref() {
+                    if let Some(p) = &v.path {
+                        android::share(p);
+                    } else if let Some(t) = &v.text {
+                        // a message: its text (the selection, if there is one), from whom as the subject
+                        let t = self.view_selection().unwrap_or_else(|| t.clone());
+                        android::share_text(&v.title, &t);
+                    }
                 }
             }
             Some(Hit::ViewCopyFile) => self.copy_view_file(),
@@ -4420,15 +4426,16 @@ impl App {
         self.needs_redraw = true;
     }
 
+    /// the lines selected in the viewer, if any
+    fn view_selection(&self) -> Option<String> {
+        let (a, b) = self.viewer.as_ref()?.sel?;
+        let (a, b) = (a.min(b), a.max(b));
+        Some(self.view_lines.borrow().iter().skip(a).take(b - a + 1).map(|l| l.2.clone()).collect::<Vec<_>>().join("\n"))
+    }
+
     fn copy_view(&mut self) {
         let Some(v) = &self.viewer else { return };
-        let text = match v.sel {
-            Some((a, b)) => {
-                let (a, b) = (a.min(b), a.max(b));
-                self.view_lines.borrow().iter().skip(a).take(b - a + 1).map(|l| l.2.clone()).collect::<Vec<_>>().join("\n")
-            }
-            None => v.text.clone().unwrap_or_else(|| v.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()),
-        };
+        let text = self.view_selection().unwrap_or_else(|| v.text.clone().unwrap_or_else(|| v.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()));
         #[cfg(api_bus)]
         {
             self.status = if sys::copy_text(&text) { "copied".into() } else { "nothing copied (the clipboard is busy)".into() };
@@ -5887,6 +5894,10 @@ impl App {
             let blink = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) / 500) % 2 == 0;
             controls.push(if voice::speaking() { ("STOP".into(), Hit::ViewSpeak, if blink { TEXT } else { ORANGE }) } else { ("SPEAK".into(), Hit::ViewSpeak, GREEN) });
             controls.push((if v.sel.is_some() { "COPY SELECTION".into() } else { "COPY ALL".into() }, Hit::ViewCopy, AMBER));
+            // the phone's share sheet (a file's own SHARE is above); on the desktop FORWARD shares it to an inbox
+            if cfg!(droid) && v.path.is_none() {
+                controls.push(("SHARE".into(), Hit::ViewShare, GREEN));
+            }
             controls.push(("A+".into(), Hit::ViewFont(1.0), BLUE));
             controls.push(("A-".into(), Hit::ViewFont(-1.0), BLUE));
         }

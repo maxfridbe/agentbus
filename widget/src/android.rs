@@ -76,6 +76,19 @@ pub(crate) fn share(p: &std::path::Path) {
     call_str("share", &p.to_string_lossy());
 }
 
+/// A message's text to another app: the share sheet (Android keeps a shared text under about 100 KB)
+pub(crate) fn share_text(subject: &str, text: &str) {
+    let mut end = text.len().min(100_000);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let text = &text[..end];
+    bridge(|env, b| {
+        let (s, t) = (env.new_string(subject)?, env.new_string(text)?);
+        env.call_method(b, "shareText", "(Ljava/lang/String;Ljava/lang/String;)V", &[JValue::Object(&s), JValue::Object(&t)]).map(drop)
+    });
+}
+
 /// A file (a picture) onto the clipboard, as a content URI
 pub(crate) fn copy_file(p: &std::path::Path) {
     call_str("copyFile", &p.to_string_lossy());

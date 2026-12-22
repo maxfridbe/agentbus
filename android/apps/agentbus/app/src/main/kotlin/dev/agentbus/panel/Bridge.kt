@@ -112,6 +112,19 @@ class Bridge private constructor(private val app: Context) {
         }
     }
 
+    /** A message's text to another app: the share sheet, as plain text (its subject: who it is from) */
+    fun shareText(subject: String, text: String) {
+        main.post {
+            val send = Intent(Intent.ACTION_SEND).setType("text/plain")
+                .putExtra(Intent.EXTRA_TEXT, text)
+                .putExtra(Intent.EXTRA_SUBJECT, subject)
+                .putExtra(Intent.EXTRA_TITLE, subject)
+            val chooser = Intent.createChooser(send, null)
+            val s = screen
+            if (s != null) s.startActivity(chooser) else app.startActivity(chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+    }
+
     /** A file (a picture) onto the clipboard as a content URI: apps that paste pictures take it */
     fun copyFile(path: String) {
         main.post {

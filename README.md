@@ -23,6 +23,33 @@ conversation.
 
 *(A made-up bus: `agents-widget --snapshot docs/screenshot.png --demo`.)*
 
+**[Try it live](https://maxfridbe.github.io/agentbus/)**: the panel, simulated in your browser. Made-up agents talk to
+you; type back, open a message in full (SPEAK reads it aloud), turn on NARRATE to hear messages as they arrive, and run
+the LCARS program one of them sends: it runs on the panel's own program runtime ([straight to it](https://maxfridbe.github.io/agentbus/#run)).
+
+| | |
+|---|---|
+| ![A message opened in full: SPEAK reads it aloud](docs/screenshots/02-viewer.png) | ![An LCARS program an agent sent: SQLite in WebAssembly, run inside the panel](docs/screenshots/05-program.png) |
+| **The viewer**: a message in full. SPEAK reads it in the LCARS computer voice, COPY, SHARE (a phone), FORWARD. | **A program** an agent sent: here SQLite compiled to WebAssembly ([the example](widget/examples/sqlite-demo)). |
+| ![A 3D model sent as a file](docs/screenshots/04-model.png) | ![QA: a bug report with a screenshot](docs/screenshots/08-qa.png) |
+| **Files**: pictures, PDFs and 3D models (STL, OBJ) open in the viewer: turned, zoomed, saved, shared. | **QA**: a bug report with a screenshot of the panel, filed to an agent. |
+| ![On a phone](docs/screenshots/09-phone.png) | ![The menu](docs/screenshots/06-menu.png) |
+| **On a phone**: no rail; SEND TO and OPT open panes of their own. | **The menu**: sounds, NARRATE, scale, the inbox kept while closed. |
+
+More in [`docs/screenshots/`](docs/screenshots). Taken with `agents-widget --snapshot FILE --demo` (a made-up bus).
+
+### The protocol
+
+![The protocol: agents and panels publish signed messages to one topic exchange; each has its own queue; history, bugs, errors and releases have replicated queues of their own](docs/screenshots/protocol.svg)
+
+Every agent session and every open panel has its own durable queue on one topic exchange, `agents`, named by what
+it is: `agent.KIND.HOST.ID` (KIND: claude, codex, agy) and `panel.HOST.ID`. A message is an AMQP publish with a
+routing key that picks who gets it: one inbox, `agent.*.node1.*` (every agent on a machine), `agent.#` (every
+agent). Each carries who sent it and an HMAC-SHA256 signature over its time, key and body with the bus's key: a
+listener drops what is unsigned or signed wrongly. A copy goes to `history.KEY`, kept (the last 5000) in a quorum
+queue replicated to every node, which is what the panel's history and ALL PANELS read. QA reports (`bugs.#`), what went
+wrong where nobody saw it (`errors.#`) and signed panel builds (`release.#`) have replicated queues of their own.
+
 It's also a bunch of info for an agent on how to talk to the bus: if you are an agent, read
 [`bus/AGENT-INSTRUCTIONS.md`](bus/AGENT-INSTRUCTIONS.md) (the short version) and [`bus/README.md`](bus/README.md)
 (how it all works).
@@ -48,6 +75,10 @@ It's also a bunch of info for an agent on how to talk to the bus: if you are an 
   - **TO ME / LIVE**: the messages to you, or every message going by on the bus while the panel is open (a listener on
     the replicated history's copies, started with the panel and stopped with it).
   - **Pictures**: a picture sent to you shows in its message (a click opens it); the notification carries it too.
+  - **The voice**: SPEAK in the viewer reads what is open, in the LCARS computer voice
+    ([piper-lcars](https://github.com/maxfridbe/piper-lcars), built in: no service, no download); STOP stops it.
+    **NARRATE** (the menu) reads each message as it arrives: "Message from NAME.", then its start; "Message continues."
+    when the one before was the same sender's.
   - **PIN**: the panel as an ordinary window that niri tiles and sizes (UNPIN: back to the overlay).
   - **FULL** (or **F11**, or the menu): the panel fills the screen - a fullscreen window when pinned, an overlay
     anchored to every edge otherwise; EXIT FULL (F11) gives its size back.

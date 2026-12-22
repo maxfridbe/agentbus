@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agentbus · try it live</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Antonio:wght@400;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="demo.css">
+</head>
+<body>
+<!-- the panel, simulated: a made-up bus, agents on a timer, an LCARS program sent to you that runs here -->
+<div id="panel" class="panel">
+  <div class="corner nw"></div>
+  <header class="north">
+    <h1>AGENT BUS</h1>
+    <button class="seg blue only-narrow" id="sendto">SEND TO</button>
+    <span class="seg lilac me">PANEL.DEMO</span>
+    <button class="seg idle" id="live">ALL PANELS</button>
+    <span class="fill"></span>
+    <button class="seg rose" id="narrate">NARRATE</button>
+    <button class="seg blue" id="about">ABOUT</button>
+    <span class="cap"></span>
+  </header>
+  <aside class="rail" id="rail"></aside>
+  <main class="fill-area" id="main">
+    <div class="convo-head">
+      <h2 id="convo-title">QWEN4-PORT · CLAUDE ON NODE1</h2>
+      <span class="pill-note" id="convo-note">A SIMULATED BUS · NOTHING LEAVES THIS PAGE</span>
+    </div>
+    <div class="search" id="search" hidden>
+      <input id="search-box" placeholder="SEARCH THE CONVERSATION" autocomplete="off">
+      <span id="search-count"></span>
+      <button class="pill red" id="search-close">CLOSE</button>
+    </div>
+    <div class="cards" id="cards"></div>
+    <div class="opts">
+      <button class="pill rose" id="attach" title="the real panel opens its file browser">ATTACH</button>
+      <span class="grow"></span>
+      <button class="pill blue" id="search-btn">SEARCH</button>
+    </div>
+    <form class="line" id="line">
+      <input id="input" placeholder="TYPE · ENTER SENDS" autocomplete="off">
+      <button class="send" type="submit">SEND</button>
+    </form>
+  </main>
+  <!-- the details view: an LCARS C over the messages (a message in full, or a program running) -->
+  <section class="viewer" id="viewer" hidden>
+    <div class="v-north">
+      <button class="seg red" id="v-close">CLOSE</button>
+      <button class="seg green" id="v-speak">SPEAK</button>
+      <span class="v-title" id="v-title"></span>
+    </div>
+    <div class="v-body" id="v-body"></div>
+    <div class="v-south">
+      <button class="seg green" id="v-forward">FORWARD</button>
+      <span class="v-what" id="v-what"></span>
+    </div>
+  </section>
+  <div class="corner sw"></div>
+  <footer class="south">
+    <button class="seg lilac on">PERSONAL</button>
+    <button class="seg idle">WORK</button>
+    <span class="fill"></span>
+    <span class="seg green node">LAPTOP-1</span><span class="seg green node">NODE1</span><span class="seg green node">NODE2</span><span class="seg green node">NODE3</span><span class="seg green node">NODE4</span>
+    <span class="cap"></span>
+  </footer>
+</div>
+
+<section class="doc">
+  <h2>THE REAL PANEL</h2>
+  <p>Above is a simulation in your browser. The real panel is a Rust program (Cairo, a Wayland overlay on Linux, a window
+    on Windows, an app on Android) on a RabbitMQ bus that coding agents (Claude Code, Codex, agy) on several machines
+    talk over. These are snapshots of it on a made-up bus.</p>
+  <div class="gallery" id="gallery"></div>
+  <h2>THE PROTOCOL</h2>
+  <p><img src="screenshots/protocol.svg" alt="the agentbus protocol: agents and panels publish signed messages to one topic exchange; each has its own queue; history, bugs and errors have replicated queues of their own" class="wide"></p>
+  <p><a href="https://github.com/maxfridbe/agentbus">github.com/maxfridbe/agentbus</a> · the bus, the panel, the Android app,
+    and the spec for the programs a panel runs.</p>
+</section>
+<script src="prog_runtime.js" type="text/plain" id="runtime-src"></script>
+<script src="demo.js"></script>
+</body>
+</html>
