@@ -488,7 +488,32 @@ impl App {
         let Some(p) = self.viewer.as_mut().and_then(|v| v.prog.as_mut()) else { return };
         let sizes: serde_json::Map<String, Value> = p.sizes.borrow().iter().map(|(k, (w, h))| (k.clone(), json!({"width": w, "height": h}))).collect();
         let _ = eng.event(&json!({"type": "sizes", "sizes": sizes}));
-        p.frame = eng.frame(1500.0).ok();
+        // --frames N: that many frames run first (a program that starts over several)
+        let n: u32 = std::env::args().skip_while(|a| a != "--frames").nth(1).and_then(|v| v.parse().ok()).unwrap_or(1);
+        for i in 0..n.max(1) {
+            p.frame = match eng.frame(1500.0 + i as f64 * 33.0) {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    p.error = Some(e);
+                    None
+                }
+            };
+            if p.error.is_some() {
+                break;
+            }
+        }
+        // the frame's canvases may be new since: measured again, and drawn for their sizes
+        // (twice: a program that lays itself out by a canvas's size learns it a frame late)
+        for k in 0..2 {
+            if n <= 1 || self.viewer.as_ref().and_then(|v| v.prog.as_ref()).is_none_or(|p| p.error.is_some()) {
+                break;
+            }
+            self.paint(cr, self.width as f64 / self.zoom, self.height as f64 / self.zoom);
+            let Some(p) = self.viewer.as_mut().and_then(|v| v.prog.as_mut()) else { return };
+            let sizes: serde_json::Map<String, Value> = p.sizes.borrow().iter().map(|(k, (w, h))| (k.clone(), json!({"width": w, "height": h}))).collect();
+            let _ = eng.event(&json!({"type": "sizes", "sizes": sizes}));
+            p.frame = eng.frame(1500.0 + (n + k) as f64 * 33.0).ok();
+        }
     }
 
     /// A message to this panel that answers the running program: from its sender, its body JSON naming the program

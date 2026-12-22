@@ -12,7 +12,8 @@
          kept in the app's own storage and left out of backups. -->
     <application
         android:allowBackup="false"
-        android:icon="@drawable/icon"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
         android:theme="@style/Panel"
         android:usesCleartextTraffic="true">

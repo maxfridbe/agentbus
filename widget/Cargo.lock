@@ -32,6 +32,7 @@ dependencies = [
  "image",
  "libc",
  "oxc",
+ "piper-lcars",
  "scrypt",
  "serde_json",
  "sha2",
@@ -2816,6 +2817,14 @@ name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
+
+[[package]]
+name = "piper-lcars"
+version = "0.1.0"
+source = "git+https://github.com/maxfridbe/piper-lcars?rev=e24519f6fac5b969aa84babc445a16caa3c65810#e24519f6fac5b969aa84babc445a16caa3c65810"
+dependencies = [
+ "miniz_oxide 0.8.9",
+]
 
 [[package]]
 name = "pkg-config"

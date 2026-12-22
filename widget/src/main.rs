@@ -18,6 +18,7 @@ mod prog;
 mod proghost;
 mod errs;
 mod mesh;
+mod voice;
 
 use std::fs;
 use std::path::PathBuf;
@@ -653,6 +654,10 @@ enum Hit {
     ViewShare,
     /// the viewer's picture (or file) itself onto the clipboard
     ViewCopyFile,
+    /// SPEAK: what is open read aloud (STOP while it is)
+    ViewSpeak,
+    /// NARRATE: messages read aloud as they arrive
+    Narrate(bool),
     ViewClose,
     /// SAVE: the viewer's file kept where the user says (the phone's picker) or in Downloads (the desktop)
     ViewSave,
@@ -1699,6 +1704,8 @@ enum Msg {
     History(String, Vec<Entry>),
     /// a new build of the panel was installed
     Updated,
+    /// the voice fell silent (SPEAK again)
+    Spoke,
     /// a PDF's page drawn: the PDF, its page, the picture
     PdfPage(PathBuf, usize, PathBuf),
     /// a program's frame (or why it stopped), by its run's id
@@ -2136,6 +2143,8 @@ struct App {
     view_img: std::cell::Cell<Option<(f64, f64, f64, f64, f64, f64)>>,
     /// the model as last drawn, and how (size, scale, turn, zoom, pan): drawn again only when that changes
     model_img: std::cell::RefCell<Option<([f64; 9], ImageSurface)>>,
+    /// SPEAK is reading the viewer (it stops when the viewer closes)
+    speaking_view: bool,
     /// two fingers on the picture: theirs ids, where each is, and the zoom, pan and spread when the second came down
     pinch: Option<Pinch>,
     /// the last tap or click on the picture (a second soon after, near it, zooms)
@@ -3293,6 +3302,25 @@ impl App {
                 }
             }
             Some(Hit::ViewCopyFile) => self.copy_view_file(),
+            Some(Hit::ViewSpeak) => {
+                if voice::speaking() {
+                    voice::stop();
+                    self.speaking_view = false;
+                } else if let Some(t) = self.viewer.as_ref().and_then(|v| v.text.clone()) {
+                    self.status = "speaking (the first words take a moment)".into();
+                    voice::say(&t);
+                    self.speaking_view = true;
+                }
+            }
+            Some(Hit::Narrate(on)) => {
+                voice::set_narrate(on);
+                save_flag("narrate", on);
+                if !on {
+                    voice::stop();
+                }
+                self.menu_open = true;
+                self.status = if on { "messages read aloud as they arrive".into() } else { "messages not read aloud".into() };
+            }
             Some(Hit::ViewSave) => self.save_view_file(),
             Some(Hit::ViewZoom(d)) => {
                 if d == 0 {
@@ -4340,6 +4368,11 @@ impl App {
 
     fn close_viewer(&mut self) {
         self.forward = None;
+        // what it was reading aloud stops with it
+        if self.speaking_view {
+            voice::stop();
+            self.speaking_view = false;
+        }
         // a program stops when it is closed
         if let Some(p) = self.viewer.as_mut().and_then(|v| v.prog.as_mut()) {
             p.run = None;
@@ -4575,7 +4608,8 @@ impl App {
             let _ = cr.fill();
             self.paint_viewer(cr, vx, vy, vw, vh, 1.0);
         }
-        if self.forward.is_some() {
+        // (LCARS draws it in its own pane, paint_lcars: here only the dark theme's, else it is there twice)
+        if self.forward.is_some() && self.theme == Theme::Dark {
             self.paint_forward_bar(cr, 0.0, 0.0, w, h);
         }
     }
@@ -5542,6 +5576,7 @@ impl App {
                     ("VOLUME  +".into(), Hit::SfxVol(sfx_step(true)), false),
                 ],
             ),
+            ("NARRATE", vec![("READ MESSAGES ALOUD".into(), Hit::Narrate(true), voice::narrating()), ("OFF".into(), Hit::Narrate(false), !voice::narrating())]),
             ("SCALE", ZOOMS.iter().map(|z| (format!("{}%", (z * 100.0).round()), Hit::SetZoom(*z), (self.zoom - z).abs() < 0.01)).collect()),
             ("WINDOW", vec![(if self.pinned { "UNPIN: BACK TO AN OVERLAY".into() } else { "PIN AS A WINDOW".into() }, Hit::Pin, false), (if self.full { "EXIT FULL SCREEN".into() } else { "FULL SCREEN (F11)".into() }, Hit::Full, self.full)]),
             ("NAV", vec![("ON THE LEFT".into(), Hit::Mirror(false), !mirrored()), ("ON THE RIGHT".into(), Hit::Mirror(true), mirrored())]),
@@ -5848,6 +5883,9 @@ impl App {
             south.push(("ZOOM -".into(), Hit::ViewZoom(-1), AMBER));
         }
         if v.text.is_some() {
+            // read aloud (the LCARS voice): STOP, blinking, while it reads
+            let blink = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) / 500) % 2 == 0;
+            controls.push(if voice::speaking() { ("STOP".into(), Hit::ViewSpeak, if blink { TEXT } else { ORANGE }) } else { ("SPEAK".into(), Hit::ViewSpeak, GREEN) });
             controls.push((if v.sel.is_some() { "COPY SELECTION".into() } else { "COPY ALL".into() }, Hit::ViewCopy, AMBER));
             controls.push(("A+".into(), Hit::ViewFont(1.0), BLUE));
             controls.push(("A-".into(), Hit::ViewFont(-1.0), BLUE));
@@ -8737,6 +8775,14 @@ fn my_host() -> &'static str {
     H.get_or_init(host_label)
 }
 
+/// A sender as the voice says it: its name alone (qwen4-port, not "qwen4-port · claude on node1")
+fn spoken_name(n: &str) -> String {
+    let s = short_name(n);
+    let s = s.split(" · ").next().unwrap_or(&s);
+    let s = s.split(" (").next().unwrap_or(s);
+    s.replace(['-', '_', '.'], " ")
+}
+
 /// An inbox as people read it: agent.claude.node1.qwen4-port -> "qwen4-port · claude on node1"; panel.laptop ->
 /// "you (panel on laptop)".
 fn short_name(n: &str) -> String {
@@ -9801,6 +9847,16 @@ fn main() -> anyhow::Result<()> {
     HIDE_OFFLINE.store(load_hide_offline(), Ordering::Relaxed);
     OFFLINE_DAYS.store(load_offline_days(), Ordering::Relaxed);
     KEEP_DAYS.store(load_keep_days(), Ordering::Relaxed);
+    // --say TEXT: read aloud in the panel's voice (SPEAK's), waited for
+    if let Some(i) = std::env::args().position(|a| a == "--say") {
+        let t0 = std::time::Instant::now();
+        voice::say(&std::env::args().nth(i + 1).unwrap_or_else(|| "Panel voice test.".into()));
+        while voice::speaking() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        eprintln!("spoken in {:.1} s", t0.elapsed().as_secs_f64());
+        return Ok(());
+    }
     // --report-error TEXT: a report sent to the errors bucket (agents.errors), as a panel that went wrong would
     if let Some(i) = std::env::args().position(|a| a == "--report-error") {
         let text = std::env::args().nth(i + 1).unwrap_or_else(|| "a test report".into());
@@ -9969,6 +10025,14 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
         follow_releases();
     }
     errs::stage("watching");
+    // the voice: NARRATE as it was left; told when it falls silent (SPEAK shown again)
+    voice::set_narrate(load_flag("narrate"));
+    {
+        let tx = tx.clone();
+        voice::on_done(move || {
+            let _ = tx.send(Msg::Spoke);
+        });
+    }
 
     let mut app = App {
         plat,
@@ -10036,6 +10100,7 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
         view_body: std::cell::Cell::new((0.0, 0.0, 0.0, 0.0)),
         view_img: std::cell::Cell::new(None),
         model_img: std::cell::RefCell::new(None),
+        speaking_view: false,
         pinch: None,
         last_tap: None,
         view_max: std::cell::Cell::new(0.0),
@@ -10166,6 +10231,19 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
         if std::env::args().any(|a| a == "--view") {
             app.selected = 1;
             app.open_viewer("QWEN4-PORT · CLAUDE ON NODE1".into(), "**Status**: a message opened in full.".into(), None);
+            if let Some(v) = app.viewer.as_mut() {
+                v.opened = std::time::Instant::now() - Duration::from_secs(3);
+            }
+        }
+        // --forward: the open message's FORWARD TO (with --view or --open)
+        if std::env::args().any(|a| a == "--forward") {
+            if let Some(v) = app.viewer.as_mut() {
+                v.opened = std::time::Instant::now() - Duration::from_secs(3);
+            }
+            app.forward_view();
+            if let Some(f) = app.forward.as_mut() {
+                f.opened = std::time::Instant::now() - Duration::from_secs(3);
+            }
         }
         // --program FILE [--run]: a program as it arrives (asking to run), or running
         let prog_file = std::env::args().position(|a| a == "--program").and_then(|j| std::env::args().nth(j + 1)).map(PathBuf::from);
@@ -10541,6 +10619,9 @@ impl App {
                 }
             }
         }
+        Msg::Spoke => {
+            self.speaking_view = false;
+        }
         Msg::Updated => {
             if !self.update_ready {
                 play(Snd::Alert);
@@ -10625,6 +10706,7 @@ impl App {
             let tag = e.space.to_uppercase();
             notify(&e.from, &e.body, e.image(), Some(&tag));
             play(if e.file.is_some() { Snd::MessageFile } else { Snd::Message });
+            voice::narrate(&e.from, &spoken_name(&e.from), &e.body, e.file.as_ref().and_then(|f| f.file_name()).map(|n| n.to_string_lossy()).as_deref());
             *self.hidden_unread.entry(e.space.clone()).or_insert(0) += 1;
             self.status = format!("{tag} · message from {}", short_name(&e.from));
             self.fresh_until = Some(std::time::Instant::now() + Duration::from_secs(6));
@@ -10641,6 +10723,7 @@ impl App {
             notify(&e.from, &e.body, e.image(), None);
             // a message (203), one with a file (202); the alert (222) is for a new build of the panel
             play(if e.file.is_some() { Snd::MessageFile } else { Snd::Message });
+            voice::narrate(&e.from, &spoken_name(&e.from), &e.body, e.file.as_ref().and_then(|f| f.file_name()).map(|n| n.to_string_lossy()).as_deref());
             let from = e.from;
             self.status = format!("message from {}", short_name(&from));
             let _ = &from; // (the conversation shown stays: its button counts what is unread)

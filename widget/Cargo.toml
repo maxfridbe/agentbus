@@ -25,6 +25,8 @@ boa_gc = "=0.21.1"
 # a program's WebAssembly (interpreted, metered: vibe_irix's), and its bundle (a gzipped tar)
 wasmi = { version = "=1.1.0", default-features = false, features = ["std"] }
 flate2 = "1"
+# the LCARS computer voice (piper-lcars: Piper in pure Rust, its voice built in): SPEAK and NARRATE (voice.rs)
+piper-lcars = { git = "https://github.com/maxfridbe/piper-lcars", rev = "e24519f6fac5b969aa84babc445a16caa3c65810" }
 
 # Linux: a Wayland overlay (layer shell) or window
 [target.'cfg(unix)'.dependencies]
