@@ -17,6 +17,12 @@ Installing writes DEST.new beside DEST, checks its sha256 against the signed one
 older build goes; a program running from it keeps running (agents-widget then shows UPDATE). A build is installed
 only when it differs from DEST and was published after DEST was last written, so a newer local build is left alone.
 Every build is a message signed with the bus key; anything unsigned or wrongly signed is ignored.
+
+A build larger than one message (the broker takes 16 MiB) goes in parts: its gzip cut into pieces of PART bytes, each
+a signed message on release.NAME.part, then a signed manifest on release.NAME.parts - the build's sha256 and size, and
+each part's sha256 - the checksum the parts are put together by: a build is installed only when every part is there
+and matches, and the whole matches its sha256. (Parts and manifests are on keys of their own: a follower from before
+parts, bound to release.NAME alone, never sees them.)
 """
 import base64
 import gzip
@@ -35,6 +41,8 @@ sys.path.insert(0, os.path.join(D, "bin"))
 import amqp_consume as wire  # noqa: E402  (the AMQP connection, signing, node list)
 
 QUEUE = "agents.releases"
+PART = int(os.environ.get("RMQ_RELEASE_PART", 12 * 1024 * 1024))  # a part's bytes (of the gzip): under the broker's 16 MiB with room for headers
+MAX_PARTS = 10  # the queue keeps 12 messages: a build in parts (and its manifest) must fit, whole
 INBOX = os.environ.get("RMQ_INBOX_DIR", os.path.expanduser("~/.cache/agent-inbox"))
 VH = os.environ.get("RMQ_VHOST", "personal" if wire.load_config() else "%2F")
 KEY = wire.signing_key()
@@ -77,11 +85,30 @@ def publish(name, path):
     body = gzip.compress(raw, 9)
     ts = str(int(time.time()))
     rk = "release." + name
-    headers = {"x-ts": ts, "x-sig": wire.sign(KEY, ts, rk, body), "x-from": f"host.{wire.host_label()}",
-               "x-kind": "release", "x-name": name, "x-sha256": hashlib.sha256(raw).hexdigest(), "x-size": str(len(raw))}
+    sha = hashlib.sha256(raw).hexdigest()
+    who = f"host.{wire.host_label()}"
     ensure_queue()
-    amqp_publish(rk, body, headers, int(ts))
-    print(f"published {name}: {len(raw)} bytes ({len(body)} gzipped), sha256 {headers['x-sha256'][:16]}")
+    if len(body) <= PART:
+        headers = {"x-ts": ts, "x-sig": wire.sign(KEY, ts, rk, body), "x-from": who,
+                   "x-kind": "release", "x-name": name, "x-sha256": sha, "x-size": str(len(raw))}
+        amqp_publish(rk, body, headers, int(ts))
+        print(f"published {name}: {len(raw)} bytes ({len(body)} gzipped), sha256 {sha[:16]}")
+        return
+    parts = [body[i:i + PART] for i in range(0, len(body), PART)]
+    if len(parts) > MAX_PARTS:
+        raise SystemExit(f"release: {name} is {len(body)} bytes gzipped: more than {MAX_PARTS} parts of {PART}")
+    # the parts, then the manifest: the checksum they are put together by
+    prk = rk + ".part"
+    for i, p in enumerate(parts):
+        amqp_publish(prk, p, {"x-ts": ts, "x-sig": wire.sign(KEY, ts, prk, p), "x-from": who, "x-kind": "release-part",
+                              "x-name": name, "x-build": sha, "x-part": str(i), "x-parts": str(len(parts))}, int(ts))
+        print(f"  part {i + 1}/{len(parts)}: {len(p)} bytes")
+    manifest = json.dumps({"name": name, "sha256": sha, "size": len(raw), "gzip_sha256": hashlib.sha256(body).hexdigest(),
+                           "parts": [hashlib.sha256(p).hexdigest() for p in parts]}).encode()
+    mrk = rk + ".parts"
+    amqp_publish(mrk, manifest, {"x-ts": ts, "x-sig": wire.sign(KEY, ts, mrk, manifest), "x-from": who, "x-kind": "release-manifest",
+                                 "x-name": name, "x-sha256": sha, "x-size": str(len(raw)), "x-parts": str(len(parts))}, int(ts))
+    print(f"published {name}: {len(raw)} bytes ({len(body)} gzipped) in {len(parts)} parts, sha256 {sha[:16]}")
 
 
 def amqp_publish(rk, body, headers, ts):
@@ -114,6 +141,60 @@ def amqp_publish(rk, body, headers, ts):
     raise IOError(f"no node took the build: {last}")
 
 
+def signed(rk, hd, body):
+    """a message signed with the bus key: its time, else None"""
+    ts, sig = str(hd.get("x-ts", "")), str(hd.get("x-sig", ""))
+    if not sig or not wire.hmac.compare_digest(wire.sign(KEY, ts, rk, body), sig):
+        log(f"ignored an unsigned or badly signed message on {rk}")
+        return None
+    return int(ts)
+
+
+def assemble(name, hd, manifest, parts):
+    """a build put together from its parts by its manifest: (ts, raw), or None (a part missing or not matching)"""
+    try:
+        m = json.loads(manifest)
+        want = list(m["parts"])
+    except (ValueError, KeyError, TypeError):
+        log(f"ignored a manifest of {name} that does not read")
+        return None
+    got = []
+    for i, sha in enumerate(want):
+        p = parts.get(i)
+        if p is None or hashlib.sha256(p).hexdigest() != sha:
+            log(f"{name}: part {i + 1} of {len(want)} {'missing' if p is None else 'does not match its checksum'}")
+            return None
+        got.append(p)
+    body = b"".join(got)
+    try:
+        raw = gzip.decompress(body)
+    except (OSError, EOFError):
+        log(f"{name}: its parts together are not gzip")
+        return None
+    if hashlib.sha256(raw).hexdigest() != m.get("sha256") or m.get("sha256") != hd.get("x-sha256"):
+        log(f"{name}: put together, its sha256 does not match the manifest's")
+        return None
+    return int(hd.get("x-ts")), raw
+
+
+def newest_parts(name, rows):
+    """the newest build of NAME kept in parts, put together: (ts, raw), or None"""
+    rk = "release." + name
+    best = None
+    for k, hd, body in rows:
+        if k == rk + ".parts" and signed(k, hd, body) is not None:
+            if best is None or int(hd.get("x-ts", 0)) >= int(best[0].get("x-ts", 0)):
+                best = (hd, body)
+    if not best:
+        return None
+    hd, manifest = best
+    parts = {}
+    for k, phd, body in rows:
+        if k == rk + ".part" and phd.get("x-build") == hd.get("x-sha256") and signed(k, phd, body) is not None:
+            parts[int(phd.get("x-part", -1))] = body
+    return assemble(name, hd, manifest, parts)
+
+
 def check(rk, hd, body):
     """the build in a message, or None: signed with the bus key, and its sha256 as signed"""
     ts, sig = str(hd.get("x-ts", "")), str(hd.get("x-sig", ""))
@@ -122,7 +203,7 @@ def check(rk, hd, body):
         return None
     try:
         raw = gzip.decompress(body)
-    except OSError:
+    except (OSError, EOFError):  # (EOFError: a gzip cut short)
         log(f"ignored a build on {rk} that is not gzip")
         return None
     if hashlib.sha256(raw).hexdigest() != hd.get("x-sha256"):
@@ -153,6 +234,9 @@ def install(name, dest, ts, raw):
         os.remove(tmp)
         log(f"{name}: {tmp} did not read back as written; not installed")
         return False
+    # dated as published: a build installed from the bus is weighed by when it was published, so a newer one that came
+    # while an older was read from the kept builds still goes in (a local build keeps when it was written)
+    os.utime(tmp, (ts, ts))
     os.replace(tmp, dest)
     log(f"{name}: installed {sha[:12]} (published {time.strftime('%Y-%m-%d %H:%M', time.localtime(ts))}) at {dest}, replacing {have[:12] or 'nothing'}")
     return True
@@ -175,11 +259,15 @@ def kept():
 def fetch(name, dest):
     rk = "release." + name
     newest = None
-    for k, hd, body in kept():
+    rows = kept()
+    for k, hd, body in rows:
         if k == rk:
             b = check(k, hd, body)
             if b and (newest is None or b[0] >= newest[0]):
                 newest = b
+    b = newest_parts(name, rows)
+    if b and (newest is None or b[0] >= newest[0]):
+        newest = b
     if newest:
         return install(name, dest, *newest)
     return False
@@ -187,11 +275,8 @@ def fetch(name, dest):
 
 def follow(name, dest, pid):
     rk = "release." + name
-    try:
-        fetch(name, dest)
-    except Exception as e:  # the broker away: the live queue below still tries every node
-        log(f"{name}: no kept builds read ({e})")
     qname = f"release.{name}.{wire.host_label()}.{os.getpid()}"
+    parts = {}  # a build's parts as they come: {build sha256: {index: bytes}}
     user, password = wire.creds()
     while wire.alive(pid):
         try:
@@ -206,8 +291,14 @@ def follow(name, dest, pid):
                 continue
             c.method(1, 50, 10, struct.pack(">H", 0) + wire.shortstr(qname) + bytes([0b00001100]) + wire.table({}))
             c.expect(50, 11)
-            c.method(1, 50, 20, struct.pack(">H", 0) + wire.shortstr(qname) + wire.shortstr(wire.EXCHANGE) + wire.shortstr(rk) + b"\x00" + wire.table({}))
-            c.expect(50, 21)
+            for key in (rk, rk + ".part", rk + ".parts"):
+                c.method(1, 50, 20, struct.pack(">H", 0) + wire.shortstr(qname) + wire.shortstr(wire.EXCHANGE) + wire.shortstr(key) + b"\x00" + wire.table({}))
+                c.expect(50, 21)
+            # the kept builds, read once the live queue is bound: one published meanwhile waits in it
+            try:
+                fetch(name, dest)
+            except Exception as e:
+                log(f"{name}: no kept builds read ({e})")
             c.method(1, 60, 20, struct.pack(">H", 0) + wire.shortstr(qname) + wire.shortstr("release") + b"\x00" + wire.table({}))
             c.expect(60, 21)
             while wire.alive(pid):
@@ -238,9 +329,25 @@ def follow(name, dest, pid):
                         f2 = c.frame()
                         if f2 and f2[0] == wire.FRAME_BODY:
                             body += f2[2]
-                    b = check(key, props.get("headers", {}), body)
-                    if b:
-                        install(name, dest, *b)
+                    hd = props.get("headers", {})
+                    if key == rk + ".part":
+                        if signed(key, hd, body) is not None:
+                            build = str(hd.get("x-build", ""))
+                            for old in [k for k in parts if k != build]:
+                                del parts[old]  # (a newer build began: an unfinished one is dropped)
+                            parts.setdefault(build, {})[int(hd.get("x-part", -1))] = body
+                    elif key == rk + ".parts":
+                        if signed(key, hd, body) is not None:
+                            got = parts.pop(str(hd.get("x-sha256", "")), {})
+                            b = assemble(name, hd, body, got)
+                            if b:
+                                install(name, dest, *b)
+                            else:
+                                fetch(name, dest)  # (followed since part way through: the kept parts)
+                    else:
+                        b = check(key, hd, body)
+                        if b:
+                            install(name, dest, *b)
                     c.method(1, 60, 80, struct.pack(">QB", tag, 0))
                 elif (cls, mid) in ((10, 50), (20, 40), (60, 30)):
                     raise IOError("the broker closed the channel")
@@ -263,6 +370,8 @@ def main():
     elif a[0] == "list":
         for k, hd, body in kept():
             ts = int(hd.get("x-ts", 0) or 0)
+            if k.endswith(".part"):
+                continue
             print(f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(ts))}  {k[8:]:<20} {hd.get('x-sha256', '')[:16]}  {hd.get('x-size', '?')} bytes  from {hd.get('x-from', '')}")
     else:
         print(__doc__)
