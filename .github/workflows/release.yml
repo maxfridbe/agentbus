@@ -57,6 +57,62 @@ jobs:
           name: agentbus-linux-x86_64
           path: dist/agentbus-linux-x86_64.tar.gz
 
+  linux-armv7:
+    # 32-bit ARM (a Raspberry Pi on a 32-bit OS, other armhf boards): cross-built on x86, the armhf libraries from
+    # Ubuntu's ports, then run under qemu to check it draws
+    runs-on: ubuntu-22.04
+    env:
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+      CC_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
+      PKG_CONFIG_ALLOW_CROSS: "1"
+      PKG_CONFIG_PATH: /usr/lib/arm-linux-gnueabihf/pkgconfig
+      PKG_CONFIG_LIBDIR: /usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig
+    steps:
+      - uses: actions/checkout@v4
+      - name: The armhf libraries the panel links against, and a cross compiler
+        run: |
+          sudo sed -i 's/^deb http/deb [arch=amd64] http/' /etc/apt/sources.list
+          printf 'deb [arch=armhf] http://ports.ubuntu.com/ubuntu-ports jammy main universe\ndeb [arch=armhf] http://ports.ubuntu.com/ubuntu-ports jammy-updates main universe\n' | sudo tee /etc/apt/sources.list.d/armhf.list
+          sudo dpkg --add-architecture armhf
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config gcc-arm-linux-gnueabihf libc6-dev-armhf-cross libcairo2-dev:armhf libwayland-dev:armhf libxkbcommon-dev:armhf qemu-user-static weston
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-gnueabihf
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: widget
+          key: armv7
+      - name: Build the panel and CLI
+        run: |
+          (cd widget && cargo build --release --locked --target armv7-unknown-linux-gnueabihf)
+          (cd cli && cargo build --release --target armv7-unknown-linux-gnueabihf)
+      - name: Check it runs (under qemu, a snapshot of a made-up bus, under a headless compositor)
+        run: |
+          export XDG_RUNTIME_DIR=$(mktemp -d)
+          weston --backend=headless-backend.so --socket=wayland-ci --idle-time=0 &
+          for i in $(seq 1 50); do [ -S "$XDG_RUNTIME_DIR/wayland-ci" ] && break; sleep 0.2; done
+          WAYLAND_DISPLAY=wayland-ci qemu-arm-static -L /usr/arm-linux-gnueabihf widget/target/armv7-unknown-linux-gnueabihf/release/agents-widget --snapshot /tmp/check.png --demo
+          test -s /tmp/check.png
+      - name: Package
+        run: |
+          d=dist/agentbus-linux-armv7
+          mkdir -p "$d/bin" "$d/bus" "$d/widget" "$d/fonts"
+          cp widget/target/armv7-unknown-linux-gnueabihf/release/agents-widget cli/target/armv7-unknown-linux-gnueabihf/release/agentbus "$d/bin/"
+          cp -r bus/bin bus/README.md bus/AGENT-INSTRUCTIONS.md bus/agent-wrappers.sh bus/nodes.example "$d/bus/"
+          cp widget/agents-widget.desktop widget/agents-widget.service widget/agents-widget.svg "$d/widget/"
+          cp setup.sh README.md "$d/"
+          cp packaging/INSTALL-linux.md "$d/INSTALL.md"
+          echo "$GITHUB_REF_NAME" > "$d/VERSION"
+          curl -fsSL -o "$d/fonts/Antonio.ttf" "https://github.com/google/fonts/raw/main/ofl/antonio/Antonio%5Bwght%5D.ttf"
+          curl -fsSL -o "$d/fonts/OFL.txt" "https://github.com/google/fonts/raw/main/ofl/antonio/OFL.txt"
+          chmod +x "$d/setup.sh" "$d"/bus/bin/*.sh "$d/bus/bin/agentbus.py" "$d/bin/agents-widget" "$d/bin/agentbus"
+          tar -C dist -czf dist/agentbus-linux-armv7.tar.gz agentbus-linux-armv7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agentbus-linux-armv7
+          path: dist/agentbus-linux-armv7.tar.gz
+
   windows:
     runs-on: windows-latest
     steps:
@@ -187,7 +243,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [linux, windows, android]
+    needs: [linux, linux-armv7, windows, android]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:

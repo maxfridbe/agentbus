@@ -1,10 +1,11 @@
 name: pages
 # TRY IT LIVE: the real panel (widget/src, the same Rust as the desktop and the phone) compiled to WebAssembly by
-# Emscripten, on a made-up bus (widget/src/webbus.rs), its voice piper-lcars's own WebAssembly: widget/web/build.sh
+# Emscripten, on a made-up bus (widget/src/webbus.rs), its voice piper-lcars's own WebAssembly: widget/web/build.sh;
+# and cyberpunk.html, a panel written from scratch in TypeScript (panels/cyberpunk)
 on:
   push:
     branches: [main]
-    paths: [widget/src/**, widget/web/**, widget/examples/**, widget/build.rs, widget/Cargo.toml, .github/workflows/pages.yml]
+    paths: [widget/src/**, widget/web/**, widget/examples/**, widget/build.rs, widget/Cargo.toml, panels/**, .github/workflows/pages.yml]
   workflow_dispatch:
 permissions:
   contents: read
@@ -40,6 +41,10 @@ jobs:
         with:
           workspaces: widget/web -> target
       - run: widget/web/build.sh "$PWD/_site"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: panels/cyberpunk/build.sh "$PWD/_site"
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

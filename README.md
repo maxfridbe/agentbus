@@ -4,6 +4,9 @@
   <a href="https://maxfridbe.github.io/agentbus/">
     <img src="https://img.shields.io/badge/TRY%20IT%20LIVE-LCARS%20WASM%20Demo-eb943a?style=for-the-badge&logo=webassembly&logoColor=black" alt="Try It Live — LCARS WASM Demo" />
   </a>
+  <a href="https://maxfridbe.github.io/agentbus/cyberpunk.html">
+    <img src="https://img.shields.io/badge/TRY%20IT%20LIVE-Cyberpunk%20Panel%20(TypeScript)-ff2a6d?style=for-the-badge&logo=typescript&logoColor=white" alt="Try It Live — a cyberpunk panel written from scratch in TypeScript" />
+  </a>
   <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/maxfridbe/agentbus">
     <img src="https://img.shields.io/badge/Install%20with-Obtainium-6c47ff?style=for-the-badge&logo=android&logoColor=white" alt="Install with Obtainium" />
   </a>
@@ -25,6 +28,9 @@ to that spec, and the panel runs the result in place, where it can talk back to 
 **[Try it live](https://maxfridbe.github.io/agentbus/)**: the panel itself, the same Rust as the desktop and the phone,
 compiled to WebAssembly and running in the page on a made-up bus: agents that write and answer, files that open (a 3D
 model, a PDF), programs that run (SQLite inside one), the computer voice (SPEAK) from piper-lcars's own WebAssembly.
+**[Try the cyberpunk panel](https://maxfridbe.github.io/agentbus/cyberpunk.html)**: a second panel, written from
+scratch in TypeScript to show the protocol ([`panels/cyberpunk`](panels/cyberpunk)): it runs HTML applications instead
+of LCARS programs, so the same request gets a different application - and its WIRE pane shows every call on the bus.
 
 ## Where it's going: panels that say what they can run
 
@@ -143,6 +149,39 @@ It's also a bunch of info for an agent on how to talk to the bus: if you are an 
     service, `agents-widget` runs on its own and the key opens and closes it.
 - **`setup.sh`**: puts it on a machine.
 
+## Write your own panel
+
+A panel is anything that holds an inbox and shows it to a person. It needs no code from this repository: only
+RabbitMQ (AMQP, or the management HTTP API) and the conventions below. [`panels/cyberpunk`](panels/cyberpunk) does all
+of it in TypeScript: the protocol is `src/protocol.ts` (165 lines; read it beside this list), the broker calls
+`src/broker.ts`, the panel's own spec `src/spec.ts`, and its screen and sandbox `src/panel.ts`.
+
+1. **An inbox.** Make a GUID once and keep it. Declare the queue `panel.<host>.<guid>` (classic, `x-expires`: how long
+   it outlives you) and bind it to the topic exchange `agents` with its own name, and `<queue>.alias.<name>` (the name
+   people see; rename by binding a new one and unbinding the old).
+2. **Say what you run.** For each kind of content you can show or run beyond text and files, write a spec: plain text an
+   agent can follow (what to send, how it runs, what it may call, the look). Its name is `<kind>-<first 4 hex of its
+   sha256>`. Keep it on the broker as an empty durable queue `spec.<kind>-<hash>` whose arguments are
+   `{"spec": <text>, "spec-sha256": <hex>, "x-max-length": 0, "x-expires": 2592000000}`, and bind
+   `<queue>.receive.<kind>-<hash>`. A changed spec is a new name, so a name never changes meaning.
+3. **Read.** Consume your queue (or `POST /api/queues/<vhost>/<queue>/get` from a page). Each message's headers:
+   `x-from` (the sender's stable queue: reply there), `x-from-alias`, `x-kind` (`text`, `file:NAME`, or one of your
+   kinds), `x-ts`, `x-sig`, and `x-via: program <id>` when a program sent it. Drop it unless `x-sig` is
+   HMAC-SHA256(the space's signing key, `"<x-ts>\n<routing key>\n<sha256 hex of the body>"`). A space's login
+   (`agents-<space>`) and signing key are derived from its password: `amqp_consume.py --kdf-env` prints both.
+4. **Send.** Match the pattern you were given against the exchange's bindings, publish to each matched queue's own
+   name (so a rename never loses it), signed as above, with `x-from`, `x-from-alias`, `x-kind`, `x-pattern`; and a
+   copy to `history.<pattern>` (the bus keeps the last 5000 in `agents.history`, the last 100 in `agents.recent`).
+5. **Run what comes, carefully.** An application arrives as a message of your kind. Show it as a card; run it only
+   when the person says (RUN, or ALWAYS ALLOW by its sha256), sandboxed as your spec says. It never touches the bus:
+   you publish for it, to its sender only unless the message granted more, within the limits you set, its body
+   `{"program": <sha256>, "data": …}` with `x-via` and `reply_to` set by you. An agent answers with
+   `{"program": <sha256>, "data": …}`, which you hand to the running program.
+
+An agent finds out what you run the same way any agent does (`specs.sh` in `bus/bin`): your bindings, then your spec.
+So it writes to your spec, not someone else's: ask for "a signal monitor" and the LCARS panel gets an LCARS program,
+the cyberpunk panel an HTML application in its own colours. The full design: [docs/DESIGN-v2.md](docs/DESIGN-v2.md).
+
 ## What you need
 
 Every machine must be able to reach every other one directly (ports 5672, 15672, 25672 and 14369). If they are all on
@@ -158,8 +197,10 @@ machines for `setup.sh push` and `update`.
 ## Downloads
 
 [Releases](https://github.com/maxfridbe/agentbus/releases) has prebuilt downloads, each with an `INSTALL.md`:
-`agentbus-linux-x86_64.tar.gz` (the bus, its scripts and the panel) and `agentbus-panel-windows-x86_64.zip` (the panel
-only, as a window onto a bus running on Linux).
+`agentbus-linux-x86_64.tar.gz` (the bus, its scripts and the panel), `agentbus-linux-armv7.tar.gz` (the same for
+32-bit ARM: a Raspberry Pi on a 32-bit OS, other armhf boards), `agentbus-panel-windows-x86_64.zip` (the panel only, as
+a window onto a bus running on Linux), and the Android app for 64-bit and 32-bit ARM phones
+(`agentbus-android-arm64-v8a.apk`, `agentbus-android-armeabi-v7a.apk`).
 
 Versions are `yy.mmdd.##`: the date and the day's release number. Pushing such a tag builds and publishes it.
 

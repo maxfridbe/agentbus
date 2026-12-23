@@ -37,16 +37,23 @@ cp "$here/../examples/forecast.lcars.ts" "$stage/demo/"
 tar czf "$stage/demo/crew-database.lcars" --exclude=build.sh --exclude=shim.c -C "$here/../examples/sqlite-demo" .
 python3 "$here/tools/demo_files.py" "$stage/demo"
 
-# the panel: one thread, memory that grows, a big stack (Boa runs programs on it), the files packed in
+# the files packed (agentbus.data, loaded by the page before the panel starts): by Emscripten's file packager, at a
+# path of our own (where the linker would write it depends on how cargo calls it)
+(cd "$stage" && "$(dirname "$(command -v emcc)")/tools/file_packager" agentbus.data --preload fonts@/fonts demo@/demo --js-output=data.js >/dev/null)
+# the panel is linked again when they change (cargo does not know of data.js)
+if ! cmp -s "$stage/data.js" "$here/target/data.js.linked"; then touch "$here/src/main.rs"; fi
+
+# the panel: one thread, memory that grows, a big stack (Boa runs programs on it)
 link=(-sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=134217728 -sSTACK_SIZE=16777216 -sENVIRONMENT=web -sEXIT_RUNTIME=0
-  -sEXPORTED_RUNTIME_METHODS=ccall,HEAPU8 -sSUPPORT_LONGJMP=wasm -fwasm-exceptions
-  "--preload-file=$stage/fonts@/fonts" "--preload-file=$stage/demo@/demo")
+  -sEXPORTED_RUNTIME_METHODS=ccall,HEAPU8 -sSUPPORT_LONGJMP=wasm -fwasm-exceptions -sFORCE_FILESYSTEM=1
+  "--pre-js=$stage/data.js")
 flags=""
 for a in "${link[@]}"; do flags+=" -C link-arg=$a"; done
 cd "$here"
 PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_PATH="$cairo/lib/pkgconfig" PKG_CONFIG_LIBDIR="$cairo/lib/pkgconfig" RUSTFLAGS="$flags" \
   cargo build --release --target wasm32-unknown-emscripten
 rel="$here/target/wasm32-unknown-emscripten/release"
+cp "$stage/data.js" "$here/target/data.js.linked"
 
 # the voice: piper-lcars's own WebAssembly (its web/rust-wasm, wasm-bindgen), at the revision the panel pins, for the
 # page's worker (voice-worker.js); fetched by the page only when something is first spoken
@@ -67,5 +74,5 @@ mkdir -p "$out"
 cp "$here/index.html" "$here/voice-worker.js" "$rel/agentbus.js" "$rel/agentbus.wasm" "$out/"
 mkdir -p "$out/voice"
 cp "$pl/web/site/pkg/piper_lcars_wasm.js" "$pl/web/site/pkg/piper_lcars_wasm_bg.wasm" "$out/voice/"
-cp "$rel/agentbus.data" "$out/" 2>/dev/null || cp "$rel/deps/agentbus.data" "$out/"
+cp "$stage/agentbus.data" "$out/"
 echo "built $out: $(du -sh "$out" | cut -f1)"

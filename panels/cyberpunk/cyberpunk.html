@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AGENTBUS // NEON PANEL</title>
+<meta name="description" content="An agentbus panel written from scratch in TypeScript: it advertises the applications it runs, and agents write them for it.">
+<style>
+:root{--bg:#07060d;--panel:#110e1c;--panel2:#171329;--line:#2b2545;--fg:#d6f6ff;--dim:#7c87a9;--neon:#00f0ff;--hot:#ff2a6d;--acid:#f5ee30;--ok:#39ff88;
+--mono:ui-monospace,"JetBrains Mono","Cascadia Mono","DejaVu Sans Mono",Menlo,monospace;--display:"Bahnschrift","Arial Narrow","Roboto Condensed","DejaVu Sans Condensed",sans-serif;
+--cut:polygon(0 0,calc(100% - 14px) 0,100% 14px,100% 100%,14px 100%,0 calc(100% - 14px))}
+*{box-sizing:border-box;scrollbar-color:#3a3360 transparent;scrollbar-width:thin}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:14px/1.45 var(--mono);overflow:hidden}
+body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:50;background:repeating-linear-gradient(0deg,rgba(255,255,255,.025) 0 1px,transparent 1px 3px)}
+body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:-1;background:radial-gradient(1200px 600px at 85% -10%,rgba(255,42,109,.13),transparent 60%),radial-gradient(900px 500px at -10% 110%,rgba(0,240,255,.10),transparent 60%)}
+button{font:inherit;color:inherit}
+.cp-btn{font:700 12px var(--display);letter-spacing:.18em;text-transform:uppercase;color:var(--neon);background:transparent;border:1px solid currentColor;padding:7px 14px;cursor:pointer;clip-path:polygon(8px 0,100% 0,100% calc(100% - 8px),calc(100% - 8px) 100%,0 100%,0 8px);white-space:nowrap}
+.cp-btn:hover{background:color-mix(in srgb,currentColor 16%,transparent);box-shadow:0 0 14px currentColor}
+.cp-btn.hot{color:var(--hot)}.cp-btn.acid{color:var(--acid)}
+#app-shell{display:grid;height:100%;grid-template-rows:auto 1fr auto;grid-template-columns:230px minmax(0,1fr) minmax(320px,32%);grid-template-areas:"h h h" "r c s" "f f f"}
+header{grid-area:h;display:flex;align-items:center;gap:14px;padding:10px 16px;border-bottom:1px solid var(--line);background:linear-gradient(90deg,rgba(255,42,109,.12),transparent 40%);flex-wrap:wrap}
+.logo{font:800 22px var(--display);letter-spacing:.22em;color:var(--fg);position:relative;white-space:nowrap}
+.logo b{color:var(--hot);text-shadow:0 0 14px var(--hot)}.logo span{color:var(--neon);text-shadow:0 0 14px var(--neon)}
+.logo::after{content:attr(data-t);position:absolute;left:2px;top:0;color:var(--neon);opacity:.35;clip-path:inset(40% 0 45% 0);animation:gl 3.2s infinite steps(1)}
+@keyframes gl{0%,92%{transform:none}93%{transform:translate(-3px,1px)}95%{transform:translate(3px,-1px)}97%{transform:none}}
+.me{display:flex;flex-direction:column;min-width:0;flex:1}
+.me #me{font-size:12px;color:var(--neon);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.me #mykinds{font-size:11px;color:var(--acid)}
+.tag{font:700 11px var(--display);letter-spacing:.2em;padding:4px 10px;border:1px solid var(--ok);color:var(--ok);clip-path:polygon(6px 0,100% 0,calc(100% - 6px) 100%,0 100%)}
+.tabs{display:none;gap:6px}
+#rail{grid-area:r;border-right:1px solid var(--line);overflow:auto;padding:12px 10px;display:flex;flex-direction:column;gap:8px}
+.railh{font:700 11px var(--display);letter-spacing:.3em;color:var(--dim);margin:2px 4px 4px}
+.peer{display:grid;grid-template-columns:1fr auto;text-align:left;background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--neon);padding:8px 10px;cursor:pointer;clip-path:polygon(0 0,100% 0,100% calc(100% - 10px),calc(100% - 10px) 100%,0 100%)}
+.peer b{font:700 14px var(--display);letter-spacing:.14em}.peer small{grid-column:1/3;color:var(--dim);font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.peer i{font-style:normal;background:var(--hot);color:#000;font:700 11px var(--display);padding:0 6px;align-self:center}
+.peer.is-panel{border-left-color:var(--acid)}.peer.on{background:var(--panel2);border-color:var(--neon);box-shadow:inset 0 0 18px rgba(0,240,255,.12)}
+main{grid-area:c;display:flex;flex-direction:column;min-height:0;position:relative}
+.convh{padding:12px 18px 10px;border-bottom:1px solid var(--line)}
+#convtitle{font:700 16px var(--display);letter-spacing:.18em;color:var(--neon);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#convkinds{font-size:11px;color:var(--dim)}
+#conv{flex:1;overflow:auto;padding:16px 18px;display:flex;flex-direction:column;gap:12px}
+.msg{max-width:min(760px,92%);background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--hot);padding:8px 12px;clip-path:var(--cut)}
+.msg.mine{align-self:flex-end;border-left:1px solid var(--line);border-right:3px solid var(--neon);background:#0d1420}
+.mh{display:flex;justify-content:space-between;gap:12px;font:700 11px var(--display);letter-spacing:.2em;color:var(--dim);margin-bottom:4px}
+.mh span:first-child{color:var(--hot)}.mine .mh span:first-child{color:var(--neon)}
+.mb code{color:var(--acid)}.mb pre,.src{background:#05040a;border:1px solid var(--line);padding:8px;overflow:auto;max-height:340px;font-size:12px;white-space:pre}
+.card .ct{font:800 20px var(--display);letter-spacing:.22em;color:var(--acid);text-shadow:0 0 12px rgba(245,238,48,.5)}
+.card .cs{font-size:11px;color:var(--dim);margin:2px 0 10px}.card .cb{display:flex;gap:8px;flex-wrap:wrap}
+.msg.app{border-left-color:var(--acid);max-width:min(760px,100%)}
+.chips{display:flex;gap:8px;flex-wrap:wrap;padding:8px 18px 0}
+.chips button{font-size:12px;background:transparent;border:1px dashed var(--line);color:var(--dim);padding:5px 10px;cursor:pointer}
+.chips button:hover{color:var(--acid);border-color:var(--acid)}
+#composer{display:flex;gap:8px;padding:10px 18px 14px}
+#line{flex:1;min-width:0;background:var(--panel);color:var(--fg);border:1px solid var(--line);padding:10px 12px;font:14px var(--mono)}
+#line:focus{outline:none;border-color:var(--neon);box-shadow:0 0 12px rgba(0,240,255,.25)}
+#app{position:absolute;inset:0;display:none;flex-direction:column;background:var(--bg);z-index:5}
+.app-open #app{display:flex}
+.apph{display:flex;align-items:center;gap:12px;padding:8px 14px;border-bottom:1px solid var(--acid);background:linear-gradient(90deg,rgba(245,238,48,.10),transparent)}
+#apptitle{flex:1;font:700 13px var(--display);letter-spacing:.2em;color:var(--acid);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#appframe{flex:1;display:flex}#appframe iframe{flex:1;border:0;width:100%;background:var(--bg)}
+aside{grid-area:s;border-left:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+.sidetabs{display:flex;border-bottom:1px solid var(--line)}
+.sidetabs button{flex:1;background:transparent;border:0;border-bottom:2px solid transparent;padding:10px;font:700 12px var(--display);letter-spacing:.25em;color:var(--dim);cursor:pointer}
+body:not([data-tab=bus]) .sidetabs [data-tab=wire],body[data-tab=bus] .sidetabs [data-tab=bus]{color:var(--neon);border-bottom-color:var(--neon)}
+.pane{flex:1;overflow:auto;padding:10px 12px;min-height:0}
+#buspane{display:none}body[data-tab=bus] #buspane{display:block}body[data-tab=bus] #wirepane{display:none}
+.explain{font-size:12px;color:var(--dim);border:1px solid var(--line);padding:8px 10px;margin-bottom:10px}
+.explain b{color:var(--fg)}
+.w{border-bottom:1px solid #1a1630;font-size:12px}.w summary{display:grid;grid-template-columns:52px 82px 1fr;gap:6px;padding:4px 2px;cursor:pointer;list-style:none}
+.w summary::-webkit-details-marker{display:none}
+.wn{color:var(--dim)}.wa{color:var(--fg);font:700 11px var(--display);letter-spacing:.1em;overflow:hidden;text-overflow:ellipsis}
+.wo{color:var(--neon)}.pub .wo{color:var(--hot)}.get .wo{color:var(--ok)}
+.wk{grid-column:2/4;color:var(--dim);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.w pre{margin:2px 0 8px;padding:8px;background:#05040a;border:1px solid var(--line);font-size:11px;overflow:auto;max-height:300px;white-space:pre-wrap;word-break:break-all}
+.w:first-child{animation:flash .9s}@keyframes flash{from{background:rgba(255,42,109,.22)}to{background:transparent}}
+.inbox{background:var(--panel);border:1px solid var(--line);padding:8px 10px;margin-bottom:8px;clip-path:var(--cut)}
+.inbox.self{border-color:var(--neon)}
+.ia{font:700 13px var(--display);letter-spacing:.18em;color:var(--fg)}.iq{font-size:10.5px;color:var(--dim);word-break:break-all}
+.ik{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+.kind{font-size:11px;background:#05040a;border:1px solid var(--line);color:var(--dim);padding:2px 8px}
+.kind.spec{color:var(--acid);border-color:rgba(245,238,48,.45);cursor:pointer}.kind.spec:hover{box-shadow:0 0 10px rgba(245,238,48,.35)}
+.bridge{margin-bottom:10px}.bridge pre{background:#05040a;border:1px solid var(--line);padding:8px;font-size:11px;overflow:auto;max-height:260px}
+#bridgehead{font:700 12px var(--display);letter-spacing:.25em;color:var(--acid);margin:14px 0 8px}
+#specbox{position:fixed;inset:6% 8%;z-index:20;background:var(--panel);border:1px solid var(--acid);display:flex;flex-direction:column;box-shadow:0 0 60px rgba(0,0,0,.8),0 0 24px rgba(245,238,48,.2)}
+#specbox[hidden]{display:none}#spectitle{flex:1;font:700 12px var(--display);letter-spacing:.18em;color:var(--acid)}
+#specbox .apph{border-bottom-color:var(--acid)}#spectext{flex:1;margin:0;padding:14px 18px;overflow:auto;white-space:pre-wrap;font-size:12.5px}
+footer{grid-area:f;display:flex;gap:16px;align-items:center;padding:6px 16px;border-top:1px solid var(--line);font-size:11px;color:var(--dim)}
+#status{flex:1;color:var(--acid);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+footer a{color:var(--neon)}
+#connbox{position:fixed;right:16px;top:64px;z-index:30;width:min(420px,calc(100% - 32px));background:var(--panel);border:1px solid var(--neon);padding:14px;box-shadow:0 0 40px rgba(0,0,0,.8)}
+#connbox[hidden]{display:none}#connbox label{display:block;font:700 10px var(--display);letter-spacing:.2em;color:var(--dim);margin-top:8px}
+#connbox input{width:100%;background:#05040a;color:var(--fg);border:1px solid var(--line);padding:7px;font:13px var(--mono)}
+#connbox p{font-size:11.5px;color:var(--dim);margin:6px 0 0}
+#railbtn{display:none}
+@media (max-width:900px){
+  #app-shell{grid-template-columns:minmax(0,1fr);grid-template-areas:"h" "c" "f"}
+  #rail{position:fixed;z-index:15;top:0;bottom:0;left:0;width:78%;max-width:300px;background:var(--bg);transform:translateX(-102%);transition:transform .2s}
+  .show-rail #rail{transform:none;box-shadow:0 0 60px #000}
+  #railbtn{display:inline-block}
+  aside{grid-area:c;border:0;display:none}
+  body[data-tab=wire] aside,body[data-tab=bus] aside{display:flex}
+  body[data-tab=wire] main,body[data-tab=bus] main{display:none}
+  .tabs{display:flex}.sidetabs{display:none}
+  .logo{font-size:17px}.me{order:5;flex-basis:100%}
+}
+</style>
+</head>
+<body data-tab="wire">
+<div id="app-shell">
+  <header>
+    <button class="cp-btn" id="railbtn">INBOXES</button>
+    <div class="logo" data-t="AGENTBUS//NEON"><b>AGENTBUS</b>//<span>NEON</span></div>
+    <div class="me"><span id="me">registering…</span><span id="mykinds"></span></div>
+    <span class="tag" id="busmode">SIM BUS</span>
+    <div class="tabs"><button class="cp-btn" data-tab="chat">CHAT</button><button class="cp-btn" data-tab="wire">WIRE</button><button class="cp-btn" data-tab="bus">BUS</button></div>
+    <button class="cp-btn acid" id="connect">CONNECT</button>
+  </header>
+  <nav id="rail"><div class="railh">INBOXES ON THE BUS</div></nav>
+  <main>
+    <div class="convh"><div id="convtitle">…</div><div id="convkinds"></div></div>
+    <div id="conv"></div>
+    <div class="chips">
+      <button data-say="Build me a signal monitor for the districts">BUILD ME A SIGNAL MONITOR</button>
+      <button data-say="A crew roster I can edit and sync">A CREW ROSTER</button>
+      <button data-say="Same signal monitor, but on the bridge panel">THE SAME, ON THE LCARS PANEL</button>
+      <button data-say="Show me the time and let me ping you">SOMETHING ELSE</button>
+    </div>
+    <form id="composer"><input id="line" autocomplete="off" placeholder="ask the agent for something to run…"><button class="cp-btn hot">SEND</button></form>
+    <section id="app">
+      <div class="apph"><span id="apptitle"></span><button class="cp-btn hot" id="appclose">CLOSE</button></div>
+      <div id="appframe"></div>
+    </section>
+  </main>
+  <aside>
+    <div class="sidetabs"><button data-tab="wire">WIRE</button><button data-tab="bus">BUS</button></div>
+    <div class="pane" id="wirepane">
+      <div class="explain"><b>WIRE</b>: every call this page makes to the broker, newest first - this panel's, the agents' and the LCARS panel's, all on one made-up bus. Open a row for its headers and arguments.</div>
+      <div id="wire"></div>
+    </div>
+    <div class="pane" id="buspane">
+      <div class="explain"><b>BUS</b>: every inbox, from the broker's bindings (<code>&lt;queue&gt;.alias.&lt;name&gt;</code>, <code>&lt;queue&gt;.receive.&lt;kind&gt;-&lt;hash&gt;</code>). A yellow kind has a spec on the broker: open it to read what an agent reads before it writes for that panel. This panel runs <b>html-app</b>; the bridge, an LCARS panel, runs <b>lcars-ts</b> - ask for the same thing on both.</div>
+      <div id="bus"></div>
+      <div id="bridgehead" hidden>WHAT THE LCARS PANEL WAS SENT</div>
+      <div id="bridgebox"></div>
+    </div>
+  </aside>
+  <footer><span id="status">A panel written from scratch in TypeScript, on agentbus v2.</span>
+    <a href="./" title="the real LCARS panel, compiled to WebAssembly">LCARS PANEL</a>
+    <a href="https://github.com/maxfridbe/agentbus/tree/main/panels/cyberpunk">SOURCE</a>
+    <a href="https://github.com/maxfridbe/agentbus#write-your-own-panel">WRITE YOUR OWN</a></footer>
+</div>
+<div id="specbox" hidden><div class="apph"><span id="spectitle"></span><button class="cp-btn hot" id="specclose">CLOSE</button></div><pre id="spectext"></pre></div>
+<form id="connbox" hidden>
+  <div class="ia">CONNECT TO A REAL AGENTBUS</div>
+  <p>Through RabbitMQ's management API. The page must be allowed to call it: serve this page from the node, or set <code>management.cors.allow_origins</code>. The keys stay in this page's memory.</p>
+  <label>MANAGEMENT URL<input name="url" placeholder="http://node1:15672"></label>
+  <label>SPACE (VHOST)<input name="vhost" placeholder="personal"></label>
+  <label>USER (agents-&lt;space&gt;)<input name="user" autocomplete="off"></label>
+  <label>PASSWORD<input name="pass" type="password" autocomplete="off"></label>
+  <label>SIGNING KEY (amqp_consume.py --kdf-env)<input name="key" type="password" autocomplete="off"></label>
+  <label>HOST NAME (FOR panel.&lt;host&gt;.&lt;id&gt;)<input name="host" placeholder="browser"></label>
+  <p><button class="cp-btn hot">CONNECT</button></p>
+</form>
+<script type="module" src="js/panel.js"></script>
+</body>
+</html>

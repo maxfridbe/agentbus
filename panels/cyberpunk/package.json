@@ -1,0 +1,13 @@
+{
+  "name": "agentbus-cyberpunk-panel",
+  "private": true,
+  "type": "module",
+  "description": "An agentbus panel written from scratch in TypeScript: the protocol, and applications written for the panel they run on",
+  "license": "MIT",
+  "scripts": {
+    "build": "tsc -p ."
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}
