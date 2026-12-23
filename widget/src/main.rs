@@ -718,6 +718,8 @@ enum Hit {
     Sounds(bool),
     /// the UI sounds' volume, in percent
     SfxVol(u32),
+    /// VOICE SPEED: a percentage of piper-lcars's LCARS pace
+    VoiceSpeed(u32),
     /// the rail's line item for the full text shown (a tap closes it: back to the conversation)
     ViewShown,
     /// the font list: open / closed; all the system's faces or the Nerd Fonts only
@@ -1222,6 +1224,24 @@ fn sfx_volume_arg() -> String {
     format!("{:.2}", SFX_VOL.load(Ordering::Relaxed).min(100) as f64 / 100.0)
 }
 
+/// VOICE SPEED (the menu): how fast the voice reads, a percentage of piper-lcars's own LCARS pace; 85 at first
+pub(crate) static VOICE_SPEED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(85);
+const VOICE_SPEED_STEPS: &[u32] = &[50, 60, 70, 75, 80, 85, 90, 95, 100, 110, 120, 135, 150];
+
+fn voice_speed_step(up: bool) -> u32 {
+    let now = VOICE_SPEED.load(Ordering::Relaxed);
+    if up {
+        VOICE_SPEED_STEPS.iter().copied().find(|&p| p > now).unwrap_or(*VOICE_SPEED_STEPS.last().unwrap())
+    } else {
+        VOICE_SPEED_STEPS.iter().rev().copied().find(|&p| p < now).unwrap_or(VOICE_SPEED_STEPS[0])
+    }
+}
+
+fn load_voice_speed() -> u32 {
+    let v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    v["voice_speed"].as_u64().map(|p| (p as u32).clamp(50, 150)).unwrap_or(85)
+}
+
 fn load_sfx_vol() -> u32 {
     let v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     v["sfx_volume"].as_u64().map(|p| p.min(100) as u32).unwrap_or(100)
@@ -1695,7 +1715,7 @@ fn save_settings(theme: Theme, zoom: f64, pinned: bool) {
     if !old.is_object() {
         old = serde_json::json!({});
     }
-    let v = serde_json::json!({"theme": if theme == Theme::Dark { "dark" } else { "lcars" }, "zoom": (zoom * 100.0).round() / 100.0, "pinned": pinned, "rail": load_rail(), "name": load_name(), "font": load_font(), "mirror": mirrored(), "sounds": SOUNDS_ON.load(Ordering::Relaxed), "sfx_volume": SFX_VOL.load(Ordering::Relaxed), "hide_offline": HIDE_OFFLINE.load(Ordering::Relaxed), "offline_days": OFFLINE_DAYS.load(Ordering::Relaxed), "keep_days": keep_days(), "space": current_space()});
+    let v = serde_json::json!({"theme": if theme == Theme::Dark { "dark" } else { "lcars" }, "zoom": (zoom * 100.0).round() / 100.0, "pinned": pinned, "rail": load_rail(), "name": load_name(), "font": load_font(), "mirror": mirrored(), "sounds": SOUNDS_ON.load(Ordering::Relaxed), "sfx_volume": SFX_VOL.load(Ordering::Relaxed), "hide_offline": HIDE_OFFLINE.load(Ordering::Relaxed), "offline_days": OFFLINE_DAYS.load(Ordering::Relaxed), "keep_days": keep_days(), "voice_speed": VOICE_SPEED.load(Ordering::Relaxed), "space": current_space()});
     if let (Some(o), Some(n)) = (old.as_object_mut(), v.as_object()) {
         for (k, x) in n {
             o.insert(k.clone(), x.clone());
@@ -1766,6 +1786,19 @@ fn show_bug(space: &str, id: &str) -> String {
 
 #[cfg(api_bus)]
 use winbus::{file_bug, list_bugs, show_bug};
+
+/// Under SPEAK (STOP) in the viewer: how near the first words are - a faint track filling black as the voice is made
+/// (black reads on STOP's orange and its white blink alike), full once it speaks; nothing while silent
+fn speak_line(cr: &Cr, x: f64, y: f64, w: f64) {
+    let Some(p) = voice::progress() else { return };
+    let (x, w) = (x + 8.0, (w - 16.0).max(0.0));
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.22);
+    cr.rectangle(x, y, w, 3.0);
+    let _ = cr.fill();
+    set(cr, BLACK);
+    cr.rectangle(x, y, w * p, 3.0);
+    let _ = cr.fill();
+}
 
 /// The most ALL MESSAGES holds: the bus's last 100 (agents.recent keeps as many)
 const TRAFFIC_MAX: usize = 100;
@@ -3481,6 +3514,13 @@ impl App {
                 if on {
                     play(Snd::Button);
                 }
+            }
+            Some(Hit::VoiceSpeed(p)) => {
+                VOICE_SPEED.store(p.clamp(50, 150), Ordering::Relaxed);
+                save_settings(self.theme, self.zoom, self.pinned);
+                self.menu_open = true;
+                self.status = format!("the voice reads at {p}% of the LCARS pace (from the next words)");
+                play(Snd::Button);
             }
             Some(Hit::SfxVol(p)) => {
                 SFX_VOL.store(p, Ordering::Relaxed);
@@ -5614,6 +5654,14 @@ impl App {
                 ],
             ),
             ("NARRATE", vec![("READ MESSAGES ALOUD".into(), Hit::Narrate(true), voice::narrating()), ("OFF".into(), Hit::Narrate(false), !voice::narrating())]),
+            ("VOICE SPEED", {
+                let p = VOICE_SPEED.load(Ordering::Relaxed);
+                vec![
+                    ("SLOWER".into(), Hit::VoiceSpeed(voice_speed_step(false)), false),
+                    (format!("{p}%"), Hit::VoiceSpeed(p), false),
+                    ("FASTER".into(), Hit::VoiceSpeed(voice_speed_step(true)), false),
+                ]
+            }),
             ("SCALE", ZOOMS.iter().map(|z| (format!("{}%", (z * 100.0).round()), Hit::SetZoom(*z), (self.zoom - z).abs() < 0.01)).collect()),
             ("WINDOW", vec![(if self.pinned { "UNPIN: BACK TO AN OVERLAY".into() } else { "PIN AS A WINDOW".into() }, Hit::Pin, false), (if self.full { "EXIT FULL SCREEN".into() } else { "FULL SCREEN (F11)".into() }, Hit::Full, self.full)]),
             ("NAV", vec![("ON THE LEFT".into(), Hit::Mirror(false), !mirrored()), ("ON THE RIGHT".into(), Hit::Mirror(true), mirrored())]),
@@ -6052,6 +6100,9 @@ impl App {
                         cr.rectangle(x - GUT, sy, GUT, arm);
                         let _ = cr.fill();
                         self.section_action(cr, x, sy, abw, arm, *color, label, hit.clone());
+                        if matches!(hit, Hit::ViewSpeak) {
+                            speak_line(cr, x, sy + arm - 6.0, abw);
+                        }
                         x += abw + GUT;
                     }
                     if !controls.is_empty() {
@@ -6109,6 +6160,9 @@ impl App {
                         cr.rectangle(x + abw, sy, GUT, arm);
                         let _ = cr.fill();
                         self.section_action(cr, x, sy, abw, arm, *color, label, hit.clone());
+                        if matches!(hit, Hit::ViewSpeak) {
+                            speak_line(cr, x, sy + arm - 6.0, abw);
+                        }
                         x -= GUT;
                     }
                     if !controls.is_empty() {
@@ -6224,6 +6278,9 @@ impl App {
                 set(cr, BLACK);
                 cr.move_to(x + 16.0, fy + 36.0);
                 let _ = show_m(cr, label);
+                if matches!(hit, Hit::ViewSpeak) {
+                    speak_line(cr, x + 6.0, fy + 14.0 + 32.0 - 7.0, bw - 12.0);
+                }
                 x -= GUT;
             }
             font(cr, face, 16.0, true);
@@ -6856,6 +6913,7 @@ impl App {
             ("INBOX KEPT  -".to_string(), Hit::KeepDays(keep_days_step(false)), false),
             (format!("INBOX KEPT  + ({}D)", keep_days()), Hit::KeepDays(keep_days_step(true)), false),
         ])
+        .chain([("VOICE SLOWER".to_string(), Hit::VoiceSpeed(voice_speed_step(false)), false), (format!("VOICE FASTER ({}%)", VOICE_SPEED.load(Ordering::Relaxed)), Hit::VoiceSpeed(voice_speed_step(true)), false)])
         .chain([("VOLUME  -".to_string(), Hit::SfxVol(sfx_step(false)), false), (format!("VOLUME  + ({}%)", SFX_VOL.load(Ordering::Relaxed)), Hit::SfxVol(sfx_step(true)), false)])
         .chain(std::iter::once(("CLOSE PANEL".to_string(), Hit::Close, false)))
         .collect();
@@ -7965,6 +8023,8 @@ impl App {
             || self.talk.is_some()
             || self.repeat.is_some()
             || self.prog_sliding()
+            // SPEAK's underline filling while the first words are made
+            || (self.viewer.is_some() && voice::progress().is_some_and(|p| p < 1.0))
     }
 
     /// The hull's colour now: the selected agent's, eased in over half a second.
@@ -9889,6 +9949,7 @@ fn main() -> anyhow::Result<()> {
     set_current_space(&load_space());
     SOUNDS_ON.store(load_sounds(), Ordering::Relaxed);
     SFX_VOL.store(load_sfx_vol(), Ordering::Relaxed);
+    VOICE_SPEED.store(load_voice_speed(), Ordering::Relaxed);
     HIDE_OFFLINE.store(load_hide_offline(), Ordering::Relaxed);
     OFFLINE_DAYS.store(load_offline_days(), Ordering::Relaxed);
     KEEP_DAYS.store(load_keep_days(), Ordering::Relaxed);

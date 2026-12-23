@@ -12,6 +12,10 @@ use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Instant;
 
 static NARRATE: AtomicBool = AtomicBool::new(false);
+/// How fast it speaks: VOICE SPEED (the menu, 85% at first) of piper-lcars's own LCARS pace (its default speed, 0.85)
+pub(crate) fn speed() -> f32 {
+    0.85 * VOICE_SPEED.load(Ordering::Relaxed).clamp(50, 150) as f32 / 100.0
+}
 /// What is being read: bumped by STOP, so all from before is let go
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 /// Pieces made or waiting to be, not yet played
@@ -21,6 +25,57 @@ static JOBS: OnceLock<Mutex<mpsc::Sender<(u64, String)>>> = OnceLock::new();
 static DONE: OnceLock<Mutex<Box<dyn Fn() + Send>>> = OnceLock::new();
 /// The sender last narrated, and when
 static LAST: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+/// Asked to speak and nothing heard yet: since when, and how many characters the first piece has (SPEAK's underline
+/// fills toward when it should start)
+static WAITING: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
+/// Seconds it takes from asking to hearing, a character of the first piece: learned from each start (the first
+/// time includes reading the voice in)
+static RATE: Mutex<f64> = Mutex::new(if cfg!(web) { 0.11 } else { 0.03 });
+/// Heard: playing since the first piece started, until it falls silent
+static HEARD: AtomicBool = AtomicBool::new(false);
+
+/// SPEAK's underline: None when silent; while waiting for the first words, how far along it should be by now (never
+/// quite full); 1.0 once speaking has begun
+pub(crate) fn progress() -> Option<f64> {
+    if !speaking() {
+        return None;
+    }
+    if HEARD.load(Ordering::Relaxed) {
+        return Some(1.0);
+    }
+    let w = *WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((t0, chars)) = w else { return Some(1.0) };
+    let eta = (chars as f64 * *RATE.lock().unwrap_or_else(|e| e.into_inner())).max(0.3);
+    // eased, and held short of the end until the sound itself comes
+    let u = t0.elapsed().as_secs_f64() / eta;
+    Some((1.0 - (-2.2 * u).exp()).min(0.96))
+}
+
+/// Asked to speak: if silent, the wait for the first words starts now
+fn wait_for(first_piece: usize) {
+    if !speaking() || !HEARD.load(Ordering::Relaxed) {
+        let mut w = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        if w.is_none() {
+            *w = Some((Instant::now(), first_piece.max(1)));
+        }
+    }
+}
+
+/// The first sound of what was asked: the underline full, and the rate learned from how long it took
+pub(crate) fn heard() {
+    if let Some((t0, chars)) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let r = t0.elapsed().as_secs_f64() / chars as f64;
+        let mut rate = RATE.lock().unwrap_or_else(|e| e.into_inner());
+        *rate = (*rate * 0.5 + r * 0.5).clamp(0.002, 1.0);
+    }
+    HEARD.store(true, Ordering::Relaxed);
+}
+
+/// Silent again: the next request waits afresh
+fn silent() {
+    HEARD.store(false, Ordering::Relaxed);
+    *WAITING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
 
 pub(crate) fn narrating() -> bool {
     NARRATE.load(Ordering::Relaxed)
@@ -43,6 +98,7 @@ pub(crate) fn on_done(f: impl Fn() + Send + 'static) {
 pub(crate) fn stop() {
     EPOCH.fetch_add(1, Ordering::Relaxed);
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    silent();
     // a page: what it was playing stops, and what was still to be made is dropped (silent at once)
     #[cfg(web)]
     {
@@ -64,12 +120,21 @@ pub(crate) fn say(text: &str) {
         return;
     }
     let parts = pieces(&text);
+    wait_for(parts.first().map(|p| p.trim().len()).unwrap_or(1));
     PENDING.fetch_add(parts.len() as u64, Ordering::Relaxed);
     web::say(&parts, EPOCH.load(Ordering::Relaxed), sfx_volume_arg().parse().unwrap_or(1.0));
 }
 
 /// The page finished playing a piece
 #[cfg(web)]
+/// The page began to play a piece of what is being read
+#[cfg(web)]
+pub(crate) fn started(epoch: u64) {
+    if epoch == EPOCH.load(Ordering::Relaxed) && PENDING.load(Ordering::Relaxed) > 0 {
+        heard();
+    }
+}
+
 pub(crate) fn played(epoch: u64) {
     if epoch == EPOCH.load(Ordering::Relaxed) && PENDING.load(Ordering::Relaxed) > 0 {
         finished();
@@ -84,6 +149,7 @@ pub(crate) fn say(text: &str) {
         return;
     }
     let tx = JOBS.get_or_init(|| Mutex::new(start())).lock().unwrap_or_else(|e| e.into_inner()).clone();
+    wait_for(pieces(&text).first().map(|p| p.trim().len()).unwrap_or(1));
     PENDING.fetch_add(1, Ordering::Relaxed);
     if tx.send((EPOCH.load(Ordering::Relaxed), text)).is_err() {
         PENDING.fetch_sub(1, Ordering::Relaxed);
@@ -190,7 +256,7 @@ fn start() -> mpsc::Sender<(u64, String)> {
             finished();
             for p in parts {
                 let wav = match (&synth, epoch == EPOCH.load(Ordering::Relaxed)) {
-                    (Ok(s), true) => s.synthesize(p.trim(), &piper_lcars::SynthesisOptions::default()).ok().and_then(|a| a.to_wav_bytes().ok()),
+                    (Ok(s), true) => s.synthesize(p.trim(), &piper_lcars::SynthesisOptions { speed: speed(), ..Default::default() }).ok().and_then(|a| a.to_wav_bytes().ok()),
                     _ => None,
                 };
                 let Some(wav) = wav else {
@@ -212,6 +278,7 @@ fn start() -> mpsc::Sender<(u64, String)> {
     std::thread::spawn(move || {
         for (epoch, path, _) in prx {
             if epoch == EPOCH.load(Ordering::Relaxed) {
+                heard();
                 play_voice(&path, epoch);
             }
             finished();
@@ -222,6 +289,7 @@ fn start() -> mpsc::Sender<(u64, String)> {
 
 fn finished() {
     if PENDING.fetch_sub(1, Ordering::Relaxed) == 1 {
+        silent();
         if let Some(f) = DONE.get() {
             (f.lock().unwrap_or_else(|e| e.into_inner()))();
         }

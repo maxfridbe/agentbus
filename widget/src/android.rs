@@ -262,6 +262,7 @@ fn start(home: &str, cache: &str, name: &str) -> anyhow::Result<()> {
     MIRROR.store(load_mirror(), Ordering::Relaxed);
     SOUNDS_ON.store(load_sounds(), Ordering::Relaxed);
     SFX_VOL.store(load_sfx_vol(), Ordering::Relaxed);
+    VOICE_SPEED.store(load_voice_speed(), Ordering::Relaxed);
     ANDROID_INPUT.store(load_flag("android_input"), Ordering::Relaxed);
     let (tx, rx) = mpsc::channel::<Msg>();
     errs::stage("settings read");

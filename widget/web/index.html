@@ -43,13 +43,13 @@ var Module = {
   agentbusPlay(bytes, vol) { play(bytes, vol, null); },
   // the voice: pieces made by the worker (piper-lcars), played in turn; each one played is told back (the panel's
   // SPEAK turns back from STOP when all are)
-  agentbusSay(pieces, epoch, vol) {
+  agentbusSay(pieces, epoch, vol, speed) {
     liveEpoch = epoch;
     worker = worker || makeWorker();
     for (const text of pieces) {
       const id = ++voiceId;
       voiceWant.push({ id, epoch, vol, wav: null, failed: false });
-      worker.postMessage({ id, text, epoch });
+      worker.postMessage({ id, text, epoch, speed });
     }
   },
   agentbusVoiceStop() {
@@ -73,7 +73,7 @@ function makeWorker() {
   };
   return w;
 }
-function play(bytes, vol, done) {
+function play(bytes, vol, done, began) {
   try {
     audio = audio || new AudioContext();
     audio.decodeAudioData(bytes.buffer).then((buf) => {
@@ -83,6 +83,7 @@ function play(bytes, vol, done) {
       src.connect(gain).connect(audio.destination);
       if (done) src.onended = done;
       src.start();
+      if (began) began();
       if (done) voiceSrc = src;
     }, () => done && done());
   } catch (e) { if (done) done(); }
@@ -94,7 +95,8 @@ function nextVoice() {
   voiceWant.shift();
   if (v.failed || v.epoch !== liveEpoch) { Module._web_voice_done(v.epoch); turn(); nextVoice(); return; }
   voiceOn = true;
-  play(v.wav, v.vol, () => { voiceSrc = null; Module._web_voice_done(v.epoch); turn(); nextVoice(); });
+  play(v.wav, v.vol, () => { voiceSrc = null; Module._web_voice_done(v.epoch); turn(); nextVoice(); },
+    () => { Module._web_voice_started(v.epoch); turn(); });
 }
 
 function resize() {

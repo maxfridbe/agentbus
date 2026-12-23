@@ -170,7 +170,13 @@ pub(crate) fn restart(_: &mut App) {
 /// The voice: pieces of text for the page's worker to make (piper-lcars) and play in turn; it calls web_voice_done
 /// for each one played
 pub(crate) fn say(pieces: &[String], epoch: u64, volume: f64) {
-    js(&format!("Module.agentbusSay && Module.agentbusSay({}, {epoch}, {volume})", serde_json::to_string(pieces).unwrap_or_else(|_| "[]".into())));
+    js(&format!("Module.agentbusSay && Module.agentbusSay({}, {epoch}, {volume}, {})", serde_json::to_string(pieces).unwrap_or_else(|_| "[]".into()), voice::speed()));
+}
+
+/// The page began to play a piece: the words are heard (SPEAK's underline full)
+#[no_mangle]
+pub extern "C" fn web_voice_started(epoch: f64) {
+    voice::started(epoch as u64);
 }
 
 #[no_mangle]

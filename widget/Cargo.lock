@@ -905,6 +905,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0440157235aa4badd45ea073af8de2ba44ffead74bf8a7833b215533c36f08e"
 
 [[package]]
+name = "espeak-ng-phonemizer-us"
+version = "0.1.0"
+source = "git+https://github.com/maxfridbe/espeak-ng-phonemizer-us-rs#bd78fa88e3af4ccab448609ef084f2781dfd0bc6"
+
+[[package]]
 name = "euclid"
 version = "0.22.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2821,8 +2826,9 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 [[package]]
 name = "piper-lcars"
 version = "0.1.0"
-source = "git+https://github.com/maxfridbe/piper-lcars?rev=e24519f6fac5b969aa84babc445a16caa3c65810#e24519f6fac5b969aa84babc445a16caa3c65810"
+source = "git+https://github.com/maxfridbe/piper-lcars?rev=5a445893941652cca8834454b949a27e17b1b9f3#5a445893941652cca8834454b949a27e17b1b9f3"
 dependencies = [
+ "espeak-ng-phonemizer-us",
  "miniz_oxide 0.8.9",
 ]
 
