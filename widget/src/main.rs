@@ -1224,8 +1224,8 @@ fn sfx_volume_arg() -> String {
     format!("{:.2}", SFX_VOL.load(Ordering::Relaxed).min(100) as f64 / 100.0)
 }
 
-/// VOICE SPEED (the menu): how fast the voice reads, a percentage of piper-lcars's own LCARS pace; 85 at first
-pub(crate) static VOICE_SPEED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(85);
+/// VOICE SPEED (the menu): how fast the voice reads, a percentage of piper-lcars's own LCARS pace; 95 at first
+pub(crate) static VOICE_SPEED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(95);
 const VOICE_SPEED_STEPS: &[u32] = &[50, 60, 70, 75, 80, 85, 90, 95, 100, 110, 120, 135, 150];
 
 fn voice_speed_step(up: bool) -> u32 {
@@ -1239,7 +1239,7 @@ fn voice_speed_step(up: bool) -> u32 {
 
 fn load_voice_speed() -> u32 {
     let v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    v["voice_speed"].as_u64().map(|p| (p as u32).clamp(50, 150)).unwrap_or(85)
+    v["voice_speed"].as_u64().map(|p| (p as u32).clamp(50, 150)).unwrap_or(95)
 }
 
 fn load_sfx_vol() -> u32 {

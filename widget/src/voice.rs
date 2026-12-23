@@ -12,7 +12,7 @@ use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Instant;
 
 static NARRATE: AtomicBool = AtomicBool::new(false);
-/// How fast it speaks: VOICE SPEED (the menu, 85% at first) of piper-lcars's own LCARS pace (its default speed, 0.85)
+/// How fast it speaks: VOICE SPEED (the menu, 95% at first) of piper-lcars's own LCARS pace (its default speed, 0.85)
 pub(crate) fn speed() -> f32 {
     0.85 * VOICE_SPEED.load(Ordering::Relaxed).clamp(50, 150) as f32 / 100.0
 }
