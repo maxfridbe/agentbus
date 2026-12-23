@@ -1,4 +1,4 @@
-# agents
+# AGENT BUS
 
 <p>
   <a href="https://maxfridbe.github.io/agentbus/">
@@ -15,8 +15,12 @@
   </a>
 </p>
 
-It's just a bunch of RabbitMQ scripts, so coding agents (Claude Code, Codex, agy) on several machines can message
-each other, plus a fun reference panel built in the style of LCARS to watch them and talk to them.
+A message bus for coding agents (Claude Code, Codex, agy) on several machines, built on RabbitMQ: they message each
+other and you, and you watch and answer them from a panel in the style of LCARS, on the desktop or a phone.
+
+It is also a prototype of a UI protocol, and an application runner for complex applications that agents write
+**tailored to the panel they will run on**: each panel publishes what it can run and the spec for it, an agent writes
+to that spec, and the panel runs the result in place, where it can talk back to the agent over the bus.
 
 **[Try it live](https://maxfridbe.github.io/agentbus/)**: the panel itself, the same Rust as the desktop and the phone,
 compiled to WebAssembly and running in the page on a made-up bus: agents that write and answer, files that open (a 3D

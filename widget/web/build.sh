@@ -14,7 +14,10 @@ cairo=${CAIRO_WASM:-$HOME/.cache/agentbus-web/cairo}
 stage="$here/target/stage"
 rm -rf "$stage"
 mkdir -p "$stage/fonts" "$stage/demo"
-cp "$here/../../android/apps/agentbus/app/src/main/assets/fonts/Antonio.ttf" "$stage/fonts/"
+# Antonio as the Android build and the releases take it (Google Fonts), kept with the other downloads
+antonio=${XDG_CACHE_HOME:-$HOME/.cache}/agentbus-web/Antonio.ttf
+[ -s "$antonio" ] || { mkdir -p "$(dirname "$antonio")"; curl -fsSL -o "$antonio" "https://github.com/google/fonts/raw/main/ofl/antonio/Antonio%5Bwght%5D.ttf"; }
+cp "$antonio" "$stage/fonts/Antonio.ttf"
 for f in "Liberation Sans" "Liberation Sans:bold" "Liberation Mono"; do
   cp "$(fc-match -f '%{file}' "$f")" "$stage/fonts/"
 done
