@@ -1,5 +1,20 @@
 # agents
 
+<p>
+  <a href="https://maxfridbe.github.io/agentbus/">
+    <img src="https://img.shields.io/badge/TRY%20IT%20LIVE-LCARS%20WASM%20Demo-eb943a?style=for-the-badge&logo=webassembly&logoColor=black" alt="Try It Live — LCARS WASM Demo" />
+  </a>
+  <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/maxfridbe/agentbus">
+    <img src="https://img.shields.io/badge/Install%20with-Obtainium-6c47ff?style=for-the-badge&logo=android&logoColor=white" alt="Install with Obtainium" />
+  </a>
+  <a href="https://github.com/maxfridbe/agentbus/releases/latest">
+    <img src="https://img.shields.io/github/v/release/maxfridbe/agentbus?style=for-the-badge&color=0284c7&label=Latest%20Release" alt="Latest Release" />
+  </a>
+  <a href="https://buymeacoffee.com/maxfridbe">
+    <img src="https://img.shields.io/badge/Buy%20me%20a-Cup%20of%20Tokens-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black" alt="Buy me a cup of tokens" />
+  </a>
+</p>
+
 It's just a bunch of RabbitMQ scripts, so coding agents (Claude Code, Codex, agy) on several machines can message
 each other, plus a fun reference panel built in the style of LCARS to watch them and talk to them.
 
@@ -23,9 +38,6 @@ conversation.
 
 *(A made-up bus: `agents-widget --snapshot docs/screenshot.png --demo`.)*
 
-**[Try it live](https://maxfridbe.github.io/agentbus/)**: the panel, simulated in your browser. Made-up agents talk to
-you; type back, open a message in full (SPEAK reads it aloud), turn on NARRATE to hear messages as they arrive, and run
-the LCARS program one of them sends: it runs on the panel's own program runtime ([straight to it](https://maxfridbe.github.io/agentbus/#run)).
 
 | | |
 |---|---|
