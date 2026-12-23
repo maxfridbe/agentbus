@@ -43,9 +43,41 @@ pub(crate) fn on_done(f: impl Fn() + Send + 'static) {
 pub(crate) fn stop() {
     EPOCH.fetch_add(1, Ordering::Relaxed);
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    // a page: what it was playing stops, and what was still to be made is dropped (silent at once)
+    #[cfg(web)]
+    {
+        web::js("Module.agentbusVoiceStop && Module.agentbusVoiceStop()");
+        if PENDING.swap(0, Ordering::Relaxed) > 0 {
+            if let Some(f) = DONE.get() {
+                (f.lock().unwrap_or_else(|e| e.into_inner()))();
+            }
+        }
+    }
+}
+
+/// Read aloud (after what is already being read). In a page: the pieces handed to the page, whose worker makes
+/// them with piper-lcars's own WebAssembly (the page never waits on it) and plays them in turn
+#[cfg(web)]
+pub(crate) fn say(text: &str) {
+    let text = speakable(text);
+    if text.trim().is_empty() {
+        return;
+    }
+    let parts = pieces(&text);
+    PENDING.fetch_add(parts.len() as u64, Ordering::Relaxed);
+    web::say(&parts, EPOCH.load(Ordering::Relaxed), sfx_volume_arg().parse().unwrap_or(1.0));
+}
+
+/// The page finished playing a piece
+#[cfg(web)]
+pub(crate) fn played(epoch: u64) {
+    if epoch == EPOCH.load(Ordering::Relaxed) && PENDING.load(Ordering::Relaxed) > 0 {
+        finished();
+    }
 }
 
 /// Read aloud (after what is already being read)
+#[cfg(not(web))]
 pub(crate) fn say(text: &str) {
     let text = speakable(text);
     if text.trim().is_empty() {
@@ -143,6 +175,7 @@ fn pieces(t: &str) -> Vec<String> {
     v
 }
 
+#[cfg(not(web))]
 fn start() -> mpsc::Sender<(u64, String)> {
     let (tx, rx) = mpsc::channel::<(u64, String)>();
     // made, then played: a piece ahead
@@ -196,6 +229,7 @@ fn finished() {
 }
 
 /// One piece played, cut off if STOP comes meanwhile (Linux: pw-play, killed; elsewhere the panel's own player,
+#[cfg(not(web))]
 /// which ends with the piece)
 fn play_voice(path: &std::path::Path, epoch: u64) {
     let vol = sfx_volume_arg();

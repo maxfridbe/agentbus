@@ -33,8 +33,11 @@ mod wl;
 use wl::{on_term, on_toggle, plat_main, wake, KeyEvent, Plat, Sender};
 #[cfg(windows)]
 mod win;
-#[cfg(api_bus)]
+#[cfg(all(api_bus, not(web)))]
 mod winbus;
+// in a page the bus is made up (webbus.rs): the same calls
+#[cfg(web)]
+use webbus as winbus;
 #[cfg(windows)]
 mod winupdate;
 #[cfg(windows)]
@@ -51,6 +54,22 @@ use android as sys;
 use android::{plat_main, wake, KeyEvent, Plat, Sender};
 mod busform;
 use xkeysym::Keysym;
+#[cfg(web)]
+pub(crate) mod web;
+#[cfg(web)]
+use web as sys;
+#[cfg(web)]
+use web::{plat_main, wake, KeyEvent, Plat, Sender};
+#[cfg(web)]
+mod webbus;
+
+/// Work in the background, the panel not waiting for it: a thread; in a page (one thread), a job after the next frame
+pub(crate) fn spawn(f: impl FnOnce() + Send + 'static) {
+    #[cfg(not(web))]
+    std::thread::spawn(f);
+    #[cfg(web)]
+    web::later(f);
+}
 
 const W: u32 = 1040;
 const H: u32 = 660;
@@ -59,7 +78,7 @@ const EVERYONE: &str = "agent.#";
 const VERSION: &str = env!("PANEL_VERSION");
 /// A Hull button's label: this far from its south and east edges
 const LABEL_PAD: f64 = 9.0;
-/// The west rail in ALL PANELS: no targets, only the Hull's C
+/// The west rail in ALL MESSAGES: no targets, only the Hull's C
 const RAIL_SHUT: f64 = 40.0;
 /// Narrower than this, the panel is laid out for a phone
 const NARROW: f64 = 640.0;
@@ -1255,7 +1274,7 @@ fn play(s: Snd) {
     };
     let vol = sfx_volume_arg();
     // all on a thread: the UI never waits on the file or the spawn; a player that is not there is no error
-    std::thread::spawn(move || {
+    spawn(move || {
         let path = runtime_dir().join(format!("agents-widget-snd-{name}.wav"));
         if fs::metadata(&path).map(|m| m.len() as usize).ok() != Some(bytes.len()) && fs::write(&path, bytes).is_err() {
             return;
@@ -1290,7 +1309,7 @@ fn beep(which: &'static [u8], name: &str) {
         let _ = fs::write(&path, which);
     }
     let vol = sfx_volume_arg();
-    std::thread::spawn(move || play_file(&path, &vol));
+    spawn(move || play_file(&path, &vol));
 }
 
 /// A WAV played at a volume (0.00-1.00), waited for: pw-play (Linux), the system's PlaySound (Windows)
@@ -1307,6 +1326,10 @@ fn play_file(path: &std::path::Path, vol: &str) {
 #[cfg(windows)]
 fn play_file(path: &std::path::Path, vol: &str) {
     win::play_file(path, vol.parse().unwrap_or(1.0));
+}
+#[cfg(web)]
+fn play_file(path: &std::path::Path, vol: &str) {
+    web::play_file(path, vol.parse().unwrap_or(1.0));
 }
 
 /// sttme's binary (speech to text, ~/Dev/vibecoding/sttme): on the PATH or in ~/.local/bin; "" when not installed
@@ -1744,25 +1767,30 @@ fn show_bug(space: &str, id: &str) -> String {
 #[cfg(api_bus)]
 use winbus::{file_bug, list_bugs, show_bug};
 
-/// The most ALL PANELS holds
-const TRAFFIC_MAX: usize = 400;
+/// The most ALL MESSAGES holds: the bus's last 100 (agents.recent keeps as many)
+const TRAFFIC_MAX: usize = 100;
 
 /// agents.history, oldest first (long messages cut short): read and put back, as agents.sh --history does. The queue's
 /// agents-keep policy lifts the delivery limit, without which reading would wear the messages out.
 fn history(space: &str) -> Option<Vec<Entry>> {
+    // in a page: the made-up bus's
+    #[cfg(web)]
+    return Some(webbus::recent());
     use base64::Engine as _;
     let (user, pass) = credentials_for(space)?;
     let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}")));
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(120))).timeout_connect(Some(Duration::from_secs(3))).build().into();
     let vh = space_vhost(space);
-    let ask = serde_json::json!({"count": 5000, "ackmode": "reject_requeue_true", "encoding": "auto", "truncate": 6000}).to_string();
+    // agents.recent: the last 100 sent on the bus (agents.history keeps 5000: reading them takes longer than the
+    // management API waits, 60 s, and its first are the oldest)
+    let ask = serde_json::json!({"count": TRAFFIC_MAX, "ackmode": "reject_requeue_true", "encoding": "auto", "truncate": 6000}).to_string();
     for (_, ip) in nodes() {
-        // never without the policy
-        let Ok(q) = get_json(&ip, &format!("/queues/{vh}/agents.history"), &auth) else { continue };
+        // never without the policy (each read would wear the messages out)
+        let Ok(q) = get_json(&ip, &format!("/queues/{vh}/agents.recent"), &auth) else { continue };
         if q["effective_policy_definition"]["delivery-limit"].as_i64() != Some(-1) {
             return None;
         }
-        let mut r = agent.post(&api_url(&ip, &format!("/queues/{vh}/agents.history/get"))).header("Authorization", &auth).header("Content-Type", "application/json").send(&ask).ok()?;
+        let mut r = agent.post(&api_url(&ip, &format!("/queues/{vh}/agents.recent/get"))).header("Authorization", &auth).header("Content-Type", "application/json").send(&ask).ok()?;
         let text = r.body_mut().with_config().limit(64 << 20).read_to_string().ok()?;
         let v: serde_json::Value = serde_json::from_str(&text).ok()?;
         let mut all: Vec<Entry> = v
@@ -2202,7 +2230,7 @@ struct App {
     rail_hit_w: std::cell::Cell<f64>,
     /// optional node name filter toggled by the bottom-right node buttons
     node_filter: Option<String>,
-    /// sliding double-line toggle state for the north-arm view bar (`PANEL` | `ALL PANELS`)
+    /// sliding double-line toggle state for the north-arm view bar (`PANEL` | `ALL MESSAGES`)
     view_btn_pos: std::cell::Cell<[(f64, f64); 2]>,
     view_slide: Option<(f64, f64, bool, std::time::Instant)>,
     /// sliding double-line toggle state for the south-arm space bar (`PERSONAL` | `WORK` | ...)
@@ -3265,7 +3293,7 @@ impl App {
                     KEEP_DAYS.store(d.clamp(1, 30), Ordering::Relaxed);
                     save_settings(self.theme, self.zoom, self.pinned);
                     // the inbox declared again for the new length (made anew: what waits in it is kept)
-                    std::thread::spawn(rekeep_panel);
+                    spawn(rekeep_panel);
                 }
                 self.menu_open = true;
                 self.status = format!("the bus keeps this panel's inbox {d} day{} while it is closed or offline", if d == 1 { "" } else { "s" });
@@ -3560,6 +3588,8 @@ impl App {
             Some(Hit::Update) => win::update(self),
             #[cfg(droid)]
             Some(Hit::Update) => android::restart(self),
+            #[cfg(web)]
+            Some(Hit::Update) => web::restart(self),
             #[cfg(linux_desk)]
             Some(Hit::Update) => {
                 // the service is restarted by systemd (into the new binary); on its own, the widget runs itself anew
@@ -3613,7 +3643,7 @@ impl App {
     }
 
     /// Something has the messages' place (the menu, the viewer, the QA pane).
-    /// The panel's own conversations, or ALL PANELS (the bus's traffic, what was sent before included)
+    /// The panel's own conversations, or ALL MESSAGES (the bus's traffic, what was sent before included)
     fn set_view(&mut self, live: bool) {
         if live != self.live {
             let (fx, fw) = self.view_btn_pos.get()[self.live as usize];
@@ -3632,7 +3662,7 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// The bus's kept messages (agents.history), read for ALL PANELS without taking them
+    /// The bus's kept messages (agents.history), read for ALL MESSAGES without taking them
     fn load_history(&self) {
         if !self.live {
             return;
@@ -3643,7 +3673,7 @@ impl App {
         if !set.lock().unwrap().insert(space.clone()) {
             return;
         }
-        std::thread::spawn(move || {
+        spawn(move || {
             if let Some(h) = history(&space) {
                 let _ = tx.send(Msg::History(space.clone(), h));
             }
@@ -3674,7 +3704,7 @@ impl App {
     fn qa_fetch(&self, target: String) {
         let tx = self.tx.clone();
         let space = current_space();
-        std::thread::spawn(move || {
+        spawn(move || {
             let v = list_bugs(&space, &target);
             let _ = tx.send(Msg::Bugs(target, v));
         });
@@ -3709,7 +3739,7 @@ impl App {
             self.gone();
         }
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
+        spawn(move || {
             if overlay {
                 std::thread::sleep(Duration::from_millis(350));
             }
@@ -3756,7 +3786,7 @@ impl App {
         let from = if self.me.is_empty() { format!("user.{}", host_label()) } else { self.me.clone() };
         let tx = self.tx.clone();
         let space = current_space();
-        std::thread::spawn(move || {
+        spawn(move || {
             let _ = tx.send(Msg::Filed(file_bug(&space, &target, &text, &files, &from)));
         });
     }
@@ -3831,7 +3861,7 @@ impl App {
     fn qa_read(&mut self, id: String) {
         let tx = self.tx.clone();
         let space = current_space();
-        std::thread::spawn(move || {
+        spawn(move || {
             let text = show_bug(&space, &id);
             let pic = text.lines().filter_map(|l| l.strip_prefix("file: ")).map(PathBuf::from).find(|p| is_image(p));
             let _ = tx.send(Msg::BugText(id, text, pic));
@@ -4061,7 +4091,7 @@ impl App {
         let attach = fwd.file;
         self.status = format!("sending to {}…", short_name(&target));
         play(Snd::Button);
-        std::thread::spawn(move || {
+        spawn(move || {
             let mut out = Ok(std::process::Output { status: std::process::ExitStatus::default(), stdout: vec![], stderr: vec![] });
             if let Some(f) = &attach {
                 out = publish(&space, &target, f.as_os_str(), &from);
@@ -4686,7 +4716,7 @@ impl App {
         prof("start");
         let face = LCARS_FONT;
         let chrome = self.chrome_now();
-        // (ALL PANELS sends to nobody in particular: the rail shuts to the Hull's C, and opens again with the inbox)
+        // (ALL MESSAGES sends to nobody in particular: the rail shuts to the Hull's C, and opens again with the inbox)
         let narrow = w < NARROW;
         // (a folded phone is narrower still)
         let rail = if w < 440.0 { self.rail_w.min(96.0) } else if narrow { self.rail_w.min(112.0) } else { self.rail_w };
@@ -4773,7 +4803,7 @@ impl App {
         font(cr, face, 34.0, false);
         set(cr, BLACK);
         let title = "AGENT BUS";
-        // Anchor north-arm controls to `rail_open` so toggling ALL PANELS never shifts the buttons under the pointer
+        // Anchor north-arm controls to `rail_open` so toggling ALL MESSAGES never shifts the buttons under the pointer
         let tx = west;
         let mut x = tx;
         if !narrow {
@@ -4786,11 +4816,11 @@ impl App {
         // both views stay east of the title, in their places (LIVE moved west of it when on: "make right", 2026-12-06);
         // the run after them takes the active one's colour
         // the panel's own inbox is named on its button (it was TO ME, the address sat at the end of the arm), and the
-        // traffic is ALL PANELS (was LIVE; the user, 2026-12-07)
+        // traffic is ALL MESSAGES (was LIVE; the user, 2026-12-07)
         // (a phone held upright has room for neither the device's name nor wide buttons)
         let tight = w < 520.0;
         let mine = if tight { "TO ME".to_string() } else { self.mine_label() };
-        let mut views: Vec<(&str, bool, (f64, f64, f64))> = vec![(mine.as_str(), false, LILAC), ("ALL PANELS", true, GREEN)];
+        let mut views: Vec<(&str, bool, (f64, f64, f64))> = vec![(mine.as_str(), false, LILAC), ("ALL MESSAGES", true, GREEN)];
         if tight && !compact {
             x = sw + 16.0;
         }
@@ -4834,7 +4864,7 @@ impl App {
         }
         // the views share what the actions leave: the largest size that fits them (the spaces are on the south arm)
         let room = ax - x - GUT * 2.0;
-        // a long name must not push ALL PANELS off the bar
+        // a long name must not push ALL MESSAGES off the bar
         font(cr, face, 11.0, false);
         if views.iter().map(|(l, _, _)| text_w(cr, l) + view_pad + GUT).sum::<f64>() > room {
             views[0].0 = "TO ME";
@@ -5089,7 +5119,7 @@ impl App {
         // here: the user, 2026-12-07). The one shown has a double black line down each side - PERSONAL in the panel's
         // accent, WORK in its red; the hidden one is dim, blinking its colour with a count
         let blink = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) / 500) % 2 == 0;
-        // Anchor south-arm space buttons to `rail_open` too so they stay put when ALL PANELS collapses the rail
+        // Anchor south-arm space buttons to `rail_open` too so they stay put when ALL MESSAGES collapses the rail
         let mut spx = west;
         font(cr, face, 15.0, false);
         let cur_space = current_space();
@@ -5226,7 +5256,7 @@ impl App {
         // LIVE: the traffic in a section of its own, in LIVE's green (the messages laid out inside it); an interrupt
         // still takes the whole Fill
         let (fx, fy, fw, fh) = if self.live {
-            let (cx, cy, cw, ch) = self.paint_section_north(cr, (fx, fy, fw, fh), GREEN, "ALL PANELS", &[(self.mine_label(), Hit::View(false), LILAC)], "EVERY MESSAGE SENT ON THE BUS");
+            let (cx, cy, cw, ch) = self.paint_section_north(cr, (fx, fy, fw, fh), GREEN, "ALL MESSAGES", &[(self.mine_label(), Hit::View(false), LILAC)], "EVERY MESSAGE SENT ON THE BUS");
             (cx - 28.0, cy - 20.0, cw + 56.0, ch + 30.0)
         } else {
             (fx, fy, fw, fh)
@@ -5241,7 +5271,7 @@ impl App {
         let attach_h = if self.attach.is_some() { 64.0 } else { 0.0 };
         // the heading, as the menu's: who this conversation is with (or the traffic), in amber over a rule
         let who = if self.live {
-            "ALL PANELS  ·  EVERY MESSAGE ON THE BUS".to_string()
+            "ALL MESSAGES  ·  EVERY MESSAGE ON THE BUS".to_string()
         } else if self.chat() == EVERYONE {
             "EVERYONE  ·  EVERY AGENT WITH AN INBOX".to_string()
         } else {
@@ -5286,7 +5316,7 @@ impl App {
             set(cr, DIM);
             cr.move_to(mx, floor + 24.0);
             let empty = if self.live {
-                "ALL PANELS  ·  NOTHING ON THE BUS YET".to_string()
+                "ALL MESSAGES  ·  NOTHING ON THE BUS YET".to_string()
             } else if self.chat() == EVERYONE {
                 "NO BROADCASTS YET  ·  WHAT YOU SEND HERE GOES TO EVERY AGENT".to_string()
             } else {
@@ -6982,7 +7012,7 @@ impl App {
         self.status = format!("sending to {target}…");
         self.input.clear();
         self.caret = 0;
-        std::thread::spawn(move || {
+        spawn(move || {
             // the file first (an agent reads the picture, then what is said about it), then the text
             let mut out = Ok(std::process::Output { status: std::process::ExitStatus::default(), stdout: vec![], stderr: vec![] });
             if let Some(f) = &attach {
@@ -7540,7 +7570,7 @@ impl App {
             }
         } else {
             let (space, from, tx, to, w) = (current_space(), self.me.clone(), self.tx.clone(), q.clone(), word.clone());
-            std::thread::spawn(move || {
+            spawn(move || {
                 let out = publish_kind(&space, &to, std::ffi::OsStr::new(&w), &from, "set-alias");
                 let msg = match out {
                     Ok(o) if o.status.success() => format!("{was} is now called {w}"),
@@ -7564,7 +7594,7 @@ impl App {
         *p = page;
         let (src, zoom) = (src.clone(), v.zoom);
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
+        spawn(move || {
             // 2x first (quick), then sharper when zoomed in
             for scale in [2.0, if zoom > 1.6 { 5.0 } else { 0.0 }] {
                 if scale > 0.0 {
@@ -8158,7 +8188,7 @@ impl App {
         // the tabs: the messages to me, the live traffic
         let mut tx = mx;
         let mine = self.mine_label();
-        for (label, live) in [(mine.as_str(), false), ("ALL PANELS", true)] {
+        for (label, live) in [(mine.as_str(), false), ("ALL MESSAGES", true)] {
             font(cr, "Sans", 11.0, true);
             let tw = text_w(cr, label) + 18.0;
             rounded(cr, tx - 6.0, top - 13.0, tw, 18.0, 9.0);
@@ -8501,7 +8531,7 @@ impl App {
                 self.menu_open = false;
                 self.menu_t = Some(std::time::Instant::now());
             }
-            // out of ALL PANELS first; the panel itself closes on the next one
+            // out of ALL MESSAGES first; the panel itself closes on the next one
             Keysym::Escape if self.live => self.set_view(false),
             Keysym::Escape => self.hide(),
             Keysym::Return | Keysym::KP_Enter => self.send(),
@@ -9803,7 +9833,11 @@ fn watch_file(path: PathBuf, tx: Sender<Msg>, make: impl Fn(&serde_json::Value) 
     });
 }
 
-#[cfg(unix)]
+/// In a page nothing writes files to watch: the made-up bus hands its messages over itself
+#[cfg(web)]
+fn watch_file(_: PathBuf, _: Sender<Msg>, _: impl Fn(&serde_json::Value) -> Msg + Send + 'static) {}
+
+#[cfg(all(unix, not(web)))]
 fn watch_file(path: PathBuf, tx: Sender<Msg>, make: impl Fn(&serde_json::Value) -> Msg + Send + 'static) {
     std::thread::spawn(move || {
         use std::io::{Read, Seek, SeekFrom};
@@ -9939,6 +9973,12 @@ fn claim_instance(daemon: bool) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+/// A page is its own instance
+#[cfg(web)]
+fn claim_instance(_daemon: bool) -> anyhow::Result<bool> {
+    Ok(true)
+}
+
 #[cfg(windows)]
 fn claim_instance(_daemon: bool) -> anyhow::Result<bool> {
     Ok(win::claim_instance())
@@ -9960,6 +10000,7 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
     let pinned = pinned || !has_overlay;
     // the bus, read every two seconds while the panel is on screen (at once when it appears), never while hidden
     let tx_snap = tx.clone();
+    #[cfg(not(web))]
     std::thread::spawn(move || {
         let mut last: Option<std::time::Instant> = None;
         let mut was = false;
@@ -9979,6 +10020,7 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
     });
     // the bus's health, read every 5 s while the menu is open (at once when it opens), never otherwise
     let tx_health = tx.clone();
+    #[cfg(not(web))]
     std::thread::spawn(move || {
         let mut last_sp = String::new();
         let mut last: Option<std::time::Instant> = None;

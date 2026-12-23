@@ -5,13 +5,15 @@ use std::process::Command;
 
 fn main() {
     // linux_desk: the Wayland panel with the bus's scripts. api_bus: no scripts, the management API (Windows, Android).
-    for c in ["linux_desk", "api_bus", "droid"] {
+    // web: the panel in a browser (Emscripten): a made-up bus in the page, no network, one thread.
+    for c in ["linux_desk", "api_bus", "droid", "web"] {
         println!("cargo:rustc-check-cfg=cfg({c})");
     }
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let cfgs: &[&str] = match os.as_str() {
         "windows" => &["api_bus"],
         "android" => &["api_bus", "droid"],
+        "emscripten" => &["api_bus", "web"],
         _ => &["linux_desk"],
     };
     for c in cfgs {

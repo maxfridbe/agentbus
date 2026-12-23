@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>agentbus · the panel, live</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; overscroll-behavior: none; }
+  /* the panel: the whole page, as installed */
+  #panel { position: fixed; inset: 0; width: 100vw; height: 100dvh; display: block; touch-action: none; outline: none; }
+  #loading { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; flex-direction: column;
+    gap: 14px; color: #f3ae64; font: 600 28px "Arial Narrow", sans-serif; letter-spacing: 2px; }
+  #bar { width: min(420px, 70vw); height: 14px; border-radius: 7px; background: #222; overflow: hidden; }
+  #bar i { display: block; height: 100%; width: 0; background: #f3ae64; border-radius: 7px; transition: width .2s; }
+  #note { color: #99999a; font: 14px system-ui, sans-serif; letter-spacing: 0; text-align: center; max-width: 80vw; }
+</style>
+</head>
+<body>
+<!-- the real panel (Rust, Cairo) compiled to WebAssembly; the page only hands it the screen, the mouse, touch and keys -->
+<canvas id="panel" tabindex="0"></canvas>
+<div id="loading">AGENT BUS<div id="bar"><i></i></div><div id="note">loading the panel (WebAssembly, about 15 MB compressed)</div></div>
+<script>
+"use strict";
+const cv = document.getElementById("panel");
+const g = cv.getContext("2d", { alpha: false });
+let img = null, ready = false, timer = null, queued = false;
+
+// X keysyms for the browser's key names (the panel reads keys as Wayland gives them)
+const KEYS = { Enter: 0xff0d, Escape: 0xff1b, Backspace: 0xff08, Delete: 0xffff, Tab: 0xff09, ArrowLeft: 0xff51,
+  ArrowUp: 0xff52, ArrowRight: 0xff53, ArrowDown: 0xff54, Home: 0xff50, End: 0xff57, PageUp: 0xff55, PageDown: 0xff56,
+  F11: 0xffc8, " ": 0x20 };
+
+var Module = {
+  canvas: cv,
+  print: (t) => console.log(t),
+  printErr: (t) => console.warn(t),
+  setStatus: (t) => {
+    const m = /\((\d+(?:\.\d+)?)\/(\d+)\)/.exec(t || "");
+    if (m) document.querySelector("#bar i").style.width = (100 * m[1] / m[2]) + "%";
+  },
+  // a sound: a WAV's bytes, played at a volume
+  agentbusPlay(bytes, vol) { play(bytes, vol, null); },
+  // the voice: pieces made by the worker (piper-lcars), played in turn; each one played is told back (the panel's
+  // SPEAK turns back from STOP when all are)
+  agentbusSay(pieces, epoch, vol) {
+    liveEpoch = epoch;
+    worker = worker || makeWorker();
+    for (const text of pieces) {
+      const id = ++voiceId;
+      voiceWant.push({ id, epoch, vol, wav: null, failed: false });
+      worker.postMessage({ id, text, epoch });
+    }
+  },
+  agentbusVoiceStop() {
+    liveEpoch = -1; voiceWant = [];
+    if (voiceSrc) { try { voiceSrc.onended = null; voiceSrc.stop(); } catch (e) {} }
+    voiceSrc = null; voiceOn = false;
+  },
+  postRun: [() => { ready = true; document.getElementById("loading").remove(); resize(); cv.focus(); turn();
+    // the voice made ready meanwhile (it is big), so the first SPEAK need not wait for it
+    setTimeout(() => { worker = worker || makeWorker(); worker.postMessage({ warm: true }); }, 4000); }],
+};
+
+let audio = null, worker = null, voiceId = 0, liveEpoch = -1, voiceWant = [], voiceOn = false, voiceSrc = null;
+function makeWorker() {
+  const w = new Worker("voice-worker.js", { type: "module" });
+  w.onmessage = (e) => {
+    const v = voiceWant.find((x) => x.id === e.data.id);
+    if (!v) return;
+    if (e.data.error) { console.warn("voice:", e.data.error); v.failed = true; } else v.wav = e.data.wav;
+    if (!voiceOn) nextVoice();
+  };
+  return w;
+}
+function play(bytes, vol, done) {
+  try {
+    audio = audio || new AudioContext();
+    audio.decodeAudioData(bytes.buffer).then((buf) => {
+      const src = audio.createBufferSource(), gain = audio.createGain();
+      gain.gain.value = vol;
+      src.buffer = buf;
+      src.connect(gain).connect(audio.destination);
+      if (done) src.onended = done;
+      src.start();
+      if (done) voiceSrc = src;
+    }, () => done && done());
+  } catch (e) { if (done) done(); }
+}
+// the first piece wanted, once it is made (in order: a later one made first waits)
+function nextVoice() {
+  const v = voiceWant[0];
+  if (!v || (!v.wav && !v.failed)) { voiceOn = false; return; }
+  voiceWant.shift();
+  if (v.failed || v.epoch !== liveEpoch) { Module._web_voice_done(v.epoch); turn(); nextVoice(); return; }
+  voiceOn = true;
+  play(v.wav, v.vol, () => { voiceSrc = null; Module._web_voice_done(v.epoch); turn(); nextVoice(); });
+}
+
+function resize() {
+  if (!ready) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const w = Math.round(cv.clientWidth), h = Math.round(cv.clientHeight);
+  Module._web_resize(w, h, dpr);
+  turn();
+}
+
+// a turn of the panel: messages, its clock, a job; drawn when it wants; then back when it asks
+function turn() {
+  if (!ready || queued) return;
+  queued = true;
+  clearTimeout(timer);
+  requestAnimationFrame(() => {
+    queued = false;
+    if (Module._web_tick()) draw();
+    const wait = Module._web_wait();
+    if (wait >= 0) timer = setTimeout(turn, Math.max(0, Math.min(wait, 1000)));
+  });
+}
+
+function draw() {
+  Module._web_draw();
+  const w = Module._web_pixels_w(), h = Module._web_pixels_h();
+  if (w <= 0 || h <= 0) return;
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; img = null; }
+  if (!img) img = g.createImageData(w, h);
+  // Cairo's premultiplied BGRA (little-endian ARGB32) to the canvas's RGBA, over black
+  const src = Module.HEAPU8.subarray(Module._web_pixels(), Module._web_pixels() + w * h * 4), dst = img.data;
+  for (let i = 0; i < dst.length; i += 4) {
+    dst[i] = src[i + 2]; dst[i + 1] = src[i + 1]; dst[i + 2] = src[i]; dst[i + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+}
+
+function at(e) { const r = cv.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
+cv.addEventListener("pointerdown", (e) => {
+  cv.focus();
+  if (audio && audio.state === "suspended") audio.resume();
+  const [x, y] = at(e);
+  if (e.pointerType === "touch") Module._web_touch(0, e.pointerId, x, y);
+  else if (e.button === 0) { cv.setPointerCapture(e.pointerId); Module._web_pointer(1, x, y, 0); }
+  turn();
+});
+cv.addEventListener("pointermove", (e) => {
+  const [x, y] = at(e);
+  if (e.pointerType === "touch") Module._web_touch(2, e.pointerId, x, y);
+  else Module._web_pointer(0, x, y, 0);
+  turn();
+});
+cv.addEventListener("pointerup", (e) => {
+  const [x, y] = at(e);
+  if (e.pointerType === "touch") Module._web_touch(1, e.pointerId, x, y);
+  else if (e.button === 0) Module._web_pointer(2, x, y, 0);
+  turn();
+});
+cv.addEventListener("pointercancel", (e) => { if (e.pointerType === "touch") Module._web_touch(3, e.pointerId, 0, 0); turn(); });
+cv.addEventListener("pointerleave", (e) => { if (e.pointerType !== "touch") { Module._web_pointer(3, 0, 0, 0); turn(); } });
+cv.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const [x, y] = at(e);
+  const dy = e.deltaMode === 1 ? e.deltaY * 15 : e.deltaMode === 2 ? e.deltaY * cv.clientHeight : e.deltaY;
+  Module._web_pointer(4, x, y, dy);
+  turn();
+}, { passive: false });
+cv.addEventListener("contextmenu", (e) => e.preventDefault());
+
+function key(sym, text, e) {
+  Module.ccall("web_key", null, ["number", "string", "boolean", "boolean"], [sym, text || "", !!(e && e.ctrlKey), !!(e && e.shiftKey)]);
+  turn();
+}
+cv.addEventListener("keydown", (e) => {
+  if (!ready) return;
+  // Ctrl+V: the page's paste event brings the text
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") return;
+  let sym = KEYS[e.key], text = null;
+  if (sym === undefined && e.key.length === 1) { text = e.key; const c = e.key.codePointAt(0); sym = c < 128 ? (e.ctrlKey ? e.key.toLowerCase().codePointAt(0) : c) : 0; }
+  if (sym === undefined) return;
+  if (e.key === " ") text = " ";
+  e.preventDefault();
+  key(sym, e.ctrlKey ? null : text, e);
+});
+cv.addEventListener("paste", (e) => {
+  const t = (e.clipboardData || window.clipboardData).getData("text");
+  if (t) { e.preventDefault(); key(0, t, null); }
+});
+cv.addEventListener("focus", () => { if (ready) { Module._web_focus(true); turn(); } });
+cv.addEventListener("blur", () => { if (ready) { Module._web_focus(false); turn(); } });
+window.addEventListener("resize", resize);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) turn(); });
+</script>
+<script src="agentbus.js" async></script>
+</body>
+</html>

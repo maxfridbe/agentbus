@@ -252,7 +252,83 @@ impl Engine {
     }
 }
 
+/// In a page (one thread): the programs running, each stepped a turn at a time by `pump`
+#[cfg(web)]
+struct WebRun {
+    id: u64,
+    eng: Engine,
+    rx: mpsc::Receiver<In>,
+    out: Sender<Msg>,
+    t0: std::time::Instant,
+    animate: bool,
+    last: Option<std::time::Instant>,
+}
+
+#[cfg(web)]
+thread_local! {
+    static RUNS: RefCell<Vec<WebRun>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A turn of every program running in the page: its input, then a frame when there was input, or 30 a second while
+/// it animates. True while one animates (the page then comes back in 33 ms)
+#[cfg(web)]
+pub(crate) fn pump() -> bool {
+    RUNS.with(|runs| {
+        let mut runs = runs.borrow_mut();
+        let mut animating = false;
+        runs.retain_mut(|r| {
+            let mut input = false;
+            while let Ok(m) = r.rx.try_recv() {
+                match m {
+                    In::Stop => return false,
+                    In::Event(e) => {
+                        input = true;
+                        if let Err(e) = r.eng.event(&e) {
+                            let _ = r.out.send(Msg::Prog(r.id, Err(e)));
+                            return false;
+                        }
+                    }
+                }
+            }
+            let due = r.last.is_none() || input || (r.animate && r.last.is_some_and(|t| t.elapsed() >= Duration::from_millis(33)));
+            if due {
+                match r.eng.frame(r.t0.elapsed().as_secs_f64() * 1000.0) {
+                    Ok(f) => {
+                        r.animate = f.animate;
+                        r.last = Some(std::time::Instant::now());
+                        if r.out.send(Msg::Prog(r.id, Ok(f))).is_err() {
+                            return false;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = r.out.send(Msg::Prog(r.id, Err(e)));
+                        return false;
+                    }
+                }
+            }
+            animating |= r.animate;
+            true
+        });
+        animating
+    })
+}
+
+/// Start a program: on a thread of its own (in a page, stepped between frames); its frames (or its error) come to the
+/// panel as Msg::Prog
+#[cfg(web)]
+pub(crate) fn start(id: u64, source: String, name: String, info: Value, host: proghost::HostCfg, out: Sender<Msg>) -> Handle {
+    let (tx, rx) = mpsc::channel::<In>();
+    match Engine::new(&source, &name, &info, host) {
+        Ok(eng) => RUNS.with(|r| r.borrow_mut().push(WebRun { id, eng, rx, out, t0: std::time::Instant::now(), animate: false, last: None })),
+        Err(e) => {
+            let _ = out.send(Msg::Prog(id, Err(e)));
+        }
+    }
+    Handle { tx, id }
+}
+
 /// Start a program on a thread of its own; its frames (or its error) come to the panel as Msg::Prog
+#[cfg(not(web))]
 pub(crate) fn start(id: u64, source: String, name: String, info: Value, host: proghost::HostCfg, out: Sender<Msg>) -> Handle {
     let (tx, rx) = mpsc::channel::<In>();
     std::thread::spawn(move || {
@@ -615,7 +691,7 @@ impl App {
         self.input.clear();
         self.caret = 0;
         self.status = format!("asking {} for the change…", short_name(&to));
-        std::thread::spawn(move || {
+        spawn(move || {
             let sent = publish(&space, &to, file.as_os_str(), &me).and_then(|o| if o.status.success() { publish(&space, &to, std::ffi::OsStr::new(&body), &me) } else { Ok(o) });
             let ok = sent.as_ref().is_ok_and(|o| o.status.success());
             if ok && !me.is_empty() {
@@ -731,7 +807,7 @@ impl App {
                     }
                     let body = json!({"program": p.title, "sha256": &p.hash[..16], "data": data}).to_string();
                     let (from, space, tx) = (from.clone(), space.clone(), tx.clone());
-                    std::thread::spawn(move || {
+                    spawn(move || {
                         let out = publish(&space, &rk, std::ffi::OsStr::new(&body), &from);
                         let ok = out.as_ref().is_ok_and(|o| o.status.success());
                         let error = match &out {

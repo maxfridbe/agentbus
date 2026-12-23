@@ -270,7 +270,7 @@ impl App {
         f.busy = true;
         f.note = "trying...".into();
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
+        spawn(move || {
             let _ = tx.send(Msg::Tried(try_login(&nodes, &spaces)));
         });
     }

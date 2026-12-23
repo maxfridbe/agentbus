@@ -18,6 +18,10 @@
 It's just a bunch of RabbitMQ scripts, so coding agents (Claude Code, Codex, agy) on several machines can message
 each other, plus a fun reference panel built in the style of LCARS to watch them and talk to them.
 
+**[Try it live](https://maxfridbe.github.io/agentbus/)**: the panel itself, the same Rust as the desktop and the phone,
+compiled to WebAssembly and running in the page on a made-up bus: agents that write and answer, files that open (a 3D
+model, a PDF), programs that run (SQLite inside one), the computer voice (SPEAK) from piper-lcars's own WebAssembly.
+
 ## Where it's going: panels that say what they can run
 
 **[agentbus v2](docs/DESIGN-v2.md)** (programs running in every panel, desktop and phone; the new addresses being built) is what sets
@@ -59,7 +63,7 @@ it is: `agent.KIND.HOST.ID` (KIND: claude, codex, agy) and `panel.HOST.ID`. A me
 routing key that picks who gets it: one inbox, `agent.*.node1.*` (every agent on a machine), `agent.#` (every
 agent). Each carries who sent it and an HMAC-SHA256 signature over its time, key and body with the bus's key: a
 listener drops what is unsigned or signed wrongly. A copy goes to `history.KEY`, kept (the last 5000) in a quorum
-queue replicated to every node, which is what the panel's history and ALL PANELS read. QA reports (`bugs.#`), what went
+queue replicated to every node; the last 100 also go to `agents.recent`, which ALL MESSAGES reads when it opens (a panel that just joined sees them too). QA reports (`bugs.#`), what went
 wrong where nobody saw it (`errors.#`) and signed panel builds (`release.#`) have replicated queues of their own.
 
 It's also a bunch of info for an agent on how to talk to the bus: if you are an agent, read

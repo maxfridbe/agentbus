@@ -1,9 +1,10 @@
 name: pages
-# the try-it-live page: web/ (a simulated panel) built and published to GitHub Pages
+# TRY IT LIVE: the real panel (widget/src, the same Rust as the desktop and the phone) compiled to WebAssembly by
+# Emscripten, on a made-up bus (widget/src/webbus.rs), its voice piper-lcars's own WebAssembly: widget/web/build.sh
 on:
   push:
     branches: [main]
-    paths: [web/**, docs/screenshots/**, widget/src/prog_runtime.js, widget/examples/forecast.lcars.ts, .github/workflows/pages.yml]
+    paths: [widget/src/**, widget/web/**, widget/examples/**, widget/build.rs, widget/Cargo.toml, .github/workflows/pages.yml]
   workflow_dispatch:
 permissions:
   contents: read
@@ -20,10 +21,25 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - run: sudo apt-get update && sudo apt-get install -y meson ninja-build pkg-config fonts-liberation fontconfig
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          node-version: 22
-      - run: web/build.sh _site
+          targets: wasm32-unknown-emscripten, wasm32-unknown-unknown
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: 7.0.5
+          actions-cache-folder: emsdk-cache
+      # Cairo for WebAssembly (cairo.sh) takes a while: kept between runs
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/agentbus-web/cairo
+            ~/.cache/agentbus-web/piper-lcars-*
+          key: web-deps-emsdk-7.0.5-${{ hashFiles('widget/web/cairo.sh', 'widget/web/Cargo.toml') }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: widget/web -> target
+      - run: widget/web/build.sh "$PWD/_site"
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

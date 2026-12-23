@@ -140,11 +140,14 @@ case "${1:-}" in
       api PUT "/exchanges/$sp/agents" '{"type": "topic", "durable": true}' >/dev/null
       api PUT "/queues/$sp/agents.history" '{"durable": true, "arguments": {"x-queue-type": "quorum", "x-max-length": 5000, "x-overflow": "drop-head"}}' >/dev/null || true
       api POST "/bindings/$sp/e/agents/q/agents.history" '{"routing_key": "history.#"}' >/dev/null
+      # the last 100 of them, for ALL MESSAGES to read at once (agents.history's 5000 take longer than the API waits)
+      api PUT "/queues/$sp/agents.recent" '{"durable": true, "arguments": {"x-queue-type": "quorum", "x-max-length": 100, "x-overflow": "drop-head"}}' >/dev/null || true
+      api POST "/bindings/$sp/e/agents/q/agents.recent" '{"routing_key": "history.#"}' >/dev/null
       api PUT "/queues/$sp/agents.bugs" '{"durable": true, "arguments": {"x-queue-type": "quorum", "x-max-length": 20000, "x-overflow": "reject-publish"}}' >/dev/null || true
       api POST "/bindings/$sp/e/agents/q/agents.bugs" '{"routing_key": "bugs.#"}' >/dev/null
       api PUT "/queues/$sp/agents.releases" '{"durable": true, "arguments": {"x-queue-type": "quorum", "x-max-length": 12, "x-overflow": "drop-head"}}' >/dev/null || true
       api POST "/bindings/$sp/e/agents/q/agents.releases" '{"routing_key": "release.#"}' >/dev/null
-      api PUT "/policies/$sp/agents-keep" '{"pattern": "^agents\\.(history|bugs|releases)$", "apply-to": "quorum_queues", "definition": {"delivery-limit": -1}, "priority": 10}' >/dev/null || true
+      api PUT "/policies/$sp/agents-keep" '{"pattern": "^agents\\.(history|recent|bugs|releases|errors)$", "apply-to": "quorum_queues", "definition": {"delivery-limit": -1}, "priority": 10}' >/dev/null || true
       derived_pw="$(RMQ_KDF_SPACE="$sp" RMQ_KDF_PASS="$pw" python3 "$REPO/bus/bin/amqp_consume.py" --kdf-env | cut -f1)"
       api PUT "/users/agents-$sp" "$(jq -nc --arg p "$derived_pw" '{password: $p, tags: "management,monitoring"}')" >/dev/null
       api PUT "/permissions/$sp/agents-$sp" '{"configure": ".*", "write": ".*", "read": ".*"}' >/dev/null

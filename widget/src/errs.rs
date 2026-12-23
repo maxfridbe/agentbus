@@ -58,7 +58,7 @@ fn stages() -> String {
 /// Something went wrong: kept, then sent (on a thread: it talks to the network)
 pub(crate) fn report(kind: &str, text: &str) {
     keep(kind, text);
-    std::thread::spawn(send_pending);
+    spawn(send_pending);
 }
 
 /// Sent now, on this thread (what waits too): true when nothing is left waiting

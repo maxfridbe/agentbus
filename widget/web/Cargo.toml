@@ -1,0 +1,45 @@
+# The panel in a browser: the same sources (../src/main.rs), compiled by Emscripten (build.sh)
+[package]
+name = "panel-web"
+version = "0.1.0"
+edition = "2021"
+build = "../build.rs"
+
+[[bin]]
+name = "agentbus"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+cairo-rs = { version = "0.22.0", default-features = false, features = ["png"] }
+libc = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+serde_json = "1.0"
+xkeysym = "0.2"
+# no network in a page: ureq's calls, each failing (the bus is made up: webbus.rs)
+ureq = { path = "ureq-offline" }
+hmac = "0.12"
+scrypt = { version = "0.11", default-features = false }
+sha2 = "0.10"
+sha3 = "0.10"
+# PDFs drawn in Rust (pdf.rs)
+hayro = "0.10"
+# LCARS programs (specs/lcars-ts.md): Oxc compiles their TypeScript, Boa runs it
+oxc = { version = "=0.149.0", default-features = false, features = ["codegen", "transformer", "semantic"] }
+boa_engine = { version = "=0.21.1", default-features = false, features = ["jsvalue-enum"] }
+boa_gc = "=0.21.1"
+# a program's WebAssembly (interpreted, metered: vibe_irix's), and its bundle (a gzipped tar)
+wasmi = { version = "=1.1.0", default-features = false, features = ["std"] }
+flate2 = "1"
+# the LCARS computer voice (piper-lcars: Piper in pure Rust, its voice built in): SPEAK and NARRATE (voice.rs)
+piper-lcars = { git = "https://github.com/maxfridbe/piper-lcars", rev = "e24519f6fac5b969aa84babc445a16caa3c65810" }
+
+[workspace]
+
+[profile.release]
+strip = true
+opt-level = 3
+# smaller (a fifth to a third) at the same speed: the whole program optimised together, in one unit
+lto = true
+codegen-units = 1

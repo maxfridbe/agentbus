@@ -6,4 +6,5 @@ erlang.cookie
 widget/target/
 cli/target/
 __pycache__/
-web/_site/
+widget/web/_site/
+widget/web/target/
