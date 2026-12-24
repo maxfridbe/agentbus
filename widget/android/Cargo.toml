@@ -34,6 +34,18 @@ boa_gc = "=0.21.1"
 # a program's WebAssembly (interpreted, metered: vibe_irix's), and its bundle (a gzipped tar)
 wasmi = { version = "=1.1.0", default-features = false, features = ["std"] }
 flate2 = "1"
+# sound and video in the viewer (media.rs): remade_ffmpeg_rs's own crates, all Rust - MP4/MP3/WAV read; H.264, AAC,
+# MP3 and PCM decoded (Apache-2.0)
+rff-core = "0.9.15"
+rff-codec = "0.9.15"
+rff-format = "0.9.15"
+rff-format-mp4 = "0.9.15"
+rff-format-mp3 = "0.9.15"
+rff-format-wav = "0.9.15"
+rff-codec-h264 = "0.3.39"
+rff-codec-aac = "1.1.43"
+rff-codec-mp3 = "1.2.4"
+rff-codec-pcm = "0.9.15"
 # the LCARS computer voice (piper-lcars: Piper in pure Rust, its voice built in): SPEAK and NARRATE (voice.rs)
 piper-lcars = { git = "https://github.com/maxfridbe/piper-lcars", rev = "5a445893941652cca8834454b949a27e17b1b9f3" }
 

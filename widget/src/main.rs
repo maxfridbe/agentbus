@@ -19,6 +19,7 @@ mod proghost;
 mod errs;
 mod mesh;
 mod voice;
+mod media;
 
 use std::fs;
 use std::path::PathBuf;
@@ -624,6 +625,11 @@ enum Hit {
     /// a message: opened in the viewer (its text, its file, optional index in cards, optional card rect)
     /// a link in a message: opened in the browser
     OpenUrl(String),
+    /// the media player: PLAY / PAUSE, and its time bar (a click seeks)
+    MediaToggle,
+    MediaBar,
+    /// the conversation's NOT SENT messages taken away
+    Discard,
     OpenCard(String, String, Option<PathBuf>, Option<usize>, Option<(f64, f64, f64, f64)>),
     /// viewer: step to previous (-1) or next (+1) message
     ViewNav(i32),
@@ -2202,6 +2208,8 @@ struct Viewer {
     orbit: (f64, f64),
     /// the mouse turning the model: where it went down, the turn then
     turning: Option<((f64, f64), (f64, f64))>,
+    /// sound or video (MP3, WAV, MP4): played in the viewer
+    media: Option<media::Player>,
 }
 
 /// The live tap's reader: amqp_consume.py (Linux); a poller of the management API (Windows)
@@ -2321,6 +2329,8 @@ struct App {
     view_lines: std::cell::RefCell<Vec<(f64, f64, String)>>,
     /// the viewer's text area as last drawn, and how far it can scroll
     view_body: std::cell::Cell<(f64, f64, f64, f64)>,
+    /// the media player's time bar, as drawn (a click on it seeks)
+    media_bar: std::cell::Cell<(f64, f64, f64, f64)>,
     /// the viewer's picture: its box, and its size there as it fits (zoom 1)
     view_img: std::cell::Cell<Option<(f64, f64, f64, f64, f64, f64)>>,
     /// the model as last drawn, and how (size, scale, turn, zoom, pan): drawn again only when that changes
@@ -2585,7 +2595,12 @@ impl App {
         font(cr, face, size, false);
         set(cr, BLACK);
         // (the line's action: SET when it is a name being typed)
-        let act = if self.naming.is_some() { "SET" } else { "SEND" };
+        let act = if self.naming.is_some() { "SET" } else if self.input.trim().is_empty() && self.attach.is_none() && self.resendable() { "RESEND" } else { "SEND" };
+        // (a narrow button: the word made smaller to fit)
+        let tw = text_w(cr, act);
+        if tw > send_w - 8.0 {
+            font(cr, face, size * (send_w - 8.0) / tw, false);
+        }
         cr.move_to(sx + (send_w - text_w(cr, act)) / 2.0, iy + ih / 2.0 + 7.0);
         let _ = show_m(cr, act);
         iy - self.opt_h()
@@ -2603,6 +2618,10 @@ impl App {
         }
         if self.has_touch() || self.osk {
             v.push(("KEYS", Hit::Keys, if self.osk { AMBER } else { LILAC }));
+        }
+        // a message here that did not go: DISCARD takes it away (its text back on the line, if the line is empty)
+        if self.naming.is_none() && self.viewer.is_none() && self.resendable() {
+            v.push(("DISCARD", Hit::Discard, RED));
         }
         if self.naming.is_none() && self.viewer.is_none() {
             v.push(("SEARCH", Hit::Search, if self.search.is_some() { AMBER } else { BLUE }));
@@ -3416,6 +3435,37 @@ impl App {
             }
             Some(Hit::PasteLine) => self.osk_edit(|app| app.paste()),
             Some(Hit::Target(i)) => self.select(i),
+            Some(Hit::Discard) => {
+                let (sp, to) = (current_space(), self.chat());
+                let gone: Vec<Outgoing> = self.outbox.iter().filter(|o| o.failed.is_some() && o.space == sp && o.target == to).cloned().collect();
+                self.outbox.retain(|o| !(o.failed.is_some() && o.space == sp && o.target == to));
+                save_outbox(&self.outbox);
+                // not lost by a slip: the text comes back to the line (when nothing is typed there)
+                if self.input.trim().is_empty() {
+                    self.input = gone.iter().map(|o| o.text.as_str()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
+                    self.caret = self.input.len();
+                    if self.attach.is_none() {
+                        self.attach = gone.iter().find_map(|o| o.attach.clone());
+                    }
+                }
+                self.status = format!("discarded {} not sent (its text is back on the line)", gone.len());
+                self.needs_redraw = true;
+            }
+            Some(Hit::MediaToggle) => {
+                if let Some(m) = self.viewer.as_mut().and_then(|v| v.media.as_mut()) {
+                    voice::stop();
+                    m.toggle();
+                }
+                self.needs_redraw = true;
+            }
+            Some(Hit::MediaBar) => {
+                let (bx, _, bw, _) = self.media_bar.get();
+                let lx = self.fill_lx(dx);
+                if let Some(m) = self.viewer.as_mut().and_then(|v| v.media.as_mut()) {
+                    m.seek((lx - bx) / bw.max(1.0));
+                }
+                self.needs_redraw = true;
+            }
             Some(Hit::OpenUrl(u)) => {
                 play(Snd::Button);
                 self.status = format!("opening {u}");
@@ -4161,8 +4211,10 @@ impl App {
         let pdf = file.as_ref().filter(|f| image.is_none() && !is_prog && pdf::is_pdf(f)).and_then(|f| pdf::pages(f).map(|n| (f.clone(), n, 0)));
         // a 3D model: read into triangles, drawn turned as it is looked at
         let model = file.as_ref().filter(|f| image.is_none() && !is_prog && pdf.is_none() && mesh::is_model(f)).and_then(|f| mesh::load(f)).map(std::rc::Rc::new);
+        // sound or video: played here (its header read now, the sound decoded behind)
+        let media = file.as_ref().filter(|f| image.is_none() && !is_prog && pdf.is_none() && model.is_none() && media::is_media(f)).and_then(|f| media::Player::new(f));
         let mut other = false;
-        let text = if image.is_some() || is_prog || pdf.is_some() || model.is_some() {
+        let text = if image.is_some() || is_prog || pdf.is_some() || model.is_some() || media.is_some() {
             None
         } else if let Some(f) = &file {
             match fs::metadata(f).ok().filter(|m| m.len() < 2_000_000).and_then(|_| fs::read(f).ok()).and_then(|b| String::from_utf8(b).ok()) {
@@ -4197,7 +4249,7 @@ impl App {
                 (base.0 + (grey.0 - base.0) * k, base.1 + (grey.1 - base.1) * k, base.2 + (grey.2 - base.2) * k)
             })
         });
-        self.viewer = Some(Viewer { title, text, image, path: file, size: prev_size, scroll: 0.0, sel: None, dragging: false, msg_idx, origin: if is_nav { None } else { origin }, card_color, opened, closing: None, prog, zoom: 1.0, pan: (0.0, 0.0), pdf, other, panning: None, model, orbit: (mesh::Cam::default().yaw, mesh::Cam::default().pitch), turning: None });
+        self.viewer = Some(Viewer { title, text, image, path: file, size: prev_size, scroll: 0.0, sel: None, dragging: false, msg_idx, origin: if is_nav { None } else { origin }, card_color, opened, closing: None, prog, zoom: 1.0, pan: (0.0, 0.0), pdf, other, panning: None, model, orbit: (mesh::Cam::default().yaw, mesh::Cam::default().pitch), turning: None, media });
         if self.viewer.as_ref().is_some_and(|v| v.pdf.is_some()) {
             self.pdf_show(0);
         }
@@ -5200,6 +5252,10 @@ impl App {
                 set(cr, color);
                 let _ = cr.fill();
                 self.flash(cr, 0.0, y, sw, bh);
+                // whose message is being read aloud: their button's outline pulses
+                if voice::reading().is_some_and(|(f, _)| &f == t) {
+                    outline_pulse(cr, 0.0, y, sw, bh);
+                }
                 match clip {
                     Some((ct, cb)) => {
                         let hy = y.max(ct);
@@ -5497,6 +5553,7 @@ impl App {
             };
             let _ = show_m(cr, &ellipsize(cr, &empty, mw));
         }
+        let reading = voice::reading();
         for (n, Card { time, title, body, from, image, file, mine }) in cards.iter().enumerate().rev() {
             // off the list's window: counted, not drawn
             let ch = heights[n];
@@ -5592,6 +5649,10 @@ impl App {
                 let name = name.splitn(3, '-').last().unwrap_or(&name).to_uppercase();
                 cr.move_to(mx + 18.0, ty + 16.0);
                 let _ = show_m(cr, &ellipsize(cr, &format!("FILE  ·  {name}  ·  CLICK TO OPEN"), mw - 36.0));
+            }
+            // the message being read aloud: its outline pulses
+            if reading.as_ref().is_some_and(|(f, b)| f == from && b.trim() == body.trim()) {
+                outline_pulse(cr, mx, y, mw, card_h);
             }
             bottom = y - 12.0;
         }
@@ -6109,6 +6170,10 @@ impl App {
             south.push((if v.zoom > 1.001 { format!("{}%", (v.zoom * 100.0).round()) } else { "FIT".into() }, Hit::ViewZoom(0), LILAC));
             south.push(("ZOOM -".into(), Hit::ViewZoom(-1), AMBER));
         }
+        if let Some(m) = &v.media {
+            let blink = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) / 500) % 2 == 0;
+            controls.insert(0, if m.playing() { ("PAUSE".into(), Hit::MediaToggle, ORANGE) } else if m.starting() { ("PLAY".into(), Hit::MediaToggle, if blink { TEXT } else { GREEN }) } else { ("PLAY".into(), Hit::MediaToggle, GREEN) });
+        }
         if v.text.is_some() {
             // read aloud (the LCARS voice): STOP, blinking, while it reads
             let blink = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) / 500) % 2 == 0;
@@ -6134,6 +6199,13 @@ impl App {
                 let n = m.tris();
                 let n = if n >= 1_000_000 { format!("{:.1}M", n as f64 / 1e6) } else if n >= 10_000 { format!("{}K", n / 1000) } else { n.to_string() };
                 format!("3D MODEL  ·  {}  ·  {n} TRIANGLES  ·  {} × {} × {}", m.kind, fmt_g(m.size[0]), fmt_g(m.size[1]), fmt_g(m.size[2]))
+            } else if let Some(m) = &v.media {
+                let d = m.duration();
+                let len = if d > 0.0 { format!("  ·  {}", media::clock_of(d)) } else { String::new() };
+                match m.video {
+                    Some((w, h)) => format!("VIDEO  ·  {}  ·  {w} × {h}{len}", m.kind),
+                    None => format!("SOUND  ·  {}{len}", m.kind),
+                }
             } else if v.image.is_some() {
                 "PICTURE".to_string()
             } else if v.other {
@@ -6450,6 +6522,9 @@ impl App {
             self.view_lines.borrow_mut().clear();
         } else if let Some(m) = &v.model {
             self.paint_model(cr, m, v, (bx, by, bw, bh));
+            self.view_lines.borrow_mut().clear();
+        } else if let Some(m) = &v.media {
+            self.paint_media(cr, m, (bx, by, bw, bh));
             self.view_lines.borrow_mut().clear();
         } else if let Some(p) = &v.image {
             // as large as fits (a small one at most twice its size), then zoomed and panned; sharper sources zoomed in
@@ -7340,7 +7415,7 @@ impl App {
                     time: if o.failed.is_some() { "NOT SENT".into() } else { "SENDING…".into() },
                     title: format!("{}  →  {}", if self.user_name.is_empty() { "you" } else { &self.user_name }, short_to(&o.target)),
                     body: match &o.failed {
-                        Some(why) => format!("{}\n\n*not sent: {} · SEND with nothing typed sends it again*", o.text, why.replace('*', "")),
+                        Some(why) => format!("{}\n\n*not sent: {} · RESEND sends it again, DISCARD takes it away*", o.text, why.replace('*', "")),
                         None => o.text.clone(),
                     },
                     from: o.from.clone(),
@@ -8012,6 +8087,68 @@ impl App {
         self.image_max(p, 640)
     }
 
+    /// The media player in the viewer: the picture (a video), the time bar and where it is
+    fn paint_media(&self, cr: &Cr, m: &media::Player, (bx, by, bw, bh): (f64, f64, f64, f64)) {
+        let bar_h = 54.0;
+        let (ph, face) = (bh - bar_h - 8.0, LCARS_FONT);
+        if m.video.is_some() {
+            if let Some(img) = m.picture() {
+                let (iw, ih) = (img.width() as f64, img.height() as f64);
+                let k = (bw / iw).min(ph / ih);
+                let (dw, dh) = (iw * k, ih * k);
+                let _ = cr.save();
+                cr.translate(bx + (bw - dw) / 2.0, by + (ph - dh) / 2.0);
+                cr.scale(k, k);
+                let _ = cr.set_source_surface(&img, 0.0, 0.0);
+                cr.source().set_filter(cairo::Filter::Good);
+                let _ = cr.paint();
+                let _ = cr.restore();
+            } else {
+                font(cr, face, 22.0, false);
+                set(cr, DIM);
+                let t = if m.playing() || m.starting() { "DECODING…" } else { "PRESS PLAY" };
+                cr.move_to(bx + (bw - text_w(cr, t)) / 2.0, by + ph / 2.0);
+                let _ = show_m(cr, t);
+            }
+        } else {
+            // sound only: its kind, large, and where it is
+            font(cr, face, (ph * 0.28).clamp(28.0, 120.0), false);
+            set(cr, if m.playing() { ORANGE } else { DIM });
+            let t = media::clock_of(m.position());
+            cr.move_to(bx + (bw - text_w(cr, &t)) / 2.0, by + ph * 0.55);
+            let _ = show_m(cr, &t);
+        }
+        if let Some(e) = m.error() {
+            font(cr, face, 16.0, false);
+            set(cr, RED);
+            let t = format!("CANNOT PLAY  ·  {}", e.to_uppercase());
+            cr.move_to(bx + 8.0, by + 24.0);
+            let _ = show_m(cr, &ellipsize(cr, &t, bw - 16.0));
+        }
+        // the time bar: what has played in orange, the rest dim; a click on it goes there
+        let (tx, ty, tw) = (bx + 8.0, by + bh - bar_h + 8.0, bw - 16.0);
+        let d = m.duration();
+        let frac = if d > 0.0 { (m.position() / d).clamp(0.0, 1.0) } else { 0.0 };
+        rounded(cr, tx, ty, tw, 14.0, 7.0);
+        set(cr, (0.22, 0.22, 0.26));
+        let _ = cr.fill();
+        if frac > 0.0 {
+            rounded(cr, tx, ty, (tw * frac).max(14.0), 14.0, 7.0);
+            set(cr, ORANGE);
+            let _ = cr.fill();
+        }
+        self.media_bar.set((tx, ty - 10.0, tw, 34.0));
+        self.hit(tx, ty - 10.0, tw, 34.0, Hit::MediaBar);
+        font(cr, face, 18.0, false);
+        set(cr, TEXT);
+        let now = format!("{}  /  {}", media::clock_of(m.position()), if d > 0.0 { media::clock_of(d) } else { "…".into() });
+        cr.move_to(tx, ty + 40.0);
+        let _ = show_m(cr, &now);
+        let state = if m.playing() { "PLAYING" } else if m.starting() { "DECODING THE SOUND…" } else if m.loading() { "READING…" } else { "PAUSED" };
+        cr.move_to(tx + tw - text_w(cr, state), ty + 40.0);
+        let _ = show_m(cr, state);
+    }
+
     /// A picture at most `max` px a side, decoded once and kept.
     /// A 3D model in the viewer's box: drawn (in Rust, mesh::render) as it is turned, zoomed and moved - again only
     /// when that changes; coarser while a large one is being turned - with a compass of its axes and how to move it
@@ -8214,6 +8351,10 @@ impl App {
             || self.talk.is_some()
             || self.repeat.is_some()
             || self.prog_sliding()
+            // a message read aloud: its card and its sender's button pulse
+            || voice::reading().is_some()
+            // a sound or video playing (or about to): its clock and pictures move
+            || self.viewer.as_ref().and_then(|v| v.media.as_ref()).is_some_and(|m| m.playing() || m.starting())
             // SPEAK's underline filling while the first words are made
             || (self.viewer.is_some() && voice::progress().is_some_and(|p| p < 1.0))
     }
@@ -8573,8 +8714,10 @@ impl App {
         self.hit(w - pad + 18.0, iy - 22.0, 72.0, 34.0, Hit::Send);
         font(cr, "Sans", 13.0, true);
         cr.set_source_rgb(1.0, 1.0, 1.0);
-        cr.move_to(w - pad + 18.0 + (72.0 - text_w(cr, "Send")) / 2.0, iy);
-        let _ = show_m(cr, "Send");
+        // (something here that did not go, nothing typed: it sends that again)
+        let act = if self.input.trim().is_empty() && self.attach.is_none() && self.resendable() { "Resend" } else { "Send" };
+        cr.move_to(w - pad + 18.0 + (72.0 - text_w(cr, act)) / 2.0, iy);
+        let _ = show_m(cr, act);
         self.hit(pad - 8.0, iy - 22.0, w - 2.0 * pad + 16.0, 34.0, Hit::Input);
         rounded(cr, pad - 8.0, iy - 22.0, w - 2.0 * pad + 16.0, 34.0, 8.0);
         cr.set_source_rgba(1.0, 1.0, 1.0, 0.07);
@@ -9155,6 +9298,16 @@ fn short_dir(d: &str) -> String {
     } else {
         d.to_string()
     }
+}
+
+/// An outline that pulses (what is being read aloud): white, brightening and fading twice a second or so
+fn outline_pulse(cr: &Cr, x: f64, y: f64, w: f64, h: f64) {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let a = 0.35 + 0.65 * (0.5 + 0.5 * (t * std::f64::consts::TAU * 1.2).sin());
+    cr.set_source_rgba(1.0, 1.0, 1.0, a);
+    cr.set_line_width(3.0);
+    cr.rectangle(x + 1.5, y + 1.5, w - 3.0, h - 3.0);
+    let _ = cr.stroke();
 }
 
 fn rounded(cr: &Cr, x: f64, y: f64, w: f64, h: f64, r: f64) {
@@ -10424,6 +10577,7 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
         qa: None,
         view_lines: std::cell::RefCell::new(Vec::new()),
         view_body: std::cell::Cell::new((0.0, 0.0, 0.0, 0.0)),
+        media_bar: std::cell::Cell::new((0.0, 0.0, 0.0, 0.0)),
         view_img: std::cell::Cell::new(None),
         model_img: std::cell::RefCell::new(None),
         speaking_view: false,
@@ -10513,6 +10667,12 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
                 app.hidden_unread.insert(other, n);
             }
         }
+        // --reading: the newest message from someone else as if read aloud (its card and their button pulse)
+        if std::env::args().any(|a| a == "--reading") {
+            if let Some(c) = app.cards().into_iter().rev().find(|c| !c.mine) {
+                voice::set_reading(Some((c.from, c.body)));
+            }
+        }
         // --unsent: a message that did not go, waiting over the line (and one on its way)
         if std::env::args().any(|a| a == "--unsent") {
             let (to, ts) = (app.chat(), now_secs() as i64);
@@ -10560,6 +10720,19 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
                     v.image = pdf::render(src, *p, 2.0);
                 }
                 v.zoom = arg("--zoom-to").unwrap_or(1.0);
+                // --play-at SECS: sound or video played to there (silently), then held
+                if let (Some(t), Some(m)) = (arg("--play-at"), v.media.as_mut()) {
+                    media::MUTE.store(true, Ordering::Relaxed);
+                    m.play(t);
+                    for _ in 0..200 {
+                        m.tick();
+                        if m.playing() && (m.video.is_none() || m.picture().is_some()) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    m.pause();
+                }
             }
         }
         if std::env::args().any(|a| a == "--view") {
@@ -10906,7 +11079,7 @@ impl App {
                 }
                 Err(why) => {
                     play(Snd::Denied);
-                    self.status = format!("not sent: {why}  ·  SEND resends it");
+                    self.status = format!("not sent: {why}  ·  RESEND sends it again");
                     if let Some(o) = self.outbox.iter_mut().find(|o| o.id == id) {
                         o.failed = Some(why);
                     }
@@ -11128,6 +11301,12 @@ impl App {
     fn tick(&mut self) {
         if TOGGLE.swap(false, Ordering::SeqCst) {
             self.toggle();
+        }
+        // the media player: a play waiting on its sound starts; at the end it stops
+        if let Some(m) = self.viewer.as_mut().and_then(|v| v.media.as_mut()) {
+            if m.tick() {
+                self.needs_redraw = true;
+            }
         }
         if self.fresh_until.is_some_and(|t| std::time::Instant::now() >= t) {
             self.fresh_until = None;

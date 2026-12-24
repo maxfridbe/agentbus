@@ -159,6 +159,15 @@ pub(crate) fn play_file(path: &std::path::Path, volume: f64) {
     play_wav(&bytes, volume);
 }
 
+/// Sound in the viewer (media.rs): the page plays it (Web Audio), one at a time
+pub(crate) fn media_play(wav: &[u8]) {
+    js(&format!("Module.agentbusMedia && Module.agentbusMedia(Module.HEAPU8.slice({}, {}))", wav.as_ptr() as usize, wav.as_ptr() as usize + wav.len()));
+}
+
+pub(crate) fn media_stop() {
+    js("Module.agentbusMediaStop && Module.agentbusMediaStop()");
+}
+
 pub(crate) fn play_wav(bytes: &[u8], volume: f64) {
     js(&format!("Module.agentbusPlay && Module.agentbusPlay(Module.HEAPU8.slice({}, {}), {volume})", bytes.as_ptr() as usize, bytes.as_ptr() as usize + bytes.len()));
 }

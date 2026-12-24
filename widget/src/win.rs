@@ -484,6 +484,25 @@ pub(crate) fn own_face(face: &str, weight: FontWeight) -> Option<cairo::FontFace
 }
 
 /// A 16-bit WAV at a volume, played and waited for
+/// Sound in the viewer (media.rs): played from memory, not waited for; kept while it plays
+static MEDIA: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn media_play(wav: Vec<u8>) {
+    use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+    media_stop();
+    let mut m = MEDIA.lock().unwrap_or_else(|e| e.into_inner());
+    *m = wav;
+    // SAFETY: the buffer stays in MEDIA until the next play or a stop (which first silences it)
+    unsafe { PlaySoundW(m.as_ptr() as *const u16, std::ptr::null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT) };
+}
+
+pub(crate) fn media_stop() {
+    use windows_sys::Win32::Media::Audio::PlaySoundW;
+    // SAFETY: a null sound stops what plays
+    unsafe { PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0) };
+    MEDIA.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 pub(crate) fn play_file(path: &std::path::Path, volume: f64) {
     use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
     let Ok(mut wav) = fs::read(path) else { return };

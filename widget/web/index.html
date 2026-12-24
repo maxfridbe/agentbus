@@ -52,6 +52,24 @@ var Module = {
       worker.postMessage({ id, text, epoch, speed });
     }
   },
+  // sound in the viewer (an MP3, a video's sound), decoded by the panel: one at a time, stopped by the panel
+  agentbusMedia(bytes) {
+    Module.agentbusMediaStop();
+    const n = ++mediaN;
+    try {
+      audio = audio || new AudioContext();
+      audio.decodeAudioData(bytes.buffer).then((buf) => {
+        if (n !== mediaN) return;
+        mediaSrc = audio.createBufferSource(); mediaSrc.buffer = buf;
+        mediaSrc.connect(audio.destination); mediaSrc.start();
+      }, () => {});
+    } catch (e) {}
+  },
+  agentbusMediaStop() {
+    mediaN++;
+    if (mediaSrc) { try { mediaSrc.stop(); } catch (e) {} }
+    mediaSrc = null;
+  },
   agentbusVoiceStop() {
     liveEpoch = -1; voiceWant = [];
     if (voiceSrc) { try { voiceSrc.onended = null; voiceSrc.stop(); } catch (e) {} }
@@ -62,6 +80,7 @@ var Module = {
     setTimeout(() => { worker = worker || makeWorker(); worker.postMessage({ warm: true }); }, 4000); }],
 };
 
+let mediaSrc = null, mediaN = 0;
 let audio = null, worker = null, voiceId = 0, liveEpoch = -1, voiceWant = [], voiceOn = false, voiceSrc = null;
 function makeWorker() {
   const w = new Worker("voice-worker.js", { type: "module" });

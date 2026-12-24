@@ -105,6 +105,29 @@ class Bridge private constructor(private val app: Context) {
         }
     }
 
+    /** sound played in the viewer (an MP3, a video's sound): decoded by the panel, handed over as a WAV */
+    private var mediaPlayer: MediaPlayer? = null
+
+    fun mediaPlay(path: String) = synchronized(voiceLock) {
+        mediaPlayer?.release()
+        mediaPlayer = null
+        try {
+            val p = MediaPlayer()
+            p.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+            p.setDataSource(path)
+            p.prepare()
+            p.start()
+            mediaPlayer = p
+        } catch (e: Exception) {}
+    }
+
+    fun mediaStop() = synchronized(voiceLock) {
+        try { mediaPlayer?.stop() } catch (e: Exception) {}
+        mediaPlayer?.release()
+        mediaPlayer = null
+    }
+
     fun voicePlaying(): Boolean = synchronized(voiceLock) {
         try { voicePlayer?.isPlaying == true } catch (e: Exception) { false }
     }

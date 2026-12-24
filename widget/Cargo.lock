@@ -33,6 +33,16 @@ dependencies = [
  "libc",
  "oxc",
  "piper-lcars",
+ "rff-codec",
+ "rff-codec-aac",
+ "rff-codec-h264",
+ "rff-codec-mp3",
+ "rff-codec-pcm",
+ "rff-core",
+ "rff-format",
+ "rff-format-mp3",
+ "rff-format-mp4",
+ "rff-format-wav",
  "scrypt",
  "serde_json",
  "sha2",
@@ -3089,6 +3099,106 @@ dependencies = [
 ]
 
 [[package]]
+name = "rff-codec"
+version = "0.9.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "87482f8242830ca5f5c4b6db6d96f9eba7c2ac71c9baacc9174df7e0e6816bd9"
+dependencies = [
+ "rff-core",
+]
+
+[[package]]
+name = "rff-codec-aac"
+version = "1.1.43"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6307d85d8fb7e7597de60b5ed547a10283c4cb4857ef2d82089b79990c053441"
+dependencies = [
+ "rff-codec",
+ "rff-core",
+ "rusty_aac",
+]
+
+[[package]]
+name = "rff-codec-h264"
+version = "0.3.39"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a29a2c3b242d48750099f0a0eb7d8684a23be07952300d2f4402cc507e7c37a7"
+dependencies = [
+ "rff-codec",
+ "rff-core",
+ "rusty_h264",
+]
+
+[[package]]
+name = "rff-codec-mp3"
+version = "1.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f41c65e81458e448de77bd5618fdbd176ec4de3c62ac0b298f3299406287cb04"
+dependencies = [
+ "rff-codec",
+ "rff-core",
+ "rusty_mp3",
+]
+
+[[package]]
+name = "rff-codec-pcm"
+version = "0.9.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "527c4dca12ede09eac1a460573917f0df557af4203ad4c447922e22c6cc77ab8"
+dependencies = [
+ "rff-codec",
+ "rff-core",
+]
+
+[[package]]
+name = "rff-core"
+version = "0.9.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72d2a254ce79fbcf0863bd47844c7084d3a98895970a441a2228c12ccaa780c4"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rff-format"
+version = "0.9.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4449cda71095b162f30b87fe94492ff31e48ec12d9e39e64b1091c49a1db3651"
+dependencies = [
+ "rff-core",
+]
+
+[[package]]
+name = "rff-format-mp3"
+version = "0.9.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1b1a3bba45c8733fa4220d58df806ee4490ec617c1ec4374af1d3b4cdb5eb66"
+dependencies = [
+ "rff-core",
+ "rff-format",
+]
+
+[[package]]
+name = "rff-format-mp4"
+version = "0.9.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e1f1b0bb2db3723f395fe25ef9323fb64a10e19c061064ffeb797a8dbcde695"
+dependencies = [
+ "rff-core",
+ "rff-format",
+]
+
+[[package]]
+name = "rff-format-wav"
+version = "0.9.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00648428d6d878dedc564b425a6d9325084f8864e1baa9d86181f728a8365ccc"
+dependencies = [
+ "rff-core",
+ "rff-format",
+]
+
+[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3196,10 +3306,72 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "rusty_aac"
+version = "2.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad17919c00d7ccf33302170fb417709c4090fd76d4c9e842a94043ca371aa33e"
+
+[[package]]
+name = "rusty_h264"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ef074c5754773a86c4e749b6ee5149e337c06797a087d5d47aea97701482f9c"
+dependencies = [
+ "rusty_h264-common",
+ "rusty_h264-decoder",
+ "rusty_h264-encoder",
+]
+
+[[package]]
+name = "rusty_h264-common"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebddfa2476fec476ab121ca86f91ccef53b5468c87240334dba50fb9336d6f11"
+dependencies = [
+ "bytemuck",
+ "once_cell",
+ "portable-atomic",
+ "wide",
+]
+
+[[package]]
+name = "rusty_h264-decoder"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06cbe74e470565903843c02b80c414b659ce6cf2cf780a9f17989756d695684d"
+dependencies = [
+ "rusty_h264-common",
+]
+
+[[package]]
+name = "rusty_h264-encoder"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8624804c35dfd5e832a16fb68bde3794d2e21d92d22d4820f6d3d7c7daddb747"
+dependencies = [
+ "rusty_h264-common",
+]
+
+[[package]]
+name = "rusty_mp3"
+version = "1.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fbcf09e75fd90bdd9aa240ada0dd04d67fe3f6009f6c67cc8059b0035dd2c612"
+
+[[package]]
 name = "ryu-js"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1f232fd0249f55adbe7f15bee58bbbd3d40708000b84e6482066d2ba599e08a9"
+
+[[package]]
+name = "safe_arch"
+version = "0.7.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96b02de82ddbe1b636e6170c21be622223aea188ef2e139be0a5b219ec215323"
+dependencies = [
+ "bytemuck",
+]
 
 [[package]]
 name = "salsa20"
@@ -4207,6 +4379,16 @@ name = "weezl"
 version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
+
+[[package]]
+name = "wide"
+version = "0.7.33"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ce5da8ecb62bcd8ec8b7ea19f69a51275e91299be594ea5cc6ef7819e16cd03"
+dependencies = [
+ "bytemuck",
+ "safe_arch",
+]
 
 [[package]]
 name = "winapi-util"

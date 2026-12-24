@@ -139,6 +139,15 @@ pub(crate) fn voice_playing() -> bool {
     bridge(|env, b| env.call_method(b, "voicePlaying", "()Z", &[])?.z())
 }
 
+/// Sound in the viewer (media.rs): a WAV on a player of its own
+pub(crate) fn media_play(path: &std::path::Path) {
+    call_str("mediaPlay", &path.to_string_lossy());
+}
+
+pub(crate) fn media_stop() {
+    call("mediaStop");
+}
+
 pub(crate) fn voice_stop() {
     call("voiceStop");
 }

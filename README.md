@@ -58,7 +58,7 @@ conversation.
 | ![A message opened in full: SPEAK reads it aloud](docs/screenshots/02-viewer.png) | ![An LCARS program an agent sent: SQLite in WebAssembly, run inside the panel](docs/screenshots/05-program.png) |
 | **The viewer**: a message in full. SPEAK reads it in the LCARS computer voice, COPY, SHARE (a phone), FORWARD. | **A program** an agent sent: here SQLite compiled to WebAssembly ([the example](widget/examples/sqlite-demo)). |
 | ![A 3D model sent as a file](docs/screenshots/04-model.png) | ![QA: a bug report with a screenshot](docs/screenshots/08-qa.png) |
-| **Files**: pictures, PDFs and 3D models (STL, OBJ) open in the viewer: turned, zoomed, saved, shared. | **QA**: a bug report with a screenshot of the panel, filed to an agent. |
+| **Files**: pictures, PDFs and 3D models (STL, OBJ) open in the viewer: turned, zoomed, saved, shared. Sound and video (MP3, WAV, MP4) play in it, decoded in Rust by [remade_ffmpeg_rs](https://github.com/Remade-With-Rust/remade_ffmpeg_rs). | **QA**: a bug report with a screenshot of the panel, filed to an agent. |
 | ![On a phone](docs/screenshots/09-phone.png) | ![The menu](docs/screenshots/06-menu.png) |
 | **On a phone**: no rail; SEND TO and OPT open panes of their own. | **The menu**: sounds, NARRATE, scale, the inbox kept while closed. |
 

@@ -1,6 +1,6 @@
 //! The panel's voice: piper-lcars (github.com/maxfridbe/piper-lcars - the LCARS computer voice, a Piper model in pure
 //! Rust, built into the panel) reading aloud. SPEAK in the viewer reads what is open; NARRATE (the menu) reads each
-//! message as it arrives - "Message from NAME. ..." and, when the one before was the same sender's and is still being
+//! message as it arrives (whole, up to some two minutes of it) - "Message from NAME. ..." and, when the one before was the same sender's and is still being
 //! read (or only just was), "Message continues. ...".
 //!
 //! Two threads: one makes the speech a few sentences at a time, the other plays it (the next made while one plays);
@@ -20,7 +20,7 @@ pub(crate) fn speed() -> f32 {
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 /// Pieces made or waiting to be, not yet played
 static PENDING: AtomicU64 = AtomicU64::new(0);
-static JOBS: OnceLock<Mutex<mpsc::Sender<(u64, String)>>> = OnceLock::new();
+static JOBS: OnceLock<Mutex<mpsc::Sender<(u64, String, Tag)>>> = OnceLock::new();
 /// Told when the voice falls silent (the panel redraws SPEAK)
 static DONE: OnceLock<Mutex<Box<dyn Fn() + Send>>> = OnceLock::new();
 /// The sender last narrated, and when
@@ -33,6 +33,18 @@ static WAITING: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
 static RATE: Mutex<f64> = Mutex::new(if cfg!(web) { 0.11 } else { 0.03 });
 /// Heard: playing since the first piece started, until it falls silent
 static HEARD: AtomicBool = AtomicBool::new(false);
+/// The message being read aloud now (NARRATE): its sender and what it says (its card and their button pulse)
+static READING: Mutex<Option<(String, String)>> = Mutex::new(None);
+/// Who a piece is read for: the message it is from (None: SPEAK, the viewer's text)
+type Tag = Option<(String, String)>;
+
+pub(crate) fn reading() -> Option<(String, String)> {
+    READING.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub(crate) fn set_reading(t: Tag) {
+    *READING.lock().unwrap_or_else(|e| e.into_inner()) = t;
+}
 
 /// SPEAK's underline: None when silent; while waiting for the first words, how far along it should be by now (never
 /// quite full); 1.0 once speaking has begun
@@ -74,6 +86,7 @@ pub(crate) fn heard() {
 /// Silent again: the next request waits afresh
 fn silent() {
     HEARD.store(false, Ordering::Relaxed);
+    set_reading(None);
     *WAITING.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
@@ -115,6 +128,15 @@ pub(crate) fn stop() {
 /// them with piper-lcars's own WebAssembly (the page never waits on it) and plays them in turn
 #[cfg(web)]
 pub(crate) fn say(text: &str) {
+    say_as(text, None)
+}
+
+#[cfg(web)]
+fn say_as(text: &str, tag: Tag) {
+    // (the page plays in turn: shown as read from when it is asked)
+    if tag.is_some() {
+        set_reading(tag);
+    }
     let text = speakable(text);
     if text.trim().is_empty() {
         return;
@@ -144,6 +166,11 @@ pub(crate) fn played(epoch: u64) {
 /// Read aloud (after what is already being read)
 #[cfg(not(web))]
 pub(crate) fn say(text: &str) {
+    say_as(text, None)
+}
+
+#[cfg(not(web))]
+fn say_as(text: &str, tag: Tag) {
     let text = speakable(text);
     if text.trim().is_empty() {
         return;
@@ -151,7 +178,7 @@ pub(crate) fn say(text: &str) {
     let tx = JOBS.get_or_init(|| Mutex::new(start())).lock().unwrap_or_else(|e| e.into_inner()).clone();
     wait_for(pieces(&text).first().map(|p| p.trim().len()).unwrap_or(1));
     PENDING.fetch_add(1, Ordering::Relaxed);
-    if tx.send((EPOCH.load(Ordering::Relaxed), text)).is_err() {
+    if tx.send((EPOCH.load(Ordering::Relaxed), text, tag)).is_err() {
         PENDING.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -166,17 +193,19 @@ pub(crate) fn narrate(from: &str, name: &str, body: &str, file: Option<&str>) {
     *last = Some((from.to_string(), Instant::now()));
     drop(last);
     let mut said = speakable(body);
-    if said.chars().count() > 600 {
-        let cut: String = said.chars().take(600).collect();
+    // read whole, unless it would take more than about two minutes (some 14 characters a second at the LCARS pace)
+    let most = (120.0 * 14.0 * VOICE_SPEED.load(Ordering::Relaxed).clamp(50, 150) as f64 / 100.0) as usize;
+    if said.chars().count() > most {
+        let cut: String = said.chars().take(most).collect();
         // at the end of a sentence, else of a word
-        let end = cut.rfind(['.', '!', '?']).filter(|&i| i > 200).map(|i| i + 1).or_else(|| cut.rfind(' ')).unwrap_or(cut.len());
+        let end = cut.rfind(['.', '!', '?']).filter(|&i| i > most / 3).map(|i| i + 1).or_else(|| cut.rfind(' ')).unwrap_or(cut.len());
         said = format!("{} The rest is in the panel.", &cut[..end]);
     }
     if let Some(f) = file {
         said = format!("{said} With a file, {}.", shown_file_name(f));
     }
     let head = if same { "Message continues.".to_string() } else { format!("Message from {name}.") };
-    say(&format!("{head} {said}"));
+    say_as(&format!("{head} {said}"), Some((from.to_string(), body.to_string())));
 }
 
 /// Text as it should be heard: no Markdown marks; code, links, paths and ids said shortly (piper-lcars's own
@@ -242,14 +271,14 @@ fn pieces(t: &str) -> Vec<String> {
 }
 
 #[cfg(not(web))]
-fn start() -> mpsc::Sender<(u64, String)> {
-    let (tx, rx) = mpsc::channel::<(u64, String)>();
+fn start() -> mpsc::Sender<(u64, String, Tag)> {
+    let (tx, rx) = mpsc::channel::<(u64, String, Tag)>();
     // made, then played: a piece ahead
-    let (ptx, prx) = mpsc::sync_channel::<(u64, PathBuf, u64)>(1);
+    let (ptx, prx) = mpsc::sync_channel::<(u64, PathBuf, u64, Tag)>(1);
     std::thread::spawn(move || {
         let synth = piper_lcars::Synthesizer::new();
         let mut n = 0u64;
-        for (epoch, text) in rx {
+        for (epoch, text, tag) in rx {
             let parts = pieces(&text);
             // one counted for the text: now one for each piece (none: silent again)
             PENDING.fetch_add(parts.len() as u64, Ordering::Relaxed);
@@ -269,15 +298,16 @@ fn start() -> mpsc::Sender<(u64, String)> {
                     finished();
                     continue;
                 }
-                if ptx.send((epoch, path, n)).is_err() {
+                if ptx.send((epoch, path, n, tag.clone())).is_err() {
                     return;
                 }
             }
         }
     });
     std::thread::spawn(move || {
-        for (epoch, path, _) in prx {
+        for (epoch, path, _, tag) in prx {
             if epoch == EPOCH.load(Ordering::Relaxed) {
+                set_reading(tag);
                 heard();
                 play_voice(&path, epoch);
             }
