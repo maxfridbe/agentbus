@@ -126,6 +126,28 @@ pub(crate) fn play_file(path: &std::path::Path, volume: f64) {
     });
 }
 
+/// The voice: one piece played by a player of its own (Bridge.voicePlay, a MediaPlayer on the media stream; the
+/// sound effects' SoundPool keeps samples by path and cuts them short). False if it could not start
+pub(crate) fn voice_play(path: &std::path::Path, volume: f64) -> bool {
+    bridge(|env, b| {
+        let p = env.new_string(path.to_string_lossy())?;
+        env.call_method(b, "voicePlay", "(Ljava/lang/String;F)Z", &[JValue::Object(&p), JValue::Float(volume as f32)])?.z()
+    })
+}
+
+pub(crate) fn voice_playing() -> bool {
+    bridge(|env, b| env.call_method(b, "voicePlaying", "()Z", &[])?.z())
+}
+
+pub(crate) fn voice_stop() {
+    call("voiceStop");
+}
+
+/// A link, in the phone's browser
+pub(crate) fn open_url(u: &str) {
+    call_str("openUrl", u);
+}
+
 pub(crate) fn copy_text(text: &str) -> bool {
     call_str("copy", text);
     true
@@ -263,6 +285,7 @@ fn start(home: &str, cache: &str, name: &str) -> anyhow::Result<()> {
     SOUNDS_ON.store(load_sounds(), Ordering::Relaxed);
     SFX_VOL.store(load_sfx_vol(), Ordering::Relaxed);
     VOICE_SPEED.store(load_voice_speed(), Ordering::Relaxed);
+    VOICE_VOL.store(load_voice_vol(), Ordering::Relaxed);
     ANDROID_INPUT.store(load_flag("android_input"), Ordering::Relaxed);
     let (tx, rx) = mpsc::channel::<Msg>();
     errs::stage("settings read");

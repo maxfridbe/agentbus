@@ -39,6 +39,8 @@ enum Kind {
 struct Span {
     text: String,
     kind: Kind,
+    /// where a link goes ([text](url), or an address written out)
+    url: Option<String>,
 }
 
 /// One laid-out line
@@ -280,6 +282,25 @@ pub fn width_fb(cr: &Cr, s: &str) -> f64 {
     w
 }
 
+/// Plain text, with any address written out in it (http://, https://) a link to itself
+fn plain(text: String, base: Kind, out: &mut Vec<Span>) {
+    let mut rest = text.as_str();
+    while let Some(a) = rest.find("https://").or_else(|| rest.find("http://")) {
+        let a = [rest.find("https://"), rest.find("http://")].into_iter().flatten().min().unwrap_or(a);
+        let len = rest[a..].find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`')).unwrap_or(rest.len() - a);
+        // a sentence's own end is not the address's
+        let url = rest[a..a + len].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '\'']);
+        if a > 0 {
+            out.push(Span { text: rest[..a].to_string(), kind: base, url: None });
+        }
+        out.push(Span { text: url.to_string(), kind: if matches!(base, Kind::Head(_)) { base } else { Kind::Link }, url: Some(url.to_string()) });
+        rest = &rest[a + url.len()..];
+    }
+    if !rest.is_empty() {
+        out.push(Span { text: rest.to_string(), kind: base, url: None });
+    }
+}
+
 /// Inline marks: `code`, **bold**, [text](url).
 fn inline(text: &str, base: Kind) -> Vec<Span> {
     let mut out = Vec::new();
@@ -288,7 +309,7 @@ fn inline(text: &str, base: Kind) -> Vec<Span> {
     let mut i = 0;
     let flush = |cur: &mut String, out: &mut Vec<Span>| {
         if !cur.is_empty() {
-            out.push(Span { text: std::mem::take(cur), kind: base });
+            plain(std::mem::take(cur), base, out);
         }
     };
     while i < chars.len() {
@@ -296,7 +317,7 @@ fn inline(text: &str, base: Kind) -> Vec<Span> {
         if chars[i] == '`' {
             if let Some(end) = rest[1..].find('`') {
                 flush(&mut cur, &mut out);
-                out.push(Span { text: rest[1..1 + end].to_string(), kind: Kind::Code });
+                out.push(Span { text: rest[1..1 + end].to_string(), kind: Kind::Code, url: None });
                 i += rest[..end + 2].chars().count();
                 continue;
             }
@@ -304,7 +325,7 @@ fn inline(text: &str, base: Kind) -> Vec<Span> {
         if rest.starts_with("**") {
             if let Some(end) = rest[2..].find("**") {
                 flush(&mut cur, &mut out);
-                out.push(Span { text: rest[2..2 + end].to_string(), kind: if matches!(base, Kind::Head(_)) { base } else { Kind::Bold } });
+                out.push(Span { text: rest[2..2 + end].to_string(), kind: if matches!(base, Kind::Head(_)) { base } else { Kind::Bold }, url: None });
                 i += rest[..end + 4].chars().count();
                 continue;
             }
@@ -312,7 +333,7 @@ fn inline(text: &str, base: Kind) -> Vec<Span> {
         if rest.starts_with("~~") {
             if let Some(end) = rest[2..].find("~~") {
                 flush(&mut cur, &mut out);
-                out.push(Span { text: rest[2..2 + end].to_string(), kind: Kind::Strike });
+                out.push(Span { text: rest[2..2 + end].to_string(), kind: Kind::Strike, url: None });
                 i += rest[..end + 4].chars().count();
                 continue;
             }
@@ -347,7 +368,7 @@ fn inline(text: &str, base: Kind) -> Vec<Span> {
             if let Some(close) = rest.find("](") {
                 if let Some(end) = rest[close..].find(')') {
                     flush(&mut cur, &mut out);
-                    out.push(Span { text: rest[1..close].to_string(), kind: Kind::Link });
+                    out.push(Span { text: rest[1..close].to_string(), kind: Kind::Link, url: Some(rest[close + 2..close + end].trim().to_string()) });
                     i += rest[..close + end + 1].chars().count();
                     continue;
                 }
@@ -369,11 +390,11 @@ fn wrap_spans(cr: &Cr, st: &Style, spans: Vec<Span>, max: f64) -> Vec<Vec<Span>>
         for c in s.text.chars() {
             w.push(c);
             if c == ' ' {
-                words.push(Span { text: std::mem::take(&mut w), kind: s.kind });
+                words.push(Span { text: std::mem::take(&mut w), kind: s.kind, url: s.url.clone() });
             }
         }
         if !w.is_empty() {
-            words.push(Span { text: w, kind: s.kind });
+            words.push(Span { text: w, kind: s.kind, url: s.url.clone() });
         }
     }
     let mut lines: Vec<Vec<Span>> = vec![];
@@ -399,12 +420,12 @@ fn wrap_spans(cr: &Cr, st: &Style, spans: Vec<Span>, max: f64) -> Vec<Vec<Span>>
                 part.push(c);
                 if width_of(cr, st, wd.kind, &part) > max && part.chars().count() > 1 {
                     let last = part.pop().unwrap_or(' ');
-                    lines.push(vec![Span { text: std::mem::take(&mut part), kind: wd.kind }]);
+                    lines.push(vec![Span { text: std::mem::take(&mut part), kind: wd.kind, url: wd.url.clone() }]);
                     part.push(last);
                 }
             }
             x = width_of(cr, st, wd.kind, &part);
-            line.push(Span { text: part, kind: wd.kind });
+            line.push(Span { text: part, kind: wd.kind, url: wd.url.clone() });
         }
     }
     if !line.is_empty() {
@@ -451,7 +472,7 @@ pub fn layout(cr: &Cr, src: &str, width: f64, st: &Style) -> Vec<Line> {
             let spans = if !lang.is_empty() && lang != "text" && !text.is_empty() {
                 highlight(&text, &lang, &mut in_comment)
             } else {
-                vec![Span { text: if text.is_empty() { " ".into() } else { text }, kind: Kind::Code }]
+                vec![Span { text: if text.is_empty() { " ".into() } else { text }, kind: Kind::Code, url: None }]
             };
             for l in wrap_spans(cr, st, spans, width - 20.0) {
                 out.push(Line { code: true, ..Line::text(l, 10.0, lh) });
@@ -499,7 +520,7 @@ pub fn layout(cr: &Cr, src: &str, width: f64, st: &Style) -> Vec<Line> {
                     if let Some(done) = check {
                         out.push(Line { check: Some(done), ..Line::text(l, indent, lh) });
                     } else if let Some(ref m) = marker {
-                        l.insert(0, Span { text: format!("{m}\u{2009}"), kind: Kind::Plain });
+                        l.insert(0, Span { text: format!("{m}\u{2009}"), kind: Kind::Plain, url: None });
                         out.push(Line::text(l, indent - 16.0, lh));
                     }
                 } else {
@@ -573,7 +594,9 @@ pub fn height(lines: &[Line]) -> f64 {
 }
 
 /// Draw one line with its top at y (in `width`, for a code block's background).
-pub fn draw_line(cr: &Cr, l: &Line, x: f64, y: f64, width: f64, st: &Style) {
+/// Draws a line; gives back where its links are (x, y, w, h, the address), to be made tappable
+pub fn draw_line(cr: &Cr, l: &Line, x: f64, y: f64, width: f64, st: &Style) -> Vec<(f64, f64, f64, f64, String)> {
+    let mut links = Vec::new();
     if !l.cells.is_empty() {
         let tw = l.table_w.min(width);
         if l.header {
@@ -598,11 +621,15 @@ pub fn draw_line(cr: &Cr, l: &Line, x: f64, y: f64, width: f64, st: &Style) {
                     cr.set_source_rgb(c.0, c.1, c.2);
                     cr.move_to(px, base);
                     show_fb(cr, &s.text);
-                    px += width_fb(cr, &s.text);
+                    let w = width_fb(cr, &s.text);
+                    if let Some(u) = &s.url {
+                        links.push((px, base - lh * 0.75, w, lh, u.clone()));
+                    }
+                    px += w;
                 }
             }
         }
-        return;
+        return links;
     }
     if l.code {
         cr.set_source_rgb(st.code_bg.0, st.code_bg.1, st.code_bg.2);
@@ -656,8 +683,17 @@ pub fn draw_line(cr: &Cr, l: &Line, x: f64, y: f64, width: f64, st: &Style) {
             cr.line_to(cx + w, sy);
             let _ = cr.stroke();
         }
+        if let Some(u) = &s.url {
+            // underlined, and tappable
+            cr.set_line_width(1.0);
+            cr.move_to(cx, base + 2.5);
+            cr.line_to(cx + w.max(1.0) - if s.text.ends_with(' ') { width_fb(cr, " ") } else { 0.0 }, base + 2.5);
+            let _ = cr.stroke();
+            links.push((cx, y, w, l.h, u.clone()));
+        }
         cx += w;
     }
+    links
 }
 
 #[cfg(test)]
@@ -721,7 +757,7 @@ fn highlight(line: &str, lang: &str, in_comment: &mut bool) -> Vec<Span> {
                 return;
             }
         }
-        out.push(Span { text, kind: Kind::Hl(k) });
+        out.push(Span { text, kind: Kind::Hl(k), url: None });
     };
     let mut i = 0;
     while i < cs.len() {
@@ -816,5 +852,19 @@ mod hl_tests {
         let s = highlight("still */ y", "ts", &mut c);
         assert_eq!(s[0].kind, Kind::Hl(4));
         assert!(!c);
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    #[test]
+    fn links_keep_where_they_go() {
+        let sp = inline("see [the docs](https://x.y/a) or https://z.w/b. done", Kind::Plain);
+        let urls: Vec<_> = sp.iter().filter_map(|s| s.url.clone()).collect();
+        assert_eq!(urls, vec!["https://x.y/a".to_string(), "https://z.w/b".to_string()]);
+        assert!(sp.iter().any(|s| s.text == "the docs" && s.kind == Kind::Link));
+        assert!(sp.iter().any(|s| s.text.starts_with(". done")));
     }
 }

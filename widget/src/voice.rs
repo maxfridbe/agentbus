@@ -122,7 +122,7 @@ pub(crate) fn say(text: &str) {
     let parts = pieces(&text);
     wait_for(parts.first().map(|p| p.trim().len()).unwrap_or(1));
     PENDING.fetch_add(parts.len() as u64, Ordering::Relaxed);
-    web::say(&parts, EPOCH.load(Ordering::Relaxed), sfx_volume_arg().parse().unwrap_or(1.0));
+    web::say(&parts, EPOCH.load(Ordering::Relaxed), voice_volume_arg().parse().unwrap_or(1.0));
 }
 
 /// The page finished playing a piece
@@ -300,7 +300,7 @@ fn finished() {
 #[cfg(not(web))]
 /// which ends with the piece)
 fn play_voice(path: &std::path::Path, epoch: u64) {
-    let vol = sfx_volume_arg();
+    let vol = voice_volume_arg();
     #[cfg(linux_desk)]
     {
         let Ok(mut c) = Command::new("pw-play").arg("--volume").arg(&vol).arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return };
@@ -316,7 +316,22 @@ fn play_voice(path: &std::path::Path, epoch: u64) {
             std::thread::sleep(Duration::from_millis(40));
         }
     }
-    #[cfg(not(linux_desk))]
+    // the phone: a player of its own (not the sound effects' pool), waited for, stopped by STOP
+    #[cfg(droid)]
+    {
+        if !android::voice_play(path, vol.parse().unwrap_or(1.0)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        while android::voice_playing() {
+            if epoch != EPOCH.load(Ordering::Relaxed) {
+                android::voice_stop();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+    #[cfg(not(any(linux_desk, droid)))]
     {
         let _ = epoch;
         play_file(path, &vol);

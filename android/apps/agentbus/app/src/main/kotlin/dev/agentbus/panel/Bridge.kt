@@ -9,6 +9,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
+import android.media.MediaPlayer
 import android.media.SoundPool
 import android.os.Build
 import android.os.Handler
@@ -81,6 +82,39 @@ class Bridge private constructor(private val app: Context) {
         }
     }
 
+    /** the voice's player: one piece at a time, on the media stream (its own volume, apart from the sounds) */
+    private var voicePlayer: MediaPlayer? = null
+    private val voiceLock = Any()
+
+    /** Plays one piece of the voice from the start (called from the voice's thread, which waits on voicePlaying) */
+    fun voicePlay(path: String, volume: Float): Boolean = synchronized(voiceLock) {
+        voicePlayer?.release()
+        voicePlayer = null
+        try {
+            val p = MediaPlayer()
+            p.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            p.setDataSource(path)
+            p.prepare()
+            p.setVolume(volume, volume)
+            p.start()
+            voicePlayer = p
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    fun voicePlaying(): Boolean = synchronized(voiceLock) {
+        try { voicePlayer?.isPlaying == true } catch (e: Exception) { false }
+    }
+
+    fun voiceStop() = synchronized(voiceLock) {
+        try { voicePlayer?.stop() } catch (e: Exception) {}
+        voicePlayer?.release()
+        voicePlayer = null
+    }
+
     fun voice(on: Boolean) {
         main.post { screen?.voice(on) }
     }
@@ -143,6 +177,15 @@ class Bridge private constructor(private val app: Context) {
             val chooser = Intent.createChooser(view, null)
             val s = screen
             runCatching { if (s != null) s.startActivity(chooser) else app.startActivity(chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+        }
+    }
+
+    /** A link from a message, in the browser */
+    fun openUrl(url: String) {
+        main.post {
+            val view = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))
+            val s = screen
+            runCatching { if (s != null) s.startActivity(view) else app.startActivity(view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
         }
     }
 

@@ -622,6 +622,8 @@ enum Hit {
     /// the space buttons (PERSONAL, WORK, BOB, ...): the space shown
     Space(String),
     /// a message: opened in the viewer (its text, its file, optional index in cards, optional card rect)
+    /// a link in a message: opened in the browser
+    OpenUrl(String),
     OpenCard(String, String, Option<PathBuf>, Option<usize>, Option<(f64, f64, f64, f64)>),
     /// viewer: step to previous (-1) or next (+1) message
     ViewNav(i32),
@@ -720,6 +722,7 @@ enum Hit {
     SfxVol(u32),
     /// VOICE SPEED: a percentage of piper-lcars's LCARS pace
     VoiceSpeed(u32),
+    VoiceVol(u32),
     /// the rail's line item for the full text shown (a tap closes it: back to the conversation)
     ViewShown,
     /// the font list: open / closed; all the system's faces or the Nerd Fonts only
@@ -1061,6 +1064,29 @@ enum Finger {
     Pan,
     /// on a program's canvas or slider: down, each move and up go to the program (as the mouse's do)
     Prog,
+    /// slid along the line being typed: the caret follows slowly, a character a step (where it was when the slide began)
+    Caret(usize),
+}
+
+/// How far a finger slides along the line for the caret to move one character (slow, to place it exactly)
+const CARET_STEP: f64 = 14.0;
+
+/// The caret `n` characters on from `c` (back, if n is below 0), kept in the text and on a character's boundary
+fn caret_step(s: &str, c: usize, n: i64) -> usize {
+    let mut c = c.min(s.len());
+    while !s.is_char_boundary(c) {
+        c -= 1;
+    }
+    if n > 0 {
+        for ch in s[c..].chars().take(n as usize) {
+            c += ch.len_utf8();
+        }
+    } else {
+        for ch in s[..c].chars().rev().take(n.unsigned_abs() as usize) {
+            c -= ch.len_utf8();
+        }
+    }
+    c
 }
 
 /// STT held: pw-record writing the microphone to the reader thread, which conditions it, keeps it and drives the trace
@@ -1237,6 +1263,24 @@ fn voice_speed_step(up: bool) -> u32 {
     }
 }
 
+/// VOICE VOLUME (the menu): how loud the voice reads, apart from the sound effects; 100 at first
+pub(crate) static VOICE_VOL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+
+fn voice_vol_step(up: bool) -> u32 {
+    let now = VOICE_VOL.load(Ordering::Relaxed);
+    if up { (now + 10).min(100) } else { now.saturating_sub(10) }
+}
+
+/// The voice's volume (0.0-1.0), as pw-play takes it
+pub(crate) fn voice_volume_arg() -> String {
+    format!("{:.2}", VOICE_VOL.load(Ordering::Relaxed).min(100) as f64 / 100.0)
+}
+
+fn load_voice_vol() -> u32 {
+    let v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    v["voice_volume"].as_u64().map(|p| p.min(100) as u32).unwrap_or(100)
+}
+
 fn load_voice_speed() -> u32 {
     let v: serde_json::Value = fs::read_to_string(settings_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     v["voice_speed"].as_u64().map(|p| (p as u32).clamp(50, 150)).unwrap_or(95)
@@ -1264,6 +1308,23 @@ fn save_sounds(on: bool) {
     v["sounds"] = serde_json::json!(on);
     let _ = fs::create_dir_all(settings_file().parent().unwrap_or(&home()));
     let _ = fs::write(settings_file(), v.to_string());
+}
+
+/// A link opened in the browser (the system's own; on a phone, its browser app; in a page, a new tab)
+fn open_url(u: &str) {
+    // only addresses: nothing a message could make run
+    if !(u.starts_with("https://") || u.starts_with("http://") || u.starts_with("mailto:")) {
+        return;
+    }
+    #[cfg(droid)]
+    android::open_url(u);
+    #[cfg(web)]
+    web::js(&format!("window.open({}, '_blank', 'noopener')", serde_json::Value::from(u)));
+    #[cfg(not(any(droid, web)))]
+    {
+        let (program, args): (&str, Vec<&str>) = if cfg!(windows) { ("rundll32", vec!["url.dll,FileProtocolHandler", u]) } else { ("xdg-open", vec![u]) };
+        let _ = Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    }
 }
 
 /// A file handed to its default application (xdg-open; on Windows, the shell's association)
@@ -1637,6 +1698,61 @@ fn title_case(s: &str) -> String {
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
 
+/// A message sent from the panel, until the bus has it
+#[derive(Clone)]
+struct Outgoing {
+    id: u64,
+    ts: i64,
+    space: String,
+    target: String,
+    from: String,
+    text: String,
+    attach: Option<PathBuf>,
+    /// None: on its way; Some(why): not sent (SEND again resends it)
+    failed: Option<String>,
+}
+
+fn outbox_file() -> PathBuf {
+    home().join(".config/agents-widget/outbox.json")
+}
+
+/// The outbox as left: anything in it did not go (the panel closed or failed first), so all of it is NOT SENT
+fn load_outbox() -> Vec<Outgoing> {
+    let v: serde_json::Value = fs::read_to_string(outbox_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .enumerate()
+                .map(|(i, o)| Outgoing {
+                    id: i as u64 + 1,
+                    ts: o["ts"].as_i64().unwrap_or(0),
+                    space: o["space"].as_str().unwrap_or("personal").into(),
+                    target: o["target"].as_str().unwrap_or(EVERYONE).into(),
+                    from: o["from"].as_str().unwrap_or("").into(),
+                    text: o["text"].as_str().unwrap_or("").into(),
+                    attach: o["attach"].as_str().map(PathBuf::from),
+                    failed: Some(o["failed"].as_str().unwrap_or("the panel closed before it went").into()),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn save_outbox(out: &[Outgoing]) {
+    let v: Vec<serde_json::Value> = out
+        .iter()
+        .map(|o| serde_json::json!({"ts": o.ts, "space": o.space, "target": o.target, "from": o.from, "text": o.text, "attach": o.attach, "failed": o.failed}))
+        .collect();
+    let f = outbox_file();
+    if let Some(d) = f.parent() {
+        let _ = fs::create_dir_all(d);
+    }
+    let tmp = f.with_extension("json.tmp");
+    if fs::write(&tmp, serde_json::Value::from(v).to_string()).is_ok() {
+        let _ = fs::rename(&tmp, &f);
+    }
+}
+
 fn settings_file() -> PathBuf {
     home().join(".config/agents-widget/settings.json")
 }
@@ -1715,7 +1831,7 @@ fn save_settings(theme: Theme, zoom: f64, pinned: bool) {
     if !old.is_object() {
         old = serde_json::json!({});
     }
-    let v = serde_json::json!({"theme": if theme == Theme::Dark { "dark" } else { "lcars" }, "zoom": (zoom * 100.0).round() / 100.0, "pinned": pinned, "rail": load_rail(), "name": load_name(), "font": load_font(), "mirror": mirrored(), "sounds": SOUNDS_ON.load(Ordering::Relaxed), "sfx_volume": SFX_VOL.load(Ordering::Relaxed), "hide_offline": HIDE_OFFLINE.load(Ordering::Relaxed), "offline_days": OFFLINE_DAYS.load(Ordering::Relaxed), "keep_days": keep_days(), "voice_speed": VOICE_SPEED.load(Ordering::Relaxed), "space": current_space()});
+    let v = serde_json::json!({"theme": if theme == Theme::Dark { "dark" } else { "lcars" }, "zoom": (zoom * 100.0).round() / 100.0, "pinned": pinned, "rail": load_rail(), "name": load_name(), "font": load_font(), "mirror": mirrored(), "sounds": SOUNDS_ON.load(Ordering::Relaxed), "sfx_volume": SFX_VOL.load(Ordering::Relaxed), "hide_offline": HIDE_OFFLINE.load(Ordering::Relaxed), "offline_days": OFFLINE_DAYS.load(Ordering::Relaxed), "keep_days": keep_days(), "voice_speed": VOICE_SPEED.load(Ordering::Relaxed), "voice_volume": VOICE_VOL.load(Ordering::Relaxed), "space": current_space()});
     if let (Some(o), Some(n)) = (old.as_object_mut(), v.as_object()) {
         for (k, x) in n {
             o.insert(k.clone(), x.clone());
@@ -1739,6 +1855,8 @@ enum Msg {
     BugText(String, String, Option<PathBuf>),
     Snapshot(Snapshot),
     Sent(String),
+    /// a message in the outbox: sent (what the bus said), or not (why)
+    Delivered(u64, Result<String, String>),
     /// a message reached the panel's inbox
     Reply(Entry),
     /// a message went by on the bus (the live tap)
@@ -2192,6 +2310,9 @@ struct App {
     live: bool,
     /// unsent text, each conversation its own (switching to one brings its draft back)
     drafts: std::collections::HashMap<String, String>,
+    /// what was sent and is not yet on the bus (SENDING), or failed (NOT SENT): shown under the conversation, above
+    /// the line, and kept on disk until it goes
+    outbox: Vec<Outgoing>,
     /// what is open in the viewer
     viewer: Option<Viewer>,
     /// the QA pane, while a bug is being written
@@ -2457,7 +2578,7 @@ impl App {
         self.paint_line_opts(cr, mx, mw, iy - OPT_ROW);
         // SEND: square where it faces the box, rounded at its free east end
         rounded_corners(cr, sx, iy, send_w, ih, [0.0, 20.0, 20.0, 0.0]);
-        set(cr, if typed || self.attach.is_some() { ORANGE } else { (0.45, 0.32, 0.24) });
+        set(cr, if typed || self.attach.is_some() || self.resendable() { ORANGE } else { (0.45, 0.32, 0.24) });
         let _ = cr.fill();
         self.flash_r(cr, sx, iy, send_w, ih, [0.0, 20.0, 20.0, 0.0]);
         self.hit(sx, iy, send_w, ih, Hit::Send);
@@ -3295,6 +3416,11 @@ impl App {
             }
             Some(Hit::PasteLine) => self.osk_edit(|app| app.paste()),
             Some(Hit::Target(i)) => self.select(i),
+            Some(Hit::OpenUrl(u)) => {
+                play(Snd::Button);
+                self.status = format!("opening {u}");
+                open_url(&u);
+            }
             Some(Hit::OpenCard(title, body, file, idx, origin)) => self.open_viewer_at(title, body, file, idx, origin),
             Some(Hit::ViewNav(delta)) => self.view_nav(delta),
             Some(Hit::NodeFilter(node)) => {
@@ -3520,6 +3646,13 @@ impl App {
                 save_settings(self.theme, self.zoom, self.pinned);
                 self.menu_open = true;
                 self.status = format!("the voice reads at {p}% of the LCARS pace (from the next words)");
+                play(Snd::Button);
+            }
+            Some(Hit::VoiceVol(p)) => {
+                VOICE_VOL.store(p.min(100), Ordering::Relaxed);
+                save_settings(self.theme, self.zoom, self.pinned);
+                self.menu_open = true;
+                self.status = format!("voice volume {p}% (from the next words)");
                 play(Snd::Button);
             }
             Some(Hit::SfxVol(p)) => {
@@ -5379,8 +5512,9 @@ impl App {
             }
             // a notification: its heading always visible, what it says beneath (markdown), a colour bar to its west;
             // older ones a little greyer each step back from the newest (which is in full colour)
-            let base = self.color_of(from);
-            let k = ((cards.len() - 1 - n) as f64 * 0.07).min(0.55);
+            // (NOT SENT: red, to be seen)
+            let base = if time == "NOT SENT" { RED } else { self.color_of(from) };
+            let k = if time == "NOT SENT" { 0.0 } else { ((cards.len() - 1 - n) as f64 * 0.07).min(0.55) };
             let grey = (0.36, 0.36, 0.38);
             let color = (base.0 + (grey.0 - base.0) * k, base.1 + (grey.1 - base.1) * k, base.2 + (grey.2 - base.2) * k);
             let (cx, cw) = if *mine { (mx + 90.0, mw - 90.0) } else { (mx, mw) };
@@ -5422,7 +5556,9 @@ impl App {
             let _ = show_m(cr, &time);
             let mut ty = y + head + 6.0;
             for l in &lines {
-                md::draw_line(cr, l, mx + 18.0, ty, mw - 32.0, &st);
+                for (lx, ly, lw, lh, u) in md::draw_line(cr, l, mx + 18.0, ty, mw - 32.0, &st) {
+                    self.hit(lx, ly, lw, lh, Hit::OpenUrl(u));
+                }
                 ty += l.h;
             }
             if cut {
@@ -5662,6 +5798,10 @@ impl App {
                     ("FASTER".into(), Hit::VoiceSpeed(voice_speed_step(true)), false),
                 ]
             }),
+            ("VOICE VOLUME", {
+                let p = VOICE_VOL.load(Ordering::Relaxed);
+                vec![("QUIETER".into(), Hit::VoiceVol(voice_vol_step(false)), false), (format!("{p}%"), Hit::VoiceVol(p), false), ("LOUDER".into(), Hit::VoiceVol(voice_vol_step(true)), false)]
+            }),
             ("SCALE", ZOOMS.iter().map(|z| (format!("{}%", (z * 100.0).round()), Hit::SetZoom(*z), (self.zoom - z).abs() < 0.01)).collect()),
             ("WINDOW", vec![(if self.pinned { "UNPIN: BACK TO AN OVERLAY".into() } else { "PIN AS A WINDOW".into() }, Hit::Pin, false), (if self.full { "EXIT FULL SCREEN".into() } else { "FULL SCREEN (F11)".into() }, Hit::Full, self.full)]),
             ("NAV", vec![("ON THE LEFT".into(), Hit::Mirror(false), !mirrored()), ("ON THE RIGHT".into(), Hit::Mirror(true), mirrored())]),
@@ -5859,7 +5999,9 @@ impl App {
         let text = if self.health.is_empty() { "*Reading the bus…*".to_string() } else { self.health.clone() };
         for l in md::layout(cr, &text, mw, &st) {
             if y + l.h > fy + 60.0 && y < fy + fh {
-                md::draw_line(cr, &l, mx, y, mw, &st);
+                for (lx, ly, lw, lh, u) in md::draw_line(cr, &l, mx, y, mw, &st) {
+                    self.hit(lx, ly, lw, lh, Hit::OpenUrl(u));
+                }
             }
             y += l.h;
         }
@@ -6386,7 +6528,9 @@ impl App {
                     let _ = cr.fill();
                 }
                 if y + l.h >= by && y <= by + bh {
-                    md::draw_line(cr, l, bx + 4.0, y, bw - 22.0, &st);
+                    for (lx, ly, lw, lh, u) in md::draw_line(cr, l, bx + 4.0, y, bw - 22.0, &st) {
+                    self.hit(lx, ly, lw, lh, Hit::OpenUrl(u));
+                }
                 }
                 rows.push((y, y + l.h, l.raw()));
                 y += l.h;
@@ -6914,6 +7058,7 @@ impl App {
             (format!("INBOX KEPT  + ({}D)", keep_days()), Hit::KeepDays(keep_days_step(true)), false),
         ])
         .chain([("VOICE SLOWER".to_string(), Hit::VoiceSpeed(voice_speed_step(false)), false), (format!("VOICE FASTER ({}%)", VOICE_SPEED.load(Ordering::Relaxed)), Hit::VoiceSpeed(voice_speed_step(true)), false)])
+        .chain([("VOICE QUIETER".to_string(), Hit::VoiceVol(voice_vol_step(false)), false), (format!("VOICE LOUDER ({}%)", VOICE_VOL.load(Ordering::Relaxed)), Hit::VoiceVol(voice_vol_step(true)), false)])
         .chain([("VOLUME  -".to_string(), Hit::SfxVol(sfx_step(false)), false), (format!("VOLUME  + ({}%)", SFX_VOL.load(Ordering::Relaxed)), Hit::SfxVol(sfx_step(true)), false)])
         .chain(std::iter::once(("CLOSE PANEL".to_string(), Hit::Close, false)))
         .collect();
@@ -7059,18 +7204,49 @@ impl App {
             return;
         }
         let attach = self.attach.take();
+        let space = current_space();
         if text.is_empty() && attach.is_none() {
+            // nothing typed: SEND resends what did not go in this conversation
+            let again: Vec<u64> = self.outbox.iter().filter(|o| o.failed.is_some() && o.space == space && o.target == to).map(|o| o.id).collect();
+            if !again.is_empty() {
+                self.status = format!("sending again ({})…", again.len());
+                for id in again {
+                    if let Some(o) = self.outbox.iter_mut().find(|o| o.id == id) {
+                        o.failed = None;
+                        let o = o.clone();
+                        self.dispatch(o);
+                    }
+                }
+                save_outbox(&self.outbox);
+            }
             return;
         }
         let targets = self.targets();
         let target = targets.get(self.selected).cloned().unwrap_or_else(|| EVERYONE.into());
-        let space = current_space();
         let from = if self.me.is_empty() { format!("user.{}", host_label()) } else { self.me.clone() };
-        let tx = self.tx.clone();
+        let id = self.outbox.iter().map(|o| o.id).max().unwrap_or(0) + 1;
+        let o = Outgoing { id, ts: now_secs() as i64, space, target: target.clone(), from, text, attach, failed: None };
+        // kept (on screen and on disk) before it goes: never lost between the line and the bus
+        self.outbox.push(o.clone());
+        save_outbox(&self.outbox);
         self.status = format!("sending to {target}…");
         self.input.clear();
         self.caret = 0;
+        self.to_newest();
+        self.dispatch(o);
+    }
+
+    /// Something in this conversation did not go: SEND (nothing typed) sends it again
+    fn resendable(&self) -> bool {
+        let (sp, to) = (current_space(), self.chat());
+        self.outbox.iter().any(|o| o.failed.is_some() && o.space == sp && o.target == to)
+    }
+
+    /// An outbox message onto the bus; the answer comes back as Msg::Delivered
+    fn dispatch(&self, o: Outgoing) {
+        let tx = self.tx.clone();
         spawn(move || {
+            let Outgoing { id, space, target, from, text, attach, .. } = o;
             // the file first (an agent reads the picture, then what is said about it), then the text
             let mut out = Ok(std::process::Output { status: std::process::ExitStatus::default(), stdout: vec![], stderr: vec![] });
             if let Some(f) = &attach {
@@ -7095,14 +7271,14 @@ impl App {
                     let _ = fh.write_all(lines.as_bytes());
                 }
             }
-            let msg = match out {
+            let r = match out {
                 Ok(o) => {
                     let said = String::from_utf8_lossy(if o.status.success() { &o.stdout } else { &o.stderr }).trim().replace('\n', "; ");
-                    if o.status.success() { said } else { format!("not sent: {said}") }
+                    if o.status.success() { Ok(said) } else { Err(if said.is_empty() { "the bus refused it".into() } else { said }) }
                 }
-                Err(e) => format!("not sent: {e}"),
+                Err(e) => Err(e.to_string()),
             };
-            let _ = tx.send(Msg::Sent(msg));
+            let _ = tx.send(Msg::Delivered(id, r));
         });
     }
 
@@ -7158,6 +7334,21 @@ impl App {
                 file: e.file.clone(),
                 mine: e.from == self.me,
             })
+            .chain(
+                // the outbox, last (over the line): on its way, or not sent and waiting for SEND
+                self.outbox.iter().filter(|o| o.space == current_space() && (self.live || o.target == chat)).map(|o| Card {
+                    time: if o.failed.is_some() { "NOT SENT".into() } else { "SENDING…".into() },
+                    title: format!("{}  →  {}", if self.user_name.is_empty() { "you" } else { &self.user_name }, short_to(&o.target)),
+                    body: match &o.failed {
+                        Some(why) => format!("{}\n\n*not sent: {} · SEND with nothing typed sends it again*", o.text, why.replace('*', "")),
+                        None => o.text.clone(),
+                    },
+                    from: o.from.clone(),
+                    image: o.attach.clone().filter(|f| is_image(f)),
+                    file: o.attach.clone(),
+                    mine: true,
+                }),
+            )
             .collect()
     }
 
@@ -8342,7 +8533,9 @@ impl App {
             let _ = show_m(cr, time);
             let mut ty = y + 26.0;
             for l in &lines {
-                md::draw_line(cr, l, mx + 6.0, ty, mw - 24.0, &st);
+                for (lx, ly, lw, lh, u) in md::draw_line(cr, l, mx + 6.0, ty, mw - 24.0, &st) {
+                    self.hit(lx, ly, lw, lh, Hit::OpenUrl(u));
+                }
                 ty += l.h;
             }
             if let Some(p) = image {
@@ -9150,7 +9343,7 @@ impl App {
             }
             Finger::Talk => self.stop_talk(),
             Finger::Swipe => self.swipe_end(),
-            Finger::Pan | Finger::Prog => {}
+            Finger::Pan | Finger::Prog | Finger::Caret(_) => {}
             Finger::Drag => self.light(None),
             Finger::Held => {
                 self.repeat = None;
@@ -9268,6 +9461,23 @@ impl App {
                 Finger::Mark
             }
             Finger::Tap if ((pos.0 - start.0).powi(2) + (pos.1 - start.1).powi(2)).sqrt() <= DRAG_PX => Finger::Tap,
+            // across the line being typed (not up or down it): the caret slides, not the page
+            Finger::Tap if !self.input.is_empty() && (pos.0 - start.0).abs() > (pos.1 - start.1).abs() && self.hit_at(start.0 / self.zoom, start.1 / self.zoom).is_some_and(|h| matches!(h.4, Hit::Input)) => {
+                self.light(None);
+                self.input_sel = None;
+                Finger::Caret(self.caret.min(self.input.len()))
+            }
+            Finger::Caret(c0) => {
+                // slowly: a character for each CARET_STEP of finger, counted from past the first nudge
+                let moved = (pos.0 - start.0) / self.zoom;
+                let steps = ((moved.abs() - DRAG_PX / self.zoom).max(0.0) / CARET_STEP).floor() as i64 * moved.signum() as i64;
+                let c = caret_step(&self.input, c0, steps);
+                if c != self.caret {
+                    self.caret = c;
+                    self.needs_redraw = true;
+                }
+                Finger::Caret(c0)
+            }
             Finger::Tap | Finger::Drag => {
                 if what == Finger::Tap {
                     // a drag after all: the button it started on is not pressed
@@ -9950,6 +10160,7 @@ fn main() -> anyhow::Result<()> {
     SOUNDS_ON.store(load_sounds(), Ordering::Relaxed);
     SFX_VOL.store(load_sfx_vol(), Ordering::Relaxed);
     VOICE_SPEED.store(load_voice_speed(), Ordering::Relaxed);
+    VOICE_VOL.store(load_voice_vol(), Ordering::Relaxed);
     HIDE_OFFLINE.store(load_hide_offline(), Ordering::Relaxed);
     OFFLINE_DAYS.store(load_offline_days(), Ordering::Relaxed);
     KEEP_DAYS.store(load_keep_days(), Ordering::Relaxed);
@@ -10208,6 +10419,7 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
         live: false,
         scroll: 0,
         drafts: std::collections::HashMap::new(),
+        outbox: load_outbox(),
         viewer: None,
         qa: None,
         view_lines: std::cell::RefCell::new(Vec::new()),
@@ -10299,6 +10511,14 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
         if let Some(n) = std::env::args().position(|a| a == "--unread").and_then(|j| std::env::args().nth(j + 1)).and_then(|v| v.parse().ok()) {
             if let Some(other) = configured_spaces().into_iter().find(|s| s != &sp) {
                 app.hidden_unread.insert(other, n);
+            }
+        }
+        // --unsent: a message that did not go, waiting over the line (and one on its way)
+        if std::env::args().any(|a| a == "--unsent") {
+            let (to, ts) = (app.chat(), now_secs() as i64);
+            for (id, failed) in [(1, Some("the bus did not answer".to_string())), (2, None)] {
+                let text = if id == 1 { "Can you check the build log? It is at https://example.com/build/42 - and [the notes](https://example.com/notes)." } else { "And the release after it." };
+                app.outbox.push(Outgoing { id, ts, space: current_space(), target: to.clone(), from: app.me.clone(), text: text.into(), attach: None, failed });
             }
         }
         if let Some(z) = std::env::args().position(|a| a == "--zoom").and_then(|j| std::env::args().nth(j + 1)).and_then(|v| v.parse::<f64>().ok()) {
@@ -10676,6 +10896,23 @@ impl App {
                 return; // nothing changed: nothing to draw
             }
             self.keep_selection(|a| a.snap = s);
+        }
+        Msg::Delivered(id, r) => {
+            match r {
+                Ok(said) => {
+                    self.outbox.retain(|o| o.id != id);
+                    self.reload_messages();
+                    self.status = said;
+                }
+                Err(why) => {
+                    play(Snd::Denied);
+                    self.status = format!("not sent: {why}  ·  SEND resends it");
+                    if let Some(o) = self.outbox.iter_mut().find(|o| o.id == id) {
+                        o.failed = Some(why);
+                    }
+                }
+            }
+            save_outbox(&self.outbox);
         }
         Msg::Sent(s) => {
             if s.starts_with("not sent") {
@@ -11067,5 +11304,22 @@ mod v2_tests {
         // every platform: programs, PDFs, any file
         assert!(k.iter().any(|(n, _)| *n == prog::spec_name()));
         assert!(k.iter().any(|(n, _)| n.starts_with("pdf-")) && k.iter().any(|(n, _)| n.starts_with("file-")));
+    }
+}
+
+#[cfg(test)]
+mod caret_tests {
+    use super::*;
+
+    #[test]
+    fn the_caret_steps_a_character_at_a_time_and_stays_in_the_text() {
+        let s = "aé日b";
+        assert_eq!(caret_step(s, 0, 1), 1);
+        assert_eq!(caret_step(s, 1, 1), 3);
+        assert_eq!(caret_step(s, 1, 2), 6);
+        assert_eq!(caret_step(s, 6, -1), 3);
+        assert_eq!(caret_step(s, 2, 0), 1);
+        assert_eq!(caret_step(s, 0, -5), 0);
+        assert_eq!(caret_step(s, 3, 99), s.len());
     }
 }
