@@ -1,0 +1,4 @@
+# 32-bit ARM: Turso's io_uring backend is built in (turso_sdk_kit asks for it) though never used - it opens files with
+# the ordinary calls unless told otherwise - and io-uring refuses targets its bindings were not generated for
+[target.armv7-unknown-linux-gnueabihf]
+rustflags = ["--cfg", "io_uring_skip_arch_check"]

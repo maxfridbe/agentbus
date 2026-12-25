@@ -101,9 +101,9 @@ It's also a bunch of info for an agent on how to talk to the bus: if you are an 
     messages database, the files received and sent, bug reports, the logs still handed over, programs, the cache.
   - **The messages, in one database**: every message that is not a file (the panel's inbox, the agents' logs on the
     machine, what went by on the bus, the outbox) is kept in `~/.local/share/agents-widget/messages.db`, an embedded
-    [Turso](https://github.com/tursodatabase/turso) database (SQLite's file format, in pure Rust: `sqlite3` reads it).
+    [Turso](https://github.com/tursodatabase/turso) database (SQLite's file format, in pure Rust: `sqlite3` reads it while the panel is closed - a running panel holds it).
     At start the panel reads in whatever is still scattered in logs; files stay files, each message keeping its path.
-    `agents-widget --storage` runs that check and prints what everything takes.
+    `agents-widget --storage` runs that check and prints what everything takes (with the panel closed).
   - **TO ME / LIVE**: the messages to you, or every message going by on the bus while the panel is open (a listener on
     the replicated history's copies, started with the panel and stopped with it).
   - **Pictures**: a picture sent to you shows in its message (a click opens it); the notification carries it too.
