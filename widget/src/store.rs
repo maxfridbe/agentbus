@@ -14,10 +14,58 @@ use super::{base_inbox_dir, home, Entry};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use turso::Value;
+use std::sync::{Arc, Mutex};
+use turso_core::Value;
+use turso_sdk_kit::rsapi::{TursoConnection, TursoDatabase, TursoDatabaseConfig, TursoError, TursoStatusCode};
 
-static DB: Mutex<Option<(turso::Database, turso::Connection)>> = Mutex::new(None);
+// (Turso's own synchronous API, turso_sdk_kit: the `turso` crate above it brings a sync engine that does not build for
+// 32-bit ARM, and nothing here syncs)
+static DB: Mutex<Option<(Arc<TursoDatabase>, Arc<TursoConnection>)>> = Mutex::new(None);
+
+type Conn = TursoConnection;
+
+/// A statement run to its end, its parameters bound in order: the rows it changed
+fn exec(c: &Conn, sql: &str, params: Vec<Value>) -> Result<u64, TursoError> {
+    let mut st = c.prepare_single(sql)?;
+    for (i, p) in params.into_iter().enumerate() {
+        st.bind_positional(i + 1, p)?;
+    }
+    loop {
+        let r = st.execute(None)?;
+        match r.status {
+            TursoStatusCode::Io => st.run_io()?,
+            _ => return Ok(r.rows_changed),
+        }
+    }
+}
+
+/// A query's rows, each its first `cols` values
+fn rows(c: &Conn, sql: &str, params: Vec<Value>, cols: usize) -> Result<Vec<Vec<Value>>, TursoError> {
+    let mut st = c.prepare_single(sql)?;
+    for (i, p) in params.into_iter().enumerate() {
+        st.bind_positional(i + 1, p)?;
+    }
+    let mut out = vec![];
+    loop {
+        match st.step(None)? {
+            TursoStatusCode::Row => out.push((0..cols).map(|i| st.row_value(i)).collect::<Result<Vec<_>, _>>()?),
+            TursoStatusCode::Io => st.run_io()?,
+            TursoStatusCode::Done => return Ok(out),
+        }
+    }
+}
+
+fn int(v: &Value) -> i64 {
+    v.as_int().unwrap_or(0)
+}
+
+fn txt(v: &Value) -> Option<String> {
+    v.to_text().map(str::to_string)
+}
+
+fn t(s: impl Into<String>) -> Value {
+    Value::from_text(s.into())
+}
 
 pub(crate) fn db_file() -> PathBuf {
     home().join(".local/share/agents-widget/messages.db")
@@ -33,20 +81,16 @@ const SCHEMA: &[&str] = &[
 /// The log name ALL MESSAGES and the tap keep the bus's traffic under
 pub(crate) const BUS: &str = "bus";
 
-fn run<T>(f: impl std::future::Future<Output = T>) -> T {
-    pollster::block_on(f)
-}
-
 /// The database opened (made the first time) at `path`
 fn open_at(path: &Path) -> Result<(), String> {
     if let Some(d) = path.parent() {
         fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
-    let p = path.to_string_lossy().to_string();
-    let db = run(turso::Builder::new_local(&p).build()).map_err(|e| e.to_string())?;
-    let c = db.connect().map_err(|e| e.to_string())?;
+    let db = TursoDatabase::new(TursoDatabaseConfig { path: path.to_string_lossy().to_string(), experimental_features: None, async_io: false, encryption: None, vfs: None, io: None, db_file: None });
+    db.open().map_err(|e| format!("{e:?}"))?;
+    let c = db.connect().map_err(|e| format!("{e:?}"))?;
     for s in SCHEMA {
-        run(c.execute(s, ())).map_err(|e| e.to_string())?;
+        exec(&c, s, vec![]).map_err(|e| format!("{e:?}"))?;
     }
     *DB.lock().unwrap_or_else(|e| e.into_inner()) = Some((db, c));
     Ok(())
@@ -60,13 +104,7 @@ pub(crate) fn open() -> bool {
     }
     let r = unify();
     // what was read in moved from the write-ahead log into the file itself
-    with(|c| {
-        run(async {
-            let mut q = c.query("PRAGMA wal_checkpoint(TRUNCATE)", ()).await?;
-            while q.next().await?.is_some() {}
-            Ok(())
-        })
-    });
+    with(|c| rows(c, "PRAGMA wal_checkpoint(TRUNCATE)", vec![], 0));
     super::errs::stage(&format!("messages database: {} read in from {} logs, {} files removed", r.0, r.1, r.2));
     true
 }
@@ -75,14 +113,14 @@ pub(crate) fn ready() -> bool {
     DB.lock().map(|g| g.is_some()).unwrap_or(false)
 }
 
-fn with<T>(f: impl FnOnce(&turso::Connection) -> Result<T, turso::Error>) -> Option<T> {
+fn with<T>(f: impl FnOnce(&Conn) -> Result<T, TursoError>) -> Option<T> {
     let g = DB.lock().unwrap_or_else(|e| e.into_inner());
     let (_, c) = g.as_ref()?;
     f(c).ok()
 }
 
 fn text(v: Option<&str>) -> Value {
-    v.map(|s| Value::Text(s.to_string())).unwrap_or(Value::Null)
+    v.map(t).unwrap_or(Value::Null)
 }
 
 /// A message told apart from another (sent at the same moment to the same log) by its sender, target and text: their
@@ -98,31 +136,32 @@ fn hash(e: &Entry) -> i64 {
     h as i64
 }
 
-fn insert(c: &turso::Connection, space: &str, log: &str, e: &Entry, alias: Option<&str>) -> Result<u64, turso::Error> {
-    run(c.execute(
+fn insert(c: &Conn, space: &str, log: &str, e: &Entry, alias: Option<&str>) -> Result<u64, TursoError> {
+    exec(
+        c,
         "INSERT OR IGNORE INTO messages (space, log, ts, sender, target, body, file, alias, h) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         vec![
-            Value::Text(space.into()),
-            Value::Text(log.into()),
-            Value::Integer(e.ts),
-            Value::Text(e.from.clone()),
-            Value::Text(e.to.clone()),
-            Value::Text(e.body.clone()),
+            t(space),
+            t(log),
+            Value::from_i64(e.ts),
+            t(e.from.clone()),
+            t(e.to.clone()),
+            t(e.body.clone()),
             text(e.file.as_ref().map(|f| f.to_string_lossy()).as_deref()),
             text(alias),
-            Value::Integer(hash(e)),
+            Value::from_i64(hash(e)),
         ],
-    ))
+    )
 }
 
 /// Messages that went by on the bus (the tap's, ALL MESSAGES'), kept
 pub(crate) fn add_bus(space: &str, es: &[Entry]) {
     with(|c| {
-        run(c.execute("BEGIN", ()))?;
+        exec(c, "BEGIN", vec![])?;
         for e in es {
             insert(c, space, BUS, e, None)?;
         }
-        run(c.execute("COMMIT", ()))
+        exec(c, "COMMIT", vec![])
     });
 }
 
@@ -133,14 +172,7 @@ pub(crate) fn ingest(path: &Path, space: &str) -> usize {
     let Ok(meta) = fs::metadata(path) else { return 0 };
     let g = DB.lock().unwrap_or_else(|e| e.into_inner());
     let Some((_, c)) = g.as_ref() else { return 0 };
-    let done = run(async {
-        let mut r = c.query("SELECT done FROM sources WHERE path = ?1", vec![Value::Text(key.clone())]).await?;
-        Ok::<_, turso::Error>(match r.next().await? {
-            Some(row) => row.get_value(0)?.as_integer().copied().unwrap_or(0) as u64,
-            None => 0,
-        })
-    })
-    .unwrap_or(0);
+    let done = rows(c, "SELECT done FROM sources WHERE path = ?1", vec![t(key.clone())], 1).ok().and_then(|r| r.first().map(|r| int(&r[0]) as u64)).unwrap_or(0);
     // (a log shorter than what was read of it: made anew - read from its start)
     let done = if meta.len() < done { 0 } else { done };
     if meta.len() == done {
@@ -154,100 +186,70 @@ pub(crate) fn ingest(path: &Path, space: &str) -> usize {
     // whole lines only: one being written is read next time
     let Some(end) = buf.iter().rposition(|&b| b == b'\n') else { return 0 };
     let mut n = 0;
-    let ok = (|| -> Result<(), turso::Error> {
-        run(c.execute("BEGIN", ()))?;
+    let ok = (|| -> Result<(), TursoError> {
+        exec(c, "BEGIN", vec![])?;
         for line in String::from_utf8_lossy(&buf[..end]).lines() {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
             let e = Entry::from_json(&v);
             n += insert(c, space, &log, &e, v["alias"].as_str())? as usize;
         }
-        run(c.execute(
+        exec(
+            c,
             "INSERT INTO sources (path, done) VALUES (?1, ?2) ON CONFLICT (path) DO UPDATE SET done = excluded.done",
-            vec![Value::Text(key.clone()), Value::Integer((done + end as u64 + 1) as i64)],
-        ))?;
-        run(c.execute("COMMIT", ()))?;
+            vec![t(key.clone()), Value::from_i64((done + end as u64 + 1) as i64)],
+        )?;
+        exec(c, "COMMIT", vec![])?;
         Ok(())
     })();
     if ok.is_err() {
-        let _ = run(c.execute("ROLLBACK", ()));
+        let _ = exec(c, "ROLLBACK", vec![]);
         return 0;
     }
     n
 }
 
-fn entry(row: &turso::Row, space: &str) -> Result<Entry, turso::Error> {
-    let s = |i: usize| -> Result<Option<String>, turso::Error> { Ok(row.get_value(i)?.as_text().cloned()) };
-    let (from, alias) = (s(1)?.unwrap_or_default(), s(5)?);
+fn entry(row: &[Value], space: &str) -> Entry {
+    let (from, alias) = (txt(&row[1]).unwrap_or_default(), txt(&row[5]));
     if let Some(a) = &alias {
         super::set_alias(&from, a);
     }
-    Ok(Entry { ts: row.get_value(0)?.as_integer().copied().unwrap_or(0), from, to: s(2)?.unwrap_or_default(), body: s(3)?.unwrap_or_default(), file: s(4)?.map(PathBuf::from), space: space.into() })
+    Entry { ts: int(&row[0]), from, to: txt(&row[2]).unwrap_or_default(), body: txt(&row[3]).unwrap_or_default(), file: txt(&row[4]).map(PathBuf::from), space: space.into() }
 }
 
 /// A log's newest `limit` messages, oldest first. None: no database.
 pub(crate) fn messages(space: &str, log: &str, limit: usize) -> Option<Vec<Entry>> {
     with(|c| {
-        run(async {
-            let mut r = c
-                .query(
-                    "SELECT ts, sender, target, body, file, alias FROM messages WHERE space = ?1 AND log = ?2 ORDER BY ts DESC, id DESC LIMIT ?3",
-                    vec![Value::Text(space.into()), Value::Text(log.into()), Value::Integer(limit as i64)],
-                )
-                .await?;
-            let mut v = vec![];
-            while let Some(row) = r.next().await? {
-                v.push(entry(&row, space)?);
-            }
-            v.reverse();
-            Ok(v)
-        })
+        let r = rows(
+            c,
+            "SELECT ts, sender, target, body, file, alias FROM messages WHERE space = ?1 AND log = ?2 ORDER BY ts DESC, id DESC LIMIT ?3",
+            vec![t(space), t(log), Value::from_i64(limit as i64)],
+            6,
+        )?;
+        Ok(r.iter().rev().map(|row| entry(row, space)).collect())
     })
 }
 
 /// What the person has written (sent from a panel, or as the user), newest first, each once: for swipe to learn
 pub(crate) fn sent_texts(limit: usize) -> Vec<String> {
-    with(|c| {
-        run(async {
-            let mut r = c
-                .query("SELECT DISTINCT ts, body FROM messages WHERE sender LIKE 'panel.%' OR sender LIKE 'user.%' ORDER BY ts DESC LIMIT ?1", vec![Value::Integer(limit as i64)])
-                .await?;
-            let mut v = vec![];
-            while let Some(row) = r.next().await? {
-                if let Some(t) = row.get_value(1)?.as_text() {
-                    v.push(t.clone());
-                }
-            }
-            Ok(v)
-        })
-    })
-    .unwrap_or_default()
+    with(|c| rows(c, "SELECT DISTINCT ts, body FROM messages WHERE sender LIKE 'panel.%' OR sender LIKE 'user.%' ORDER BY ts DESC LIMIT ?1", vec![Value::from_i64(limit as i64)], 2))
+        .map(|r| r.iter().filter_map(|row| txt(&row[1])).collect())
+        .unwrap_or_default()
 }
 
 /// The outbox (each item as save_outbox writes it). None: no database.
 pub(crate) fn outbox() -> Option<Vec<serde_json::Value>> {
-    with(|c| {
-        run(async {
-            let mut r = c.query("SELECT item FROM outbox ORDER BY n", ()).await?;
-            let mut v = vec![];
-            while let Some(row) = r.next().await? {
-                if let Some(j) = row.get_value(0)?.as_text().and_then(|t| serde_json::from_str(t).ok()) {
-                    v.push(j);
-                }
-            }
-            Ok(v)
-        })
-    })
+    with(|c| Ok(rows(c, "SELECT item FROM outbox ORDER BY n", vec![], 1)?.iter().filter_map(|r| txt(&r[0]).and_then(|j| serde_json::from_str(&j).ok())).collect()))
 }
 
 /// The outbox replaced by these. False: no database.
 pub(crate) fn save_outbox(items: &[serde_json::Value]) -> bool {
     with(|c| {
-        run(c.execute("BEGIN", ()))?;
-        run(c.execute("DELETE FROM outbox", ()))?;
+        exec(c, "BEGIN", vec![])?;
+        exec(c, "DELETE FROM outbox", vec![])?;
         for (i, o) in items.iter().enumerate() {
-            run(c.execute("INSERT INTO outbox (n, item) VALUES (?1, ?2)", vec![Value::Integer(i as i64), Value::Text(o.to_string())]))?;
+            exec(c, "INSERT INTO outbox (n, item) VALUES (?1, ?2)", vec![Value::from_i64(i as i64), t(o.to_string())])?;
         }
-        run(c.execute("COMMIT", ()))
+        exec(c, "COMMIT", vec![])
     })
     .is_some()
 }
@@ -364,18 +366,12 @@ pub(crate) fn usage() -> Usage {
     let size = |p: PathBuf| fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     let mut u = Usage { db: size(f.clone()) + size(PathBuf::from(format!("{}-wal", f.display()))), ..Default::default() };
     with(|c| {
-        run(async {
-            let mut r = c.query("SELECT space, count(*), sum(length(body)) FROM messages GROUP BY space ORDER BY space", ()).await?;
-            while let Some(row) = r.next().await? {
-                u.spaces.push((row.get_value(0)?.as_text().cloned().unwrap_or_default(), row.get_value(1)?.as_integer().copied().unwrap_or(0), row.get_value(2)?.as_integer().copied().unwrap_or(0)));
-            }
-            let mut r = c.query("SELECT (SELECT count(*) FROM messages WHERE log = ?1), (SELECT count(*) FROM sources)", vec![Value::Text(BUS.into())]).await?;
-            if let Some(row) = r.next().await? {
-                u.bus = row.get_value(0)?.as_integer().copied().unwrap_or(0);
-                u.logs = row.get_value(1)?.as_integer().copied().unwrap_or(0);
-            }
-            Ok(())
-        })
+        for r in rows(c, "SELECT space, count(*), sum(length(body)) FROM messages GROUP BY space ORDER BY space", vec![], 3)? {
+            u.spaces.push((txt(&r[0]).unwrap_or_default(), int(&r[1]), int(&r[2])));
+        }
+        u.bus = rows(c, "SELECT count(*) FROM messages WHERE log = ?1", vec![t(BUS)], 1)?.first().map_or(0, |r| int(&r[0]));
+        u.logs = rows(c, "SELECT count(*) FROM sources", vec![], 1)?.first().map_or(0, |r| int(&r[0]));
+        Ok(())
     });
     let base = base_inbox_dir();
     let mut files = dir_size(&base.join("files"), None);
