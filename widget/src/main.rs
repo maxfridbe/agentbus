@@ -20,6 +20,32 @@ mod errs;
 mod mesh;
 mod voice;
 mod media;
+#[cfg(not(web))]
+mod store;
+/// (a page keeps no database: its bus is made up)
+#[cfg(web)]
+mod store {
+    pub(crate) const BUS: &str = "bus";
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct Usage {
+        pub db: u64,
+        pub spaces: Vec<(String, i64, i64)>,
+        pub bus: i64,
+        pub logs: i64,
+        pub parts: Vec<(&'static str, u64, u64)>,
+    }
+    pub(crate) fn open() -> bool { false }
+    pub(crate) fn ready() -> bool { false }
+    pub(crate) fn ingest(_: &std::path::Path, _: &str) -> usize { 0 }
+    pub(crate) fn add_bus(_: &str, _: &[super::Entry]) {}
+    pub(crate) fn messages(_: &str, _: &str, _: usize) -> Option<Vec<super::Entry>> { None }
+    pub(crate) fn outbox() -> Option<Vec<serde_json::Value>> { None }
+    pub(crate) fn sent_texts(_: usize) -> Vec<String> { vec![] }
+    pub(crate) fn save_outbox(_: &[serde_json::Value]) -> bool { false }
+    pub(crate) fn usage() -> Usage { Usage::default() }
+    pub(crate) fn human(b: u64) -> String { format!("{b} B") }
+    pub(crate) fn db_file() -> std::path::PathBuf { std::path::PathBuf::new() }
+}
 
 use std::fs;
 use std::path::PathBuf;
@@ -478,6 +504,14 @@ fn demo(app: &mut App) {
         e(300, "panel.laptop", q, "Ship it."),
         e(120, "agent.codex.node2.render-farm", "panel.laptop", "Frames 1-240 rendered. Want me to start the 4K pass tonight?"),
     ];
+    // STORAGE in the menu: made-up figures as well
+    app.usage = Some(store::Usage {
+        db: 1_363_968,
+        spaces: vec![("personal".into(), 1995, 633_000), ("work".into(), 208, 41_000)],
+        bus: 100,
+        logs: 32,
+        parts: vec![("FILES RECEIVED", 38_400_000, 690), ("FILES SENT", 34_100_000, 210), ("BUG REPORTS", 16_200_000, 40), ("LOGS (HANDED OVER)", 1_010_000, 52), ("PROGRAMS", 2_400_000, 12), ("CACHE", 5_600_000, 31)],
+    });
     app.selected = 2;
 }
 
@@ -630,6 +664,10 @@ enum Hit {
     MediaBar,
     /// the conversation's NOT SENT messages taken away
     Discard,
+    /// ALL PANELS over the line
+    AnswerAll,
+    /// STORAGE: measured again
+    Storage,
     OpenCard(String, String, Option<PathBuf>, Option<usize>, Option<(f64, f64, f64, f64)>),
     /// viewer: step to previous (-1) or next (+1) message
     ViewNav(i32),
@@ -1208,6 +1246,13 @@ fn save_flag(key: &str, on: bool) {
     let _ = fs::write(settings_file(), v.to_string());
 }
 
+/// ALL PANELS (over the line): a message to an agent asks for its answer on every open panel (notify_user.sh
+/// reaches them all), not only this one
+static ANSWER_ALL: AtomicBool = AtomicBool::new(false);
+
+/// What ALL PANELS adds to a message to an agent
+const ANSWER_ALL_NOTE: &str = "\n\n*(Answer with `~/Scripts/notify_user.sh`, so it reaches all my panels.)*";
+
 static SFX_VOL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
 static HIDE_OFFLINE: AtomicBool = AtomicBool::new(false);
 static OFFLINE_DAYS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(7);
@@ -1724,7 +1769,11 @@ fn outbox_file() -> PathBuf {
 
 /// The outbox as left: anything in it did not go (the panel closed or failed first), so all of it is NOT SENT
 fn load_outbox() -> Vec<Outgoing> {
-    let v: serde_json::Value = fs::read_to_string(outbox_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    // (in the messages database; the file before it)
+    let v: serde_json::Value = match store::outbox() {
+        Some(items) => items.into(),
+        None => fs::read_to_string(outbox_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(),
+    };
     v.as_array()
         .map(|a| {
             a.iter()
@@ -1749,6 +1798,9 @@ fn save_outbox(out: &[Outgoing]) {
         .iter()
         .map(|o| serde_json::json!({"ts": o.ts, "space": o.space, "target": o.target, "from": o.from, "text": o.text, "attach": o.attach, "failed": o.failed}))
         .collect();
+    if store::save_outbox(&v) {
+        return;
+    }
     let f = outbox_file();
     if let Some(d) = f.parent() {
         let _ = fs::create_dir_all(d);
@@ -1863,6 +1915,8 @@ enum Msg {
     Sent(String),
     /// a message in the outbox: sent (what the bus said), or not (why)
     Delivered(u64, Result<String, String>),
+    /// STORAGE measured
+    Usage(store::Usage),
     /// a message reached the panel's inbox
     Reply(Entry),
     /// a message went by on the bus (the live tap)
@@ -2321,6 +2375,8 @@ struct App {
     /// what was sent and is not yet on the bus (SENDING), or failed (NOT SENT): shown under the conversation, above
     /// the line, and kept on disk until it goes
     outbox: Vec<Outgoing>,
+    /// STORAGE in the menu: what the panel keeps, measured when the menu opens
+    usage: Option<store::Usage>,
     /// what is open in the viewer
     viewer: Option<Viewer>,
     /// the QA pane, while a bug is being written
@@ -2622,6 +2678,10 @@ impl App {
         // a message here that did not go: DISCARD takes it away (its text back on the line, if the line is empty)
         if self.naming.is_none() && self.viewer.is_none() && self.resendable() {
             v.push(("DISCARD", Hit::Discard, RED));
+        }
+        // ALL PANELS: the answer asked for on every panel (only to an agent: a panel answers no one)
+        if self.naming.is_none() && self.viewer.is_none() && !self.chat().starts_with("panel.") {
+            v.push(("ALL PANELS", Hit::AnswerAll, if ANSWER_ALL.load(Ordering::Relaxed) { AMBER } else { BLUE }));
         }
         if self.naming.is_none() && self.viewer.is_none() {
             v.push(("SEARCH", Hit::Search, if self.search.is_some() { AMBER } else { BLUE }));
@@ -3772,6 +3832,13 @@ impl App {
             Some(Hit::Unattach) => self.attach = None,
             Some(Hit::Attach) => self.start_attach(),
             Some(Hit::Search) => self.toggle_search(),
+            Some(Hit::AnswerAll) => {
+                let on = !ANSWER_ALL.load(Ordering::Relaxed);
+                ANSWER_ALL.store(on, Ordering::Relaxed);
+                save_flag("answer_all", on);
+                self.status = if on { "ALL PANELS: answers are asked for on all your panels".into() } else { "answers come to this panel".into() };
+                play(Snd::Button);
+            }
             Some(Hit::SaveHere) => self.save_here(),
             Some(Hit::Pick(k)) => {
                 self.pick = if self.pick == Some(k) { None } else { Some(k) };
@@ -3839,7 +3906,12 @@ impl App {
                 if self.menu_open {
                     self.viewer = None;
                     self.qa = None;
+                    self.measure();
                 }
+            }
+            Some(Hit::Storage) => {
+                self.menu_open = menu_was;
+                self.measure();
             }
             Some(Hit::SetTheme(_) | Hit::SetZoom(_)) if self.theme == Theme::Lcars || matches!(hit, Some(Hit::SetTheme(Theme::Lcars))) => {
                 self.menu_open = menu_was;
@@ -3897,8 +3969,17 @@ impl App {
             return;
         }
         spawn(move || {
-            if let Some(h) = history(&space) {
-                let _ = tx.send(Msg::History(space.clone(), h));
+            match history(&space) {
+                Some(h) => {
+                    store::add_bus(&space, &h);
+                    let _ = tx.send(Msg::History(space.clone(), h));
+                }
+                // no bus: what was kept of it
+                None => {
+                    if let Some(h) = store::messages(&space, store::BUS, TRAFFIC_MAX).filter(|h| !h.is_empty()) {
+                        let _ = tx.send(Msg::History(space.clone(), h));
+                    }
+                }
             }
             set.lock().unwrap().remove(&space);
         });
@@ -5957,6 +6038,58 @@ impl App {
             cr.rectangle(mx, y - 12.0, mw, 1.0);
             let _ = cr.fill();
         }
+        // STORAGE: what the panel keeps and the room it takes (the database first); any of it measures again
+        {
+            font(cr, face, 18.0, false);
+            set(cr, DIM);
+            cr.move_to(mx, y + 25.0);
+            let _ = show_m(cr, "STORAGE");
+            let narrow = mw < 420.0;
+            let left = if narrow { mx } else { mx + 130.0 };
+            if narrow {
+                y += 34.0;
+            }
+            for (k, (title, detail)) in self.storage_lines().into_iter().enumerate() {
+                font(cr, face, 17.0, false);
+                let bw = text_w(cr, &title) + 40.0;
+                rounded(cr, left, y, bw, 36.0, 18.0);
+                set(cr, if k == 0 { AMBER } else if k % 2 == 0 { BLUE } else { LILAC });
+                let _ = cr.fill();
+                self.flash_r(cr, left, y, bw, 36.0, [18.0; 4]);
+                self.hit(left, y, bw, 36.0, Hit::Storage);
+                set(cr, BLACK);
+                cr.move_to(left + 20.0, y + 25.0);
+                let _ = show_m(cr, &title);
+                if !detail.is_empty() {
+                    font(cr, body(), 13.0, false);
+                    set(cr, DIM);
+                    let room = mx + mw - (left + bw + 14.0);
+                    if room > 160.0 && text_w(cr, &detail) > room && detail.contains(" · ") {
+                        // two lines, parted at the " · " nearest the middle
+                        let mid = detail.len() / 2;
+                        let at = detail.match_indices(" · ").map(|(i, _)| i).min_by_key(|i| i.abs_diff(mid)).unwrap_or(0);
+                        let (a, b) = (&detail[..at], &detail[at + " · ".len()..]);
+                        cr.move_to(left + bw + 14.0, y + 15.0);
+                        let _ = show_m(cr, &ellipsize(cr, a, room));
+                        cr.move_to(left + bw + 14.0, y + 32.0);
+                        let _ = show_m(cr, &ellipsize(cr, b, room));
+                    } else if room > 160.0 {
+                        cr.move_to(left + bw + 14.0, y + 23.0);
+                        let _ = show_m(cr, &ellipsize(cr, &detail, room));
+                    } else {
+                        y += 36.0 + 4.0;
+                        cr.move_to(left + 8.0, y + 12.0);
+                        let _ = show_m(cr, &ellipsize(cr, &detail, mx + mw - left - 8.0));
+                        y += 2.0;
+                    }
+                }
+                y += 36.0 + GUT;
+            }
+            y += 22.0;
+            set(cr, SURFACE2);
+            cr.rectangle(mx, y - 12.0, mw, 1.0);
+            let _ = cr.fill();
+        }
         // the reading text's face: each offered in itself, a line of sample beside its name
         font(cr, face, 18.0, false);
         set(cr, DIM);
@@ -7135,6 +7268,15 @@ impl App {
         .chain([("VOICE SLOWER".to_string(), Hit::VoiceSpeed(voice_speed_step(false)), false), (format!("VOICE FASTER ({}%)", VOICE_SPEED.load(Ordering::Relaxed)), Hit::VoiceSpeed(voice_speed_step(true)), false)])
         .chain([("VOICE QUIETER".to_string(), Hit::VoiceVol(voice_vol_step(false)), false), (format!("VOICE LOUDER ({}%)", VOICE_VOL.load(Ordering::Relaxed)), Hit::VoiceVol(voice_vol_step(true)), false)])
         .chain([("VOLUME  -".to_string(), Hit::SfxVol(sfx_step(false)), false), (format!("VOLUME  + ({}%)", SFX_VOL.load(Ordering::Relaxed)), Hit::SfxVol(sfx_step(true)), false)])
+        // (STORAGE: what all of it takes, the database's part; the LCARS menu has each)
+        .chain(std::iter::once((
+            match &self.usage {
+                Some(u) => format!("STORAGE {} (DATABASE {})", store::human(u.db + u.parts.iter().map(|p| p.1).sum::<u64>()), store::human(u.db)),
+                None => "STORAGE: MEASURING…".to_string(),
+            },
+            Hit::Storage,
+            false,
+        )))
         .chain(std::iter::once(("CLOSE PANEL".to_string(), Hit::Close, false)))
         .collect();
         let (x, y0) = (w - 18.0 - mw, 58.0);
@@ -7300,6 +7442,8 @@ impl App {
         let target = targets.get(self.selected).cloned().unwrap_or_else(|| EVERYONE.into());
         let from = if self.me.is_empty() { format!("user.{}", host_label()) } else { self.me.clone() };
         let id = self.outbox.iter().map(|o| o.id).max().unwrap_or(0) + 1;
+        swipe::learn([text.as_str()]);
+        let text = if ANSWER_ALL.load(Ordering::Relaxed) && !text.is_empty() && !target.starts_with("panel.") { text + ANSWER_ALL_NOTE } else { text };
         let o = Outgoing { id, ts: now_secs() as i64, space, target: target.clone(), from, text, attach, failed: None };
         // kept (on screen and on disk) before it goes: never lost between the line and the bus
         self.outbox.push(o.clone());
@@ -8042,6 +8186,34 @@ impl App {
         if self.me.is_empty() { "TO ME".into() } else if self.me == panel_queue() { format!("PANEL.{}", panel_alias()).to_uppercase() } else { self.me.to_uppercase() }
     }
 
+    /// STORAGE: what the panel keeps, measured off the panel's thread
+    fn measure(&self) {
+        let tx = self.tx.clone();
+        spawn(move || {
+            let _ = tx.send(Msg::Usage(store::usage()));
+        });
+    }
+
+    /// STORAGE's lines: the database, then each of the rest (what, how much)
+    fn storage_lines(&self) -> Vec<(String, String)> {
+        let Some(u) = &self.usage else { return vec![("MEASURING…".into(), String::new())] };
+        let n: i64 = u.spaces.iter().map(|s| s.1).sum();
+        let text: i64 = u.spaces.iter().map(|s| s.2).sum();
+        let mut v = vec![];
+        if store::ready() || u.db > 0 {
+            let per = u.spaces.iter().map(|(sp, c, _)| format!("{} {c}", sp.to_uppercase())).collect::<Vec<_>>().join(" · ");
+            v.push((format!("DATABASE {}", store::human(u.db)), format!("{n} messages ({} of text) · {per} · {} seen on the bus · {} logs read in", store::human(text as u64), u.bus, u.logs)));
+        } else {
+            v.push(("NO DATABASE".into(), "the messages are read from their logs".into()));
+        }
+        for (what, b, files) in &u.parts {
+            v.push((format!("{what} {}", store::human(*b)), format!("{files} files")));
+        }
+        let all = u.db + u.parts.iter().map(|p| p.1).sum::<u64>();
+        v.push((format!("IN ALL {}", store::human(all)), String::new()));
+        v
+    }
+
     fn reload_messages(&mut self) {
         let msgs = self.read_messages();
         self.keep_selection(|a| a.msgs = msgs);
@@ -8052,8 +8224,16 @@ impl App {
         if self.me.is_empty() {
             return vec![];
         }
-        let dir = inbox_dir(&current_space());
+        let (space, dir) = (current_space(), inbox_dir(&current_space()));
         let read = |name: &str| -> Vec<Entry> {
+            // from the messages database (the log read on into it first), else the log itself
+            let log = dir.join(format!("{name}.jsonl"));
+            if store::ready() {
+                store::ingest(&log, &space);
+                if let Some(v) = store::messages(&space, name, 500) {
+                    return v.into_iter().map(|e| e.in_space("personal")).collect();
+                }
+            }
             let text = fs::read_to_string(dir.join(format!("{name}.jsonl"))).unwrap_or_default();
             let mut v: Vec<Entry> = text.lines().rev().take(500).filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).map(|v| Entry::from_json(&v)).collect();
             v.reverse();
@@ -10317,6 +10497,7 @@ fn main() -> anyhow::Result<()> {
     HIDE_OFFLINE.store(load_hide_offline(), Ordering::Relaxed);
     OFFLINE_DAYS.store(load_offline_days(), Ordering::Relaxed);
     KEEP_DAYS.store(load_keep_days(), Ordering::Relaxed);
+    ANSWER_ALL.store(load_flag("answer_all"), Ordering::Relaxed);
     // --say TEXT: read aloud in the panel's voice (SPEAK's), waited for
     if let Some(i) = std::env::args().position(|a| a == "--say") {
         let t0 = std::time::Instant::now();
@@ -10325,6 +10506,26 @@ fn main() -> anyhow::Result<()> {
             std::thread::sleep(Duration::from_millis(50));
         }
         eprintln!("spoken in {:.1} s", t0.elapsed().as_secs_f64());
+        return Ok(());
+    }
+    // --storage: the startup check (every message not a file into the one database) and what everything takes
+    if std::env::args().any(|a| a == "--storage") {
+        let t0 = std::time::Instant::now();
+        if !store::open() {
+            eprintln!("{}", errs::stages());
+            anyhow::bail!("the messages database did not open");
+        }
+        eprintln!("{}", errs::stages().lines().last().unwrap_or(""));
+        eprintln!("checked in {:.2} s", t0.elapsed().as_secs_f64());
+        let u = store::usage();
+        println!("database   {}  ({})", store::human(u.db), store::db_file().display());
+        for (sp, n, b) in &u.spaces {
+            println!("  {sp:<10} {n} messages, {} of text", store::human(*b as u64));
+        }
+        println!("  bus        {} seen on the bus · {} logs read in", u.bus, u.logs);
+        for (what, b, n) in &u.parts {
+            println!("{what:<20} {:>8}  {n} files", store::human(*b));
+        }
         return Ok(());
     }
     // --report-error TEXT: a report sent to the errors bucket (agents.errors), as a panel that went wrong would
@@ -10421,6 +10622,14 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
     // --space <name>: for a snapshot, the space to draw (else the one saved)
     let space_arg = std::env::args().position(|a| a == "--space").and_then(|j| std::env::args().nth(j + 1));
     set_current_space(&space_arg.unwrap_or_else(load_space));
+    // the messages in one database: everything scattered read into it (not for a snapshot: the panel running has it)
+    if !snapshot_only && !std::env::args().any(|a| a == "--demo") && store::open() {
+        // swipe learns the person's words from what they have sent
+        std::thread::spawn(|| {
+            let texts = store::sent_texts(4000);
+            swipe::learn(texts.iter().map(|t| t.strip_suffix(ANSWER_ALL_NOTE).unwrap_or(t)));
+        });
+    }
     // no overlays (GNOME): a window, as if pinned (a closed one stays closed, not popping up by itself)
     let pinned = pinned || !has_overlay;
     // the bus, read every two seconds while the panel is on screen (at once when it appears), never while hidden
@@ -10573,6 +10782,7 @@ fn build_app(plat: Plat, tx: Sender<Msg>, daemon: bool, snapshot_only: bool, has
         scroll: 0,
         drafts: std::collections::HashMap::new(),
         outbox: load_outbox(),
+        usage: None,
         viewer: None,
         qa: None,
         view_lines: std::cell::RefCell::new(Vec::new()),
@@ -10828,6 +11038,13 @@ fn snapshot_main(app: &mut App) -> anyhow::Result<()> {
         if std::env::args().any(|a| a == "--menu") {
             app.menu_open = true;
             app.health = health(&current_space());
+            // (--with-store: this HOME's messages database opened, to draw STORAGE as it is)
+            if std::env::args().any(|a| a == "--with-store") {
+                store::open();
+            }
+            if app.usage.is_none() {
+                app.usage = Some(store::usage());
+            }
             app.menu_scroll = std::env::args().position(|a| a == "--menu-scroll").and_then(|j| std::env::args().nth(j + 1)).and_then(|v| v.parse().ok()).unwrap_or(0.0);
         }
         if let Some(sel) = std::env::args().position(|a| a == "--select").and_then(|j| std::env::args().nth(j + 1)).and_then(|v| v.parse().ok()) {
@@ -11070,6 +11287,7 @@ impl App {
             }
             self.keep_selection(|a| a.snap = s);
         }
+        Msg::Usage(u) => self.usage = Some(u),
         Msg::Delivered(id, r) => {
             match r {
                 Ok(said) => {
@@ -11201,6 +11419,7 @@ impl App {
             }
         }
         Msg::Traffic(e) => {
+            store::add_bus(&e.space, std::slice::from_ref(&e));
             self.traffic.push(e);
             if self.traffic.len() > TRAFFIC_MAX {
                 self.traffic.remove(0);

@@ -51,7 +51,7 @@ pub(crate) fn ready() {
     }
 }
 
-fn stages() -> String {
+pub(crate) fn stages() -> String {
     STAGES.lock().unwrap_or_else(|e| e.into_inner()).join("\n")
 }
 

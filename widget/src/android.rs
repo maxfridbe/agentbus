@@ -295,6 +295,7 @@ fn start(home: &str, cache: &str, name: &str) -> anyhow::Result<()> {
     SFX_VOL.store(load_sfx_vol(), Ordering::Relaxed);
     VOICE_SPEED.store(load_voice_speed(), Ordering::Relaxed);
     VOICE_VOL.store(load_voice_vol(), Ordering::Relaxed);
+    ANSWER_ALL.store(load_flag("answer_all"), Ordering::Relaxed);
     ANDROID_INPUT.store(load_flag("android_input"), Ordering::Relaxed);
     let (tx, rx) = mpsc::channel::<Msg>();
     errs::stage("settings read");

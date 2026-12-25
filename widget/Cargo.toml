@@ -37,6 +37,9 @@ rff-codec-h264 = "0.3.39"
 rff-codec-aac = "1.1.43"
 rff-codec-mp3 = "1.2.4"
 rff-codec-pcm = "0.9.15"
+# the messages in one database (store.rs): Turso, SQLite's file format in pure Rust (its crypto too)
+turso = { version = "=0.6.1", default-features = false, features = ["pure-rust-crypto"] }
+pollster = "0.4"
 # the LCARS computer voice (piper-lcars: Piper in pure Rust, its voice built in): SPEAK and NARRATE (voice.rs)
 piper-lcars = { git = "https://github.com/maxfridbe/piper-lcars", rev = "5a445893941652cca8834454b949a27e17b1b9f3" }
 
